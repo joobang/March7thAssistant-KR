@@ -1,7 +1,8 @@
 import sys
 
 import pytest
-from PySide6.QtCore import QBoxLayout, QPoint
+from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QBoxLayout
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="原生设置界面仅在 Windows 验证")

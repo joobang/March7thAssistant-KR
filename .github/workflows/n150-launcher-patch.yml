@@ -1,0 +1,75 @@
+name: N150 launcher patch
+
+on:
+  push:
+    branches: [codex/n150-launcher-patch]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  make-patch:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 45946991171
+          name: March7thAssistant_3.7z
+          path: baseline
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 45955485970
+          name: March7thAssistant_4.7z
+          path: updated
+      - name: Extract the two launchers
+        shell: pwsh
+        run: |
+          & .\assets\binary\7za.exe e -y '-obaseline' 'baseline\March7thAssistant_3.7z' '-ir!March7th Launcher.exe'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & .\assets\binary\7za.exe e -y '-oupdated' 'updated\March7thAssistant_4.7z' '-ir!March7th Launcher.exe'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Generate and verify the binary patch
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import tempfile
+
+          launcher = "March7th Launcher.exe"
+          patch = Path("N150-launcher-3-to-4.patch").resolve()
+          baseline = Path("baseline", launcher)
+          updated = Path("updated", launcher)
+          with patch.open("wb") as output:
+              diff = subprocess.run(
+                  ["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--",
+                   baseline.as_posix(), updated.as_posix()],
+                  stdout=output, check=False,
+              )
+          if diff.returncode != 1 or b"GIT binary patch" not in patch.read_bytes():
+              raise RuntimeError("Git did not produce a binary patch")
+
+          with tempfile.TemporaryDirectory() as work:
+              target = Path(work, launcher)
+              shutil.copyfile(baseline, target)
+              subprocess.run(["git", "apply", "--check", "-p2", os.fspath(patch)], cwd=work, check=True)
+              subprocess.run(["git", "apply", "-p2", os.fspath(patch)], cwd=work, check=True)
+              actual = hashlib.sha256(target.read_bytes()).hexdigest()
+          expected = hashlib.sha256(updated.read_bytes()).hexdigest()
+          if actual != expected:
+              raise RuntimeError("Updated launcher does not match the Windows build")
+          print(f"Verified SHA-256 {expected}; patch bytes {patch.stat().st_size}")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: N150-launcher-3-to-4
+          path: N150-launcher-3-to-4.patch
+          if-no-files-found: error

@@ -393,3 +393,21 @@ def test_korean_disconnect_stops_before_clicking_dialog(task):
     with pytest.raises(RuntimeError, match="서버 연결이 끊겼습니다"):
         obj.korean_frame()
     auto.click_element_with_pos.assert_not_called()
+
+
+def test_korean_difficulty_accepts_actual_level_one_ocr(task):
+    from PIL import Image
+
+    _, auto, _ = task
+    auto.screenshot = Image.new("RGB", (763, 707))
+    set_ocr(auto, row("차분화우주:낙원만필|난이도1", x=350, y=69, width=194),
+            row("균형레벨이현재난이도를대폭초과하여개방재료적합값및점수를획득할수없습니다",
+                x=349, y=90, width=390))
+    frame = du.KoreanFrame(auto)
+    assert frame.difficulty(1)
+    assert not frame.difficulty(2)
+
+    set_ocr(auto, row("차분화 우주: 낙원 만필 | 난이도 V", x=350, y=69, width=194))
+    frame = du.KoreanFrame(auto)
+    assert frame.difficulty(5)
+    assert not frame.difficulty(1)

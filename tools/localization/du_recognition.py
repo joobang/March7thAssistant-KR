@@ -327,14 +327,16 @@ class KoreanFrame:
         return bool(self.find("report_heading") and self.find("report_content"))
 
     def difficulty(self, wanted):
-        levels = ("I", "II", "III", "IV", "V")
-        area = n150_area(527, 70, 470, 75)
+        levels = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5}
+        area = n150_area(430, 70, 567, 75)
         hits = []
         for _, (text, score) in self.in_area(area):
-            match = re.search(r"난이도([IV]+)$", compact(text))
+            # RapidOCR reads the single Roman I as the Arabic digit 1.
+            match = re.search(r"난이도(I{1,3}|IV|V|[1-5])$", compact(text))
             if match and score >= MIN_CONFIDENCE:
-                hits.append(match[1])
-        return hits == [levels[wanted - 1]]
+                value = match[1]
+                hits.append(int(value) if value.isdecimal() else levels[value])
+        return hits == [wanted]
 
     def stage(self):
         status, hits = korean_stage(self.in_area(KOREAN_STAGE_AREA), self.registry)

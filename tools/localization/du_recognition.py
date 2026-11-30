@@ -147,7 +147,10 @@ PROBES.update({
     )),
     "close_popup": Probe(n150_area(395, 590, 240, 158), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
     "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
-    "card_confirm": Probe(n150_area(795, 635, 142, 82), (Label("confirm", "", "확인"),)),
+    "card_confirm": Probe(n150_area(795, 635, 170, 113), (Label("confirm", "", "확인"),)),
+    "shop_card_upgrade": Probe(n150_area(18, 82, 385, 63), (
+        Label("upgrade", "", "[상점] 구역 1개를 지정해 레벨+2", ("상점 구역 1개를 지정해 레벨+2",)),
+    )),
     "card_upgrade": Probe(n150_area(40, 82, 340, 41), (Label("upgrade", "", "구역 1개를 지정해 레벨+1"),)),
     "world_door": Probe(n150_area(550, 374, 345, 134), (Label("open", "", "어디로나 문"),)),
     "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨"),)),
@@ -202,7 +205,7 @@ VERIFIED_KOREAN = {
     **{group: {label.id for label in PROBES[group].labels} for group in (
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
         "mask_deck", "mask_effect", "mask_confirm", "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_upgrade", "event_confirm", "loot", "disconnect",
-        "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm",
+        "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm", "shop_card_upgrade",
         "mask_level_popup", "mask_level_close",
     )},
     **{f"station_{index}": {"battle", "elite", "event", "reward", "wealth", "shop", "forge", "boss", "rest", "abnormal", "blank"}
@@ -332,6 +335,14 @@ class KoreanFrame:
             if only is None or hit["id"] == only:
                 return hit["id"], self.auto.calculate_text_position(rows[hit["row"]][0], relative=False)
         return None
+
+    def selected_shop_card(self):
+        return any(compact(text) == "상점" and confidence >= MIN_CONFIDENCE
+                   for _, (text, confidence) in self.in_area(n150_area(720, 124, 280, 56)))
+
+    def shop_cards(self):
+        return [box for box, (text, confidence) in self.in_area(n150_area(0, 162, 725, 123))
+                if compact(text) == "상점" and confidence >= MIN_CONFIDENCE]
 
     def mask_confirmation(self):
         if self.find("mask_effect", "effect"):

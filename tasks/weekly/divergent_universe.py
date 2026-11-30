@@ -1394,6 +1394,9 @@ class DivergentUniverse:
         if confirm is None:
             raise RuntimeError(f"지원하지 않는 선택 화면입니다 ({title}).")
         if title == "station_card":
+            if frame.find("shop_card_upgrade", "upgrade"):
+                self.process_korean_shop_card_upgrade(frame)
+                return
             if not frame.find("card_upgrade"):
                 return
             choice = du.n150_area(62, 166, 95, 80)
@@ -1403,6 +1406,18 @@ class DivergentUniverse:
         if frame.find(confirm, "confirm") and auto.click_element(choice, "crop", take_screenshot=False):
             time.sleep(0.8)
             du.click_text(auto, cfg, confirm, "confirm")
+
+    def process_korean_shop_card_upgrade(self, frame):
+        if frame.selected_shop_card():
+            confirmation = frame.find("card_confirm", "confirm")
+            if confirmation and auto.click_element_with_pos(confirmation[1]):
+                log.info("상점 구역 카드 레벨 +2 확인")
+            return
+
+        cards = frame.shop_cards()
+        if cards:
+            first = min(cards, key=lambda box: box[0][0])
+            auto.click_element_with_pos(auto.calculate_text_position(first, relative=False))
 
     def process_korean_station(self, frame):
         priorities = {"boss": 0, "rest": 0, "battle": 1, "elite": 1, "reward": 2, "event": 2,

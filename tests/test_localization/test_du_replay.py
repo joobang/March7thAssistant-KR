@@ -485,3 +485,22 @@ def test_korean_mask_level_popup_supports_the_higher_close_label(task):
     set_ocr(auto, level, close)
     assert obj.check_click_close()
     auto.click_element_with_pos.assert_called_once_with((close["box"][0], close["box"][2]))
+
+
+def test_korean_shop_upgrade_confirms_the_selected_shop_card(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (968, 731))
+    title = row("스테이션카드선택", x=18, y=63, width=107)
+    shop = row("상점", x=721, y=133, width=31)
+    confirm = row("확인", x=821, y=674, width=30)
+    upgrade = row("상점구역1개를지정해레벨+2", x=31, y=106, width=169)
+
+    set_ocr(auto, title, shop, confirm)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, title, shop, confirm, upgrade)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))

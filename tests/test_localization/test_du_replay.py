@@ -555,84 +555,52 @@ def test_korean_route_waits_for_enabled_button_without_selecting_again(task):
     auto.click_element_with_pos.assert_called_once_with(((506, 635), (720, 667)))
 
 
-def test_korean_door_detection_rejects_low_confidence_movement_targets(task, monkeypatch):
+def test_korean_door_detection_uses_original_threshold(task, monkeypatch):
     obj, auto, _ = task
-    obj.detect_random_door()
-    assert auto.find_element.call_args.kwargs["threshold"] == 0.20
-
-    monkeypatch.setenv("M7A_GAME_LANGUAGE", "zh_CN")
-    obj.detect_random_door()
-    assert auto.find_element.call_args.kwargs["threshold"] == 0.01
+    for language in ("ko_KR", "zh_CN"):
+        monkeypatch.setenv("M7A_GAME_LANGUAGE", language)
+        obj.detect_random_door()
+        assert auto.find_element.call_args.kwargs["threshold"] == 0.01
 
 
-def test_korean_door_approach_uses_detected_side_then_interacts(task):
+def test_korean_original_door_walk_still_uses_localized_interaction(task):
     obj, auto, _ = task
-    stage = du.Stage(3, 13, 1, "battle")
-    frame = Mock(resolution=(700, 573))
-    frame.stage.return_value = stage
-    frame.find.return_value = None
-    near = Mock()
-    near.stage.return_value = stage
-    obj.korean_frame = Mock(return_value=near)
-    obj.detect_random_door = Mock(return_value=((150, 50), (458, 560)))
-    auto.screenshot_scale_factor = 1
-    auto.screenshot_pos = (150, 20)
-    obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
+    services = obj.process_random_door.__func__.__globals__
+    services["cfg"].get_game_hotkey = lambda name, default: default
+    services["cfg"].weekly_divergent_stable_mode = False
+    services["cfg"].game_title_name = "test"
+    services["Screenshot"].get_window_region.return_value = (0, 0, 1024, 768)
+    stage = du.Stage(7, 13, 2, "shop")
+    far, near = Mock(), Mock()
+    far.stage.return_value = near.stage.return_value = stage
+    far.find.return_value = None
+    near.find.return_value = ("open", None)
+    obj.korean_frame = Mock(side_effect=[far, near])
+    obj.detect_random_door = Mock(return_value=((470, 160), (554, 330)))
+    obj.interact_prompt = Mock(return_value=True)
 
-    assert obj.process_korean_door(frame)
-    assert [call.args for call in auto.press_key.call_args_list] == [("a", 0.25), ("f",)]
+    assert obj.process_random_door()
+    auto.press_key_down.assert_called_once_with("w")
+    auto.press_key_up.assert_called_with("w")
+    auto.press_key.assert_called_once_with("f")
 
 
-def test_korean_battle_finish_stops_without_blind_movement(task):
+def test_korean_battle_uses_original_approach_and_releases_movement(task):
     obj, auto, _ = task
-    frame = Mock()
-    frame.stage.return_value = du.Stage(3, 13, 1, "battle")
-    frame.find.return_value = None
-    obj.korean_frame = Mock(return_value=frame)
+    cfg = obj.process_battle_stage.__func__.__globals__["cfg"]
+    cfg.get_game_hotkey = lambda name, default: default
+    cfg.weekly_divergent_stable_mode = False
+    obj.interact_prompt = Mock(return_value=False)
     obj.check_click_close = Mock(return_value=False)
     obj.check_title = Mock(return_value=False)
-    obj.detect_random_door = Mock(return_value=None)
-    obj.process_korean_battle_finish.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
-
-    with pytest.raises(RuntimeError, match="어디로나 문"):
-        obj.process_battle_stage_finish()
-    auto.press_key.assert_not_called()
-    auto.press_mouse.assert_not_called()
-
-
-def test_korean_battle_entry_does_not_walk_or_attack_without_target(task):
-    obj, auto, _ = task
-    frame = Mock()
-    frame.stage.return_value = du.Stage(3, 13, 1, "battle")
-    frame.find.return_value = None
-    obj.korean_frame = Mock(return_value=frame)
-    obj.check_click_close = Mock(return_value=False)
-    obj.check_title = Mock(return_value=False)
-    auto.find_element.return_value = None
-
-    with pytest.raises(RuntimeError, match="공격할 적이나 출구"):
-        obj.process_battle_stage()
-    auto.press_key_down.assert_not_called()
-    auto.press_key.assert_not_called()
-    auto.press_mouse.assert_not_called()
-
-
-def test_korean_battle_entry_attacks_once_before_detecting_real_combat(task, monkeypatch):
-    obj, auto, _ = task
-    frame = Mock()
-    frame.stage.return_value = du.Stage(3, 13, 1, "battle")
-    frame.find.return_value = None
-    obj.korean_frame = Mock(return_value=frame)
-    obj.check_click_close = Mock(return_value=False)
-    obj.check_title = Mock(return_value=False)
+    obj.stage_visible = Mock(return_value=False)
     auto.find_element.return_value = ((360, 40), (370, 56))
-    monkeypatch.setattr(du, "korean_battle_controls", lambda _: (True, True))
 
-    obj.process_battle_stage()
+    obj.check_stage(du.Stage(3, 13, 1, "battle"))
 
+    assert [call.args for call in auto.press_key_down.call_args_list] == [("w",), ("shift",)]
+    assert [call.args for call in auto.press_key_up.call_args_list] == [("w",), ("shift",)]
     auto.press_mouse.assert_called_once()
-    auto.press_key_down.assert_not_called()
-    auto.press_key.assert_not_called()
     assert obj.process_stage
 
 
@@ -645,24 +613,6 @@ def test_korean_auto_battle_only_toggles_once_for_confirmed_off_state(task):
         obj.check_korean_auto_battle(state)
 
     auto.press_key.assert_called_once_with("v")
-
-
-def test_korean_door_scan_turns_in_place_until_a_door_appears(task):
-    obj, auto, _ = task
-    stage = du.Stage(3, 13, 1, "battle")
-    frame = Mock()
-    frame.stage.return_value = stage
-    obj.korean_frame = Mock(return_value=frame)
-    auto.turn_local_camera.return_value = True
-    obj.stage_visible = Mock(return_value=True)
-    obj.detect_random_door = Mock(side_effect=[None, ((45, 50), (225, 560))])
-    obj.process_korean_door = Mock(return_value=True)
-
-    assert obj.scan_for_korean_door(stage)
-    assert auto.turn_local_camera.call_count == 2
-    obj.process_korean_door.assert_called_once_with(frame)
-    auto.press_key.assert_not_called()
-    auto.press_mouse.assert_not_called()
 
 
 def test_clipped_korean_event_chooses_bottom_button_from_transcript(task):
@@ -819,19 +769,32 @@ def test_separate_event_label_needs_verified_world_context(task):
     auto.press_key.assert_called_once_with("f")
 
 
-def test_korean_world_event_approaches_during_an_unreadable_stage_header(task):
+def test_korean_event_stage_walks_and_opens_korean_prompt(task):
     obj, auto, _ = task
-    frame = Mock(resolution=(1147, 851))
-    auto.screenshot_scale_factor = 1
-    auto.screenshot_pos = (0, 0)
-    obj.detect_events = Mock(return_value=[((495, 163), (598, 304))])
-    obj.detect_random_door = Mock()
+    services = obj.process_event_stage.__func__.__globals__
+    services["cfg"].get_game_hotkey = lambda name, default: default
+    services["cfg"].weekly_divergent_stable_mode = False
+    services["cfg"].game_title_name = "test"
+    services["Screenshot"].get_window_region.return_value = (0, 0, 1024, 768)
+    stage = du.Stage(6, 13, 2, "event")
+    near = Mock()
+    near.stage.return_value = stage
+    near.world_event_prompt.return_value = "label"
+    obj.korean_frame = Mock(return_value=near)
+    obj.interact_prompt = Mock(return_value=True)
+    obj.detect_events = Mock(return_value=[((470, 160), (554, 330))])
+    obj.check_click_close = Mock(return_value=False)
+    obj.check_title = Mock(return_value=False)
+    obj.check_auto_battle = Mock(return_value=False)
+    obj.stage_visible = Mock(return_value=True)
+    obj.process_random_door = Mock(return_value=True)
 
-    obj.process_korean_event_world(frame, allow_door=False)
+    obj.check_stage(stage)
 
-    auto.press_key.assert_called_once_with("w", 0.25)
-    auto.press_key_down.assert_not_called()
-    obj.detect_random_door.assert_not_called()
+    auto.press_key_down.assert_called_once_with("w")
+    auto.press_key_up.assert_called_with("w")
+    auto.press_key.assert_called_once_with("f")
+    obj.process_random_door.assert_called_once()
 
 
 def test_korean_event_timeout_tracks_progress_across_multiple_pages(task):

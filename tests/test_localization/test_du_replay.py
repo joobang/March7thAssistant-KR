@@ -525,6 +525,7 @@ def test_korean_route_uses_recognized_positions_with_the_title_cropped_upward(ta
     auto.click_element_with_pos.assert_not_called()
 
     for header in ((title,), (directions, help_text, reroll)):
+        obj._korean_route_pending = None
         set_ocr(auto, *header, battle, shop, forge, confirm)
         frame = du.KoreanFrame(auto)
         assert [name for name, _ in frame.route_choices()] == ["battle", "shop", "forge"]
@@ -533,3 +534,22 @@ def test_korean_route_uses_recognized_positions_with_the_title_cropped_upward(ta
             (battle["box"][0], battle["box"][2]), (confirm["box"][0], confirm["box"][2]),
         ]
         auto.click_element_with_pos.reset_mock()
+
+
+def test_korean_route_waits_for_enabled_button_without_selecting_again(task):
+    from PIL import Image, ImageDraw
+
+    obj, auto, _ = task
+    image = Image.new("RGB", (988, 729))
+    auto.screenshot = image
+    title = row("다음행선지선택", x=46, y=17, width=96)
+    battle = row("전투", x=401, y=464, width=38)
+    set_ocr(auto, title, battle)
+
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((battle["box"][0], battle["box"][2]))
+    auto.click_element_with_pos.reset_mock()
+
+    ImageDraw.Draw(image).rounded_rectangle((506, 635, 719, 666), radius=15, fill=(219, 236, 92))
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with(((506, 635), (720, 667)))

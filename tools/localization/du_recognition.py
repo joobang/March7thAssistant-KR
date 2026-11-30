@@ -310,8 +310,9 @@ class KoreanFrame:
         self.auto = auto
         auto.take_screenshot()
         auto.perform_ocr()
-        self.resolution = auto.screenshot.size
-        self.viewport = korean_viewport(auto.screenshot)
+        self.image = auto.screenshot
+        self.resolution = self.image.size
+        self.viewport = korean_viewport(self.image)
         self.rows = auto.ocr_result
         self.registry = strings()
 
@@ -358,6 +359,39 @@ class KoreanFrame:
         buttons = self.in_area(n150_area(300, 600, 410, 150))
         return any(re.fullmatch(r"다시뽑기[0-9]+", compact(text)) and score >= MIN_CONFIDENCE
                    for _, (text, score) in buttons)
+
+    def route_confirmation(self):
+        if not self.is_route_selection():
+            return None
+        found = self.find("station_confirm", "confirm")
+        if found:
+            return "문구", found[1]
+
+        # A selected card enables a single yellow confirmation button.
+        # Its position comes from the connected component in this frame.
+        import cv2
+        import numpy as np
+
+        width, height = self.resolution
+        x, y, w, h = area_in_viewport((0.45, 0.80, 0.33, 0.19), self.viewport)
+        left, top = int(x * width), int(y * height)
+        image = self.image.crop((left, top, int((x + w) * width), int((y + h) * height)))
+        hsv = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2HSV)
+        yellow = cv2.inRange(hsv, (24, 85, 165), (43, 255, 255))
+        _, _, components, _ = cv2.connectedComponentsWithStats(yellow)
+        view_width = width * self.viewport[2]
+        view_height = height * self.viewport[3]
+        boxes = []
+        for bx, by, bw, bh, area in components[1:]:
+            if (0.14 * view_width <= bw <= 0.29 * view_width
+                    and 0.025 * view_height <= bh <= 0.069 * view_height
+                    and bw >= 4 * bh and area >= 0.62 * bw * bh):
+                x1, y1 = left + int(bx), top + int(by)
+                x2, y2 = x1 + int(bw), y1 + int(bh)
+                boxes.append([(x1, y1), (x2, y1), (x2, y2), (x1, y2)])
+        if len(boxes) == 1:
+            return "활성 버튼", self.auto.calculate_text_position(boxes[0], relative=False)
+        return None
 
     def route_choices(self):
         if not self.is_route_selection():

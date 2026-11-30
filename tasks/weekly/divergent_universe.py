@@ -32,6 +32,7 @@ class DivergentUniverse:
         self.stage_finish: bool = False  # 是否完成当前阶段
         self.unsupported_area: bool = False  # 是否遇到暂不支持区域
         self._korean_selection = None
+        self._korean_route_pending = None
         self._korean_door_attempts = (None, 0)
 
     @staticmethod
@@ -382,6 +383,7 @@ class DivergentUniverse:
                     time.sleep(1)
                     continue
                 if stage:
+                    self._korean_route_pending = None
                     if self.open_korean_door(frame, stage):
                         time.sleep(2)
                         continue
@@ -1329,6 +1331,8 @@ class DivergentUniverse:
 
         title, _ = found
         if korean:
+            if title != "next_station":
+                self._korean_route_pending = None
             self.process_korean_title(title, frame)
             return True
         log.info(f"检测到差分宇宙界面：{title}")
@@ -1361,7 +1365,7 @@ class DivergentUniverse:
         elif now - self._korean_selection[1] > 45:
             if title == "next_station":
                 cards = [station for station, _ in frame.route_choices()]
-                confirm = "인식함" if frame.find("station_confirm", "confirm") else "인식하지 못함"
+                confirm = "인식함" if frame.route_confirmation() else "인식하지 못함"
                 raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
@@ -1426,6 +1430,10 @@ class DivergentUniverse:
             auto.click_element_with_pos(auto.calculate_text_position(first, relative=False))
 
     def process_korean_station(self, frame):
+        if self._korean_route_pending:
+            self.confirm_korean_route(frame)
+            return
+
         priorities = {"boss": 0, "rest": 0, "battle": 1, "elite": 1, "reward": 2, "event": 2,
                       "forge": 3, "shop": 3, "wealth": 3, "abnormal": 3, "blank": 3}
         if cfg.divergent_station_priority_enable:
@@ -1445,9 +1453,24 @@ class DivergentUniverse:
             station = "boss"
         else:
             return
+        self._korean_route_pending = station, 0
+        log.info(f"다음 행선지 카드 선택 입력 {station}")
         time.sleep(0.8)
-        if du.click_text(auto, cfg, "station_confirm", "confirm"):
-            log.info(f"다음 행선지 확인 입력 {station}")
+        self.confirm_korean_route(self.korean_frame())
+
+    def confirm_korean_route(self, frame):
+        confirmation = frame.route_confirmation()
+        if not confirmation:
+            return
+        station, attempts = self._korean_route_pending
+        if attempts >= 2:
+            raise RuntimeError(f"다음 행선지 확인을 두 번 눌렀지만 화면이 그대로입니다 ({station}).")
+        source, position = confirmation
+        if not auto.click_element_with_pos(position):
+            raise RuntimeError("다음 행선지 확인 버튼을 찾았지만 클릭을 전송하지 못했습니다.")
+        self._korean_route_pending = station, attempts + 1
+        log.info(f"다음 행선지 확인 입력 {station} ({source}, {attempts + 1}/2)")
+        time.sleep(2)
 
     def process_korean_event(self, frame):
         for action in ("select", "confirm"):

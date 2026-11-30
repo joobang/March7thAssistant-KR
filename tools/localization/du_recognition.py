@@ -129,6 +129,13 @@ PROBES.update({
     "launch": Probe(n150_area(785, 644, 225, 88), (Label("start", "", "차분화 우주 가동"),)),
     "party": Probe(n150_area(534, 575, 270, 92), (Label("ready", "", "캐릭터 다운로드"),)),
     "world_entry": Probe(n150_area(590, 365, 310, 90), (Label("open", "", "차분화 우주"),)),
+    "entry_warning": Probe(n150_area(130, 273, 764, 166), (
+        Label("no_points", "", "균형 레벨이 현재 난이도를 대폭 초과하여 개방 재료, 적합값 및 점수를 획득할 수 없습니다",
+              ("균형레벨이현재난이도를대폭초과하여개방재료적합값및점수를획득할수없습니다",)),
+    )),
+    "entry_confirm": Probe(n150_area(528, 405, 245, 153), (
+        Label("confirm", "", "확인"),
+    )),
     "close_popup": Probe(n150_area(395, 590, 240, 158), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
     "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
     "card_confirm": Probe(n150_area(795, 635, 142, 82), (Label("confirm", "", "확인"),)),
@@ -185,7 +192,7 @@ VERIFIED_KOREAN = {
     "report_content": {"report"},
     **{group: {label.id for label in PROBES[group].labels} for group in (
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
-        "close_popup", "wish_confirm", "card_confirm", "card_upgrade", "event_confirm", "loot", "disconnect",
+        "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_upgrade", "event_confirm", "loot", "disconnect",
         "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm",
     )},
     **{f"station_{index}": {"battle", "elite", "event", "reward", "wealth", "shop", "forge", "boss", "rest", "abnormal", "blank"}
@@ -194,6 +201,7 @@ VERIFIED_KOREAN = {
 
 # Short tokens only become actionable alongside an independently recognized screen.
 KOREAN_GUARDS = {
+    "entry_confirm": ("entry_warning", "no_points"),
     "equation_confirm": ("title", "equation"),
     "blessing_confirm": ("title", "blessing"),
     "curio_confirm": ("title", "curio"),

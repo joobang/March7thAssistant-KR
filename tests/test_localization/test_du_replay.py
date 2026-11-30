@@ -411,3 +411,23 @@ def test_korean_difficulty_accepts_actual_level_one_ocr(task):
     frame = du.KoreanFrame(auto)
     assert frame.difficulty(5)
     assert not frame.difficulty(1)
+
+
+def test_korean_entry_confirmation_requires_the_no_points_warning(task):
+    from PIL import Image
+
+    _, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    confirm = row("확인", x=623, y=443, width=28)
+    unrelated = row("이전 진행 기록을 삭제하시겠습니까?", x=288, y=367, width=270)
+    warning = row("균형레벨이현재난이도를대폭초과하여개방재료적합값및점수를획득할수없습니다",
+                  x=288, y=367, width=455)
+
+    set_ocr(auto, unrelated, confirm)
+    assert not du.KoreanFrame(auto).find("entry_confirm", "confirm")
+    set_ocr(auto, warning, row("확인", x=410, y=443, width=28))
+    assert not du.KoreanFrame(auto).find("entry_confirm", "confirm")
+    set_ocr(auto, warning, confirm)
+    assert du.KoreanFrame(auto).find("entry_confirm", "confirm") == (
+        "confirm", (confirm["box"][0], confirm["box"][2]),
+    )

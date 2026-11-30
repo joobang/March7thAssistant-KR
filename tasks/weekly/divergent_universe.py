@@ -352,11 +352,21 @@ class DivergentUniverse:
         korean = du.game_language(cfg) == "ko_KR"
         last_stage = ""
         last_progress = start_time
+        entry_confirmed = False
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
                     raise RuntimeError("탐사 실행 시간 120분을 초과했습니다.")
                 frame = self.korean_frame()
+                if not self.current_stage and not entry_confirmed:
+                    confirmation = frame.find("entry_confirm", "confirm")
+                    if confirmation:
+                        if not auto.click_element_with_pos(confirmation[1]):
+                            raise RuntimeError("입장 안내의 확인 버튼을 클릭하지 못했습니다.")
+                        entry_confirmed = True
+                        log.info("입장 안내 확인. 이 난이도에서는 주간 점수를 획득할 수 없습니다.")
+                        time.sleep(1)
+                        continue
                 if self.check_korean_settlement(frame):
                     return self.finish_korean_run()
 

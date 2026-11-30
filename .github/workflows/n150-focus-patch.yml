@@ -1,0 +1,102 @@
+name: N150 focus patch
+
+on:
+  push:
+    branches: [codex/n150-focus-patch]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  make-patch:
+    runs-on: windows-latest
+    env:
+      PYTHONHASHSEED: 0
+      SOURCE_DATE_EPOCH: 315532800
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 45946991171
+          name: March7thAssistant_3.7z
+          path: baseline
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46325400126
+          name: N150-difficulty-from-3
+          path: previous-patch
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: "0.13.0"
+          python-version: "3.14.8"
+          enable-cache: true
+          prune-cache: false
+      - name: Install dependencies and prepare worker build
+        run: |
+          uv sync --group build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv run python -m tools.i18n compile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv run python build.py --task ocr
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build the worker and extract the baseline
+        run: |
+          uv run pyinstaller --distpath .\dist '.\March7th Assistant.spec' -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path updated | Out-Null
+          Copy-Item -LiteralPath '.\dist\March7th Assistant\March7th Assistant.exe' -Destination updated
+          & .\assets\binary\7za.exe e -y '-obaseline' 'baseline\March7thAssistant_3.7z' '-ir!March7th Assistant.exe'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Generate and verify the binary patch
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import tempfile
+
+          launcher = "March7th Assistant.exe"
+          baseline = Path("baseline", launcher)
+          updated = Path("updated", launcher)
+          level_patch = Path("previous-patch", "N150-difficulty-from-3.patch").resolve()
+          level_baseline = Path("difficulty", launcher)
+          level_baseline.parent.mkdir()
+          shutil.copyfile(baseline, level_baseline)
+          subprocess.run(["git", "apply", "-p2", os.fspath(level_patch)], cwd=level_baseline.parent, check=True)
+
+          expected = hashlib.sha256(updated.read_bytes()).hexdigest()
+          for source, name in (
+              (baseline, "N150-focus-from-3.patch"),
+              (level_baseline, "N150-focus-from-difficulty.patch"),
+          ):
+              patch = Path(name).resolve()
+              with patch.open("wb") as output:
+                  diff = subprocess.run(
+                      ["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--",
+                       source.as_posix(), updated.as_posix()],
+                      stdout=output, check=False,
+                  )
+              if diff.returncode != 1 or b"GIT binary patch" not in patch.read_bytes():
+                  raise RuntimeError("Git did not produce a binary patch")
+              with tempfile.TemporaryDirectory() as work:
+                  target = Path(work, launcher)
+                  shutil.copyfile(source, target)
+                  subprocess.run(["git", "apply", "--check", "-p2", os.fspath(patch)], cwd=work, check=True)
+                  subprocess.run(["git", "apply", "-p2", os.fspath(patch)], cwd=work, check=True)
+                  actual = hashlib.sha256(target.read_bytes()).hexdigest()
+              if actual != expected:
+                  raise RuntimeError("Updated worker does not match the Windows build")
+              print(f"{name}: verified SHA-256 {expected}; patch bytes {patch.stat().st_size}")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: N150-focus
+          path: N150-focus-from-*.patch
+          if-no-files-found: error

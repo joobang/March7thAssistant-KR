@@ -1,0 +1,225 @@
+name: N150 event progress patch
+
+on:
+  push:
+    branches: [codex/n150-event-progress-patch]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  make-patch:
+    runs-on: windows-latest
+    env:
+      PYTHONHASHSEED: 0
+      SOURCE_DATE_EPOCH: 315532800
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 45946991171
+          name: March7thAssistant_3.7z
+          path: baseline
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46341798598
+          name: N150-focus-v2
+          path: focus-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46344466071
+          name: N150-mask
+          path: mask-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46345977401
+          name: N150-door-from-mask
+          path: door-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46346622211
+          name: N150-mask-level
+          path: level-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46347325764
+          name: N150-shop-card
+          path: card-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46348202182
+          name: N150-route
+          path: route-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46348956500
+          name: N150-route-confirm
+          path: confirm-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46349750820
+          name: N150-movement
+          path: movement-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46351935271
+          name: N150-door-edge
+          path: edge-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46353779120
+          name: N150-combat
+          path: combat-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46355990005
+          name: N150-event
+          path: event-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46357428248
+          name: N150-event-options
+          path: options-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46358292992
+          name: N150-event-rows
+          path: rows-patch
+      - uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 46359797304
+          name: N150-world-event
+          path: world-patch
+      - uses: astral-sh/setup-uv@v8.1.0
+        with:
+          version: "0.13.0"
+          python-version: "3.14.8"
+          enable-cache: true
+          prune-cache: false
+      - name: Install dependencies and prepare worker build
+        run: |
+          uv sync --group build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv run python -m tools.i18n compile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv run python build.py --task ocr
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build the worker and extract the baseline
+        run: |
+          uv run pyinstaller --distpath .\dist '.\March7th Assistant.spec' -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path updated | Out-Null
+          Copy-Item -LiteralPath '.\dist\March7th Assistant\March7th Assistant.exe' -Destination updated
+          & .\assets\binary\7za.exe e -y '-obaseline' 'baseline\March7thAssistant_3.7z' '-ir!March7th Assistant.exe'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Smoke-test the Windows worker
+        run: |
+          $folder = Join-Path $PWD 'dist\March7th Assistant'
+          $exe = Join-Path $folder 'March7th Assistant.exe'
+          $config = Join-Path $folder 'assets\config'
+          New-Item -ItemType Directory -Path $config -Force | Out-Null
+          Copy-Item -LiteralPath 'assets\configersion.txt' -Destination $config
+          $stdout = Join-Path $env:RUNNER_TEMP 'n150-worker-version.txt'
+          $proc = Start-Process -FilePath $exe -ArgumentList '--version' -WorkingDirectory $folder -RedirectStandardOutput $stdout -PassThru
+          if (-not $proc.WaitForExit(30000)) { Stop-Process -Id $proc.Id -Force; throw 'Worker startup timed out' }
+          $version = Get-Content -LiteralPath $stdout -Raw
+          if ($proc.ExitCode -ne 0 -or $version -notmatch '[0-9]+\.[0-9]+') { throw "Worker failed to print version (exit code $($proc.ExitCode))" }
+          Write-Host $version
+      - name: Generate and verify the binary patch
+        shell: pwsh
+        run: |
+          @'
+          import hashlib
+          import os
+          from pathlib import Path
+          import shutil
+          import subprocess
+          import tempfile
+
+          launcher = "March7th Assistant.exe"
+          original = Path("baseline", launcher)
+          focus = Path("focus", launcher)
+          mask = Path("mask", launcher)
+          door = Path("door", launcher)
+          level = Path("level", launcher)
+          card = Path("card", launcher)
+          route = Path("route", launcher)
+          confirm = Path("confirm", launcher)
+          movement = Path("movement", launcher)
+          edge = Path("edge", launcher)
+          combat = Path("combat", launcher)
+          event = Path("event", launcher)
+          options = Path("options", launcher)
+          rows = Path("rows", launcher)
+          world = Path("world", launcher)
+          updated = Path("updated", launcher)
+
+          def materialize(source, patch, destination):
+              destination.parent.mkdir()
+              patch = patch.resolve()
+              with tempfile.TemporaryDirectory() as work:
+                  target = Path(work, launcher)
+                  shutil.copyfile(source, target)
+                  subprocess.run(["git", "apply", "--check", "-p2", os.fspath(patch)], cwd=work, check=True)
+                  subprocess.run(["git", "apply", "-p2", os.fspath(patch)], cwd=work, check=True)
+                  if target.read_bytes() == source.read_bytes():
+                      raise RuntimeError(f"{patch.name} did not update the worker")
+                  shutil.copyfile(target, destination)
+
+          materialize(original, Path("focus-patch", "N150-focus-v2-from-3.patch"), focus)
+          materialize(focus, Path("mask-patch", "N150-mask-from-focus-v2.patch"), mask)
+          materialize(mask, Path("door-patch", "N150-door-from-mask.patch"), door)
+          materialize(door, Path("level-patch", "N150-level-from-door.patch"), level)
+          materialize(level, Path("card-patch", "N150-card-from-level.patch"), card)
+          materialize(card, Path("route-patch", "N150-route-from-card.patch"), route)
+          materialize(route, Path("confirm-patch", "N150-confirm-from-route.patch"), confirm)
+          materialize(confirm, Path("movement-patch", "N150-move-from-confirm.patch"), movement)
+          materialize(movement, Path("edge-patch", "N150-door-edge-from-movement.patch"), edge)
+          materialize(edge, Path("combat-patch", "N150-combat-from-door-edge.patch"), combat)
+          materialize(combat, Path("event-patch", "N150-event-from-combat.patch"), event)
+          materialize(event, Path("options-patch", "N150-event-options-from-event.patch"), options)
+          materialize(options, Path("rows-patch", "N150-event-rows-from-options.patch"), rows)
+          materialize(rows, Path("world-patch", "N150-world-event-from-rows.patch"), world)
+          expected = hashlib.sha256(updated.read_bytes()).hexdigest()
+          for source, name in ((world, "N150-event-progress-from-world.patch"), (rows, "N150-event-progress-from-rows.patch")):
+              patch = Path(name).resolve()
+              with patch.open("wb") as output:
+                  diff = subprocess.run(
+                      ["git", "diff", "--no-index", "--binary", "--no-ext-diff", "--",
+                       source.as_posix(), updated.as_posix()],
+                      stdout=output, check=False,
+                  )
+              if diff.returncode != 1 or b"GIT binary patch" not in patch.read_bytes():
+                  raise RuntimeError("Git did not produce a binary patch")
+              with tempfile.TemporaryDirectory() as work:
+                  target = Path(work, launcher)
+                  shutil.copyfile(source, target)
+                  subprocess.run(["git", "apply", "--check", "-p2", os.fspath(patch)], cwd=work, check=True)
+                  subprocess.run(["git", "apply", "-p2", os.fspath(patch)], cwd=work, check=True)
+                  actual = hashlib.sha256(target.read_bytes()).hexdigest()
+              if actual != expected:
+                  raise RuntimeError("Updated worker does not match the Windows build")
+              print(f"{name}: verified SHA-256 {expected}; patch bytes {patch.stat().st_size}")
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: N150-event-progress
+          path: N150-event-progress-from-*.patch
+          if-no-files-found: error

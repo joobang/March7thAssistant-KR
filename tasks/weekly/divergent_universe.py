@@ -869,11 +869,13 @@ class DivergentUniverse:
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         is_boss = self.current_stage.endswith("|首领")
         forward_attempts = 0
+        korean = du.game_language(cfg) == "ko_KR"
+        approach_seconds = 0.8 if korean else 3
 
         for _ in range(3):
             time.sleep(2)
             enemy_crop = (675 / 1920, 41 / 1080, 274 / 1920, 37 / 1080)
-            sprint = get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode
+            sprint = not korean and get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode
             auto.press_key_down("w")
             try:
                 time.sleep(0.2)
@@ -886,7 +888,8 @@ class DivergentUniverse:
                         break
                 else:
                     log.info("未检测到敌对目标")
-                time.sleep(0.8)
+                if not korean:
+                    time.sleep(0.8)
             finally:
                 try:
                     auto.press_key_up("w")
@@ -959,6 +962,8 @@ class DivergentUniverse:
             else:
                 self.process_stage = True
                 return
+        if korean:
+            raise RuntimeError("세 차례 시도 후 전투 진입을 확인하지 못했습니다. 현재 구역에서 탐사를 이어갈 수 있습니다.")
         log.info("多次尝试进入战斗失败")
         self.process_stage = True
 
@@ -1150,10 +1155,13 @@ class DivergentUniverse:
         return False
 
     def detect_random_door(self):
+        # On the N150 replay, HUD decorations scored near 0.02. Only a stronger
+        # candidate can drive movement in the Korean route.
+        threshold = 0.20 if du.game_language(cfg) == "ko_KR" else 0.01
         return auto.find_element(
             target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "door"},
             find_type="yolo",
-            threshold=0.01
+            threshold=threshold,
         )
         # LOWER = np.array([112, 82, 174])
         # UPPER = np.array([170, 126, 239])
@@ -1188,7 +1196,7 @@ class DivergentUniverse:
             frame = self.korean_frame()
             if self.open_korean_door(frame, frame.stage()):
                 return True
-        if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
+        if korean or get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
@@ -1255,7 +1263,7 @@ class DivergentUniverse:
         #     auto.press_key("w", 1.5)
 
         if stable_mode:
-            timeout = 60
+            timeout = min(timeout, 15) if korean else 60
 
         try:
             start_time = time.monotonic()

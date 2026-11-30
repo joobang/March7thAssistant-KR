@@ -553,3 +553,13 @@ def test_korean_route_waits_for_enabled_button_without_selecting_again(task):
     ImageDraw.Draw(image).rounded_rectangle((506, 635, 719, 666), radius=15, fill=(219, 236, 92))
     assert obj.check_title()
     auto.click_element_with_pos.assert_called_once_with(((506, 635), (720, 667)))
+
+
+def test_korean_door_detection_rejects_low_confidence_movement_targets(task, monkeypatch):
+    obj, auto, _ = task
+    obj.detect_random_door()
+    assert auto.find_element.call_args.kwargs["threshold"] == 0.20
+
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "zh_CN")
+    obj.detect_random_door()
+    assert auto.find_element.call_args.kwargs["threshold"] == 0.01

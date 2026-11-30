@@ -153,6 +153,10 @@ PROBES.update({
     "shop_card_upgrade": Probe(n150_area(18, 82, 385, 63), (
         Label("upgrade", "", "[상점] 구역 1개를 지정해 레벨+2", ("상점 구역 1개를 지정해 레벨+2",)),
     )),
+    "card_to_blank": Probe(n150_area(0, 0, 725, 150), (
+        Label("convert", "", "구역 1개를 지정해 공백 구역으로 변경한다 이후 우주 조각 150개를 획득한다",
+              ("구역 1개를 지정해 [공백] 구역으로 변경한다. 이후 우주 조각 150개를 획득한다.",)),
+    )),
     "card_upgrade": Probe(n150_area(40, 82, 340, 41), (Label("upgrade", "", "구역 1개를 지정해 레벨+1"),)),
     "world_door": Probe(n150_area(550, 374, 345, 134), (Label("open", "", "어디로나 문"),)),
     "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨"),)),
@@ -206,7 +210,7 @@ VERIFIED_KOREAN = {
     "report_content": {"report"},
     **{group: {label.id for label in PROBES[group].labels} for group in (
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
-        "mask_deck", "mask_effect", "mask_confirm", "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_upgrade", "event_confirm", "loot", "disconnect",
+        "mask_deck", "mask_effect", "mask_confirm", "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_to_blank", "card_upgrade", "event_confirm", "loot", "disconnect",
         "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm", "shop_card_upgrade",
         "mask_level_popup", "mask_level_close",
     )},
@@ -401,7 +405,9 @@ class KoreanFrame:
         probe = PROBES[group]
         rows = self.in_area(KOREAN_AREAS.get(group, probe.area))
         guard = KOREAN_GUARDS.get(group)
-        if group == "event_confirm":
+        if group == "card_confirm":
+            guarded = bool(self.find("title", "station_card") or self.is_blank_card_selection())
+        elif group == "event_confirm":
             guarded = self.is_event()
         elif group == "station_confirm":
             guarded = self.is_route_selection()
@@ -496,6 +502,18 @@ class KoreanFrame:
                     if sum(abs(box[0][0] - other[0][0]) < width * 0.06 for other, _ in possible) == 1]
         return [(station, self.auto.calculate_text_position(box, relative=False))
                 for box, station in sorted(distinct, key=lambda item: item[0][0][0])]
+
+    def is_blank_card_selection(self):
+        if not self.find("card_to_blank", "convert"):
+            return False
+        deck_labels = {compact(text) for _, (text, score) in self.in_area(n150_area(0, 10, 260, 270))
+                       if score >= MIN_CONFIDENCE}
+        return {"카드더미", "버린카드더미"} <= deck_labels
+
+    def has_selected_station_card(self):
+        names = {compact(label.candidate) for label in STATIONS}
+        return any(compact(text) in names and score >= MIN_CONFIDENCE
+                   for _, (text, score) in self.in_area(n150_area(770, 20, 170, 140)))
 
     def selected_shop_card(self):
         return any(compact(text) == "상점" and confidence >= MIN_CONFIDENCE

@@ -859,3 +859,65 @@ def test_korean_event_timeout_caps_total_dialogue_time(task):
 
     with pytest.raises(RuntimeError, match="3분"):
         obj.check_korean_event_progress(frame, 181)
+
+
+def test_cropped_blank_card_confirms_the_preselected_station(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (939, 611))
+    operation = row("구역1개를지정해공백구역으로변경한다이후우주조각150개를획득한다", x=24, y=1, width=401)
+    deck = row("카드더미", x=0, y=33, width=51)
+    discarded = row("버린카드더미", x=1, y=174, width=74)
+    selected = row("사건", x=713, y=29, width=30)
+    confirm = row("확인", x=812, y=569, width=29)
+
+    set_ocr(auto, operation, deck, selected, confirm)
+    assert not obj.check_title()
+    set_ocr(auto, operation, deck, discarded, confirm)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, operation, deck, discarded, selected, confirm)
+    assert obj.check_title()
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))
+
+
+def test_korean_loop_replays_wish_blank_card_and_route_across_stage_deadline(task, monkeypatch):
+    from PIL import Image
+
+    obj, auto, _ = task
+    clock = SimpleNamespace(now=0, monotonic=lambda: clock.now, sleep=lambda _: None)
+    monkeypatch.setitem(obj.loop.__func__.__globals__, "time", clock)
+    wish_title = row("당신의기적을선택하세요", x=95, y=67, width=170)
+    wish_confirm = row("확인", x=500, y=674, width=31)
+    blank_operation = row("구역1개를지정해공백구역으로변경한다이후우주조각150개를획득한다", x=24, y=1, width=401)
+    blank_confirm = row("확인", x=812, y=569, width=29)
+    route_title = row("다음행선지선택", x=50, y=50, width=94)
+    route_card = row("전투", x=401, y=465, width=38)
+    route_confirm = row("확인", x=601, y=681, width=29)
+    capture = iter([
+        (355, (1024, 768), (wish_title, wish_confirm)),
+        (356, (1024, 768), (wish_title, wish_confirm)),
+        (366, (939, 611), (blank_operation, row("카드더미", x=0, y=33, width=51),
+                           row("버린카드더미", x=1, y=174, width=74),
+                           row("사건", x=713, y=29, width=30), blank_confirm)),
+        (400, (1024, 768), (route_title, route_card, route_confirm)),
+        (401, (1024, 768), (route_title, route_card, route_confirm)),
+        (402, (1024, 768), ()),
+    ])
+
+    def take_screenshot(*args, **kwargs):
+        clock.now, size, rows = next(capture)
+        auto.screenshot = Image.new("RGB", size)
+        set_ocr(auto, *rows)
+
+    auto.take_screenshot.side_effect = take_screenshot
+    obj.check_korean_settlement = Mock(side_effect=lambda frame: clock.now == 402)
+    obj.finish_korean_run = Mock(return_value=True)
+
+    assert obj.loop()
+    assert [click.args[0] for click in auto.click_element_with_pos.call_args_list] == [
+        (button["box"][0], button["box"][2]) for button in (wish_confirm, blank_confirm, route_card, route_confirm)
+    ]

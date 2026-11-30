@@ -40,6 +40,7 @@ class DivergentUniverse:
         self._korean_world_event = (0, 0.0)
         self._korean_event_steps = 0
         self._korean_event_progress = None
+        self._korean_blank_confirm = None
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -360,6 +361,7 @@ class DivergentUniverse:
         korean = du.game_language(cfg) == "ko_KR"
         last_stage = ""
         last_progress = start_time
+        seen_selection_titles = set()
         entry_confirmed = False
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
@@ -367,6 +369,7 @@ class DivergentUniverse:
         self._korean_world_event = (0, 0.0)
         self._korean_event_steps = 0
         self._korean_event_progress = None
+        self._korean_blank_confirm = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -374,11 +377,11 @@ class DivergentUniverse:
                 if self.current_stage != last_stage:
                     last_stage = self.current_stage
                     last_progress = time.monotonic()
-                if time.monotonic() - last_progress > 360:
-                    raise RuntimeError("6분 동안 다음 구역 진입을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
+                    seen_selection_titles.clear()
                 auto.take_screenshot()
                 combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
                 if combat:
+                    self.check_korean_stage_deadline(last_progress)
                     self.process_stage = True
                     self.check_korean_auto_battle(auto_enabled)
                     time.sleep(0.6)
@@ -397,13 +400,27 @@ class DivergentUniverse:
                     return self.finish_korean_run()
 
                 stage = frame.stage()
-                if self.check_click_close(frame) or self.check_title(frame):
+                if self.check_click_close(frame):
+                    if "close_popup" not in seen_selection_titles:
+                        seen_selection_titles.add("close_popup")
+                        last_progress = time.monotonic()
+                    self.check_korean_stage_deadline(last_progress)
                     time.sleep(0.35)
                     continue
+                if self.check_title(frame):
+                    title = self._korean_selection[0]
+                    if title not in seen_selection_titles:
+                        seen_selection_titles.add(title)
+                        last_progress = time.monotonic()
+                    self.check_korean_stage_deadline(last_progress)
+                    time.sleep(0.35)
+                    continue
+                self.check_korean_stage_deadline(last_progress)
                 if self.open_korean_world_event(frame, stage):
                     time.sleep(0.35)
                     continue
                 if stage:
+                    self._korean_blank_confirm = None
                     self._korean_event_progress = None
                     self._korean_auto_request = None
                     self._korean_route_pending = None
@@ -449,6 +466,11 @@ class DivergentUniverse:
                 return result
 
             time.sleep(4)
+
+    @staticmethod
+    def check_korean_stage_deadline(last_progress):
+        if time.monotonic() - last_progress > 360:
+            raise RuntimeError("6분 동안 구역 진행을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
 
     def check_stage(self, stage=None, *, frame=None):
         if du.game_language(cfg) == "ko_KR":
@@ -1486,6 +1508,8 @@ class DivergentUniverse:
         if korean:
             frame = frame or self.korean_frame()
             found = frame.find("title")
+            if not found and frame.is_blank_card_selection():
+                found = ("station_card", None)
             if not found and frame.is_route_selection():
                 found = ("next_station", None)
             if not found and frame.mask_confirmation():
@@ -1506,6 +1530,8 @@ class DivergentUniverse:
                 self._korean_event_progress = None
             if title != "next_station":
                 self._korean_route_pending = None
+            if title != "station_card":
+                self._korean_blank_confirm = None
             self.process_korean_title(title, frame)
             return True
         log.info(f"检测到差分宇宙界面：{title}")
@@ -1601,6 +1627,9 @@ class DivergentUniverse:
         if confirm is None:
             raise RuntimeError(f"지원하지 않는 선택 화면입니다 ({title}).")
         if title == "station_card":
+            if frame.is_blank_card_selection():
+                self.process_korean_blank_card(frame)
+                return
             if frame.find("shop_card_upgrade", "upgrade"):
                 self.process_korean_shop_card_upgrade(frame)
                 return
@@ -1617,6 +1646,21 @@ class DivergentUniverse:
             button = refreshed.find(confirm, "confirm")
             if button:
                 auto.click_element_with_pos(button[1])
+
+    def process_korean_blank_card(self, frame):
+        confirmation = frame.find("card_confirm", "confirm")
+        if not confirmation or not frame.has_selected_station_card():
+            return
+        now = time.monotonic()
+        attempts, last_click = self._korean_blank_confirm or (0, 0)
+        if attempts and now - last_click < 1.5:
+            return
+        if attempts >= 2:
+            raise RuntimeError("공백 구역 변경 확인을 두 번 눌렀지만 화면이 바뀌지 않았습니다.")
+        if not auto.click_element_with_pos(confirmation[1]):
+            raise RuntimeError("공백 구역 변경 확인을 클릭하지 못했습니다.")
+        self._korean_blank_confirm = attempts + 1, now
+        log.info(f"공백 구역 변경 확인 입력 ({attempts + 1}/2)")
 
     def process_korean_shop_card_upgrade(self, frame):
         if frame.selected_shop_card():

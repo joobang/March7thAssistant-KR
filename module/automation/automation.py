@@ -121,6 +121,24 @@ class Automation(metaclass=SingletonMeta):
         self.ocr_result = []
         self._init_input()
 
+    @pause_guard
+    def turn_local_camera(self, horizontal):
+        """Move the relative pointer only while the local game owns focus."""
+        if sys.platform != "win32" or get_control_backend(cfg) != "local":
+            return False
+        import win32api
+        import win32con
+        import win32gui
+        from module.automation.input_base import begin_input_dispatch
+
+        window = Screenshot.get_window(self.window_title)
+        if not window or window._hWnd != win32gui.GetForegroundWindow():
+            return False
+        if not begin_input_dispatch(time.monotonic()):
+            return False
+        win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, horizontal, 0, 0, 0)
+        return True
+
     def _is_debug_enabled(self):
         """检查调试模式是否启用。"""
         if sys.platform != 'win32':

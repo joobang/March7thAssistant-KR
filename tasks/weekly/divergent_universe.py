@@ -370,6 +370,7 @@ class DivergentUniverse:
                 auto.take_screenshot()
                 combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
                 if combat:
+                    self.process_stage = True
                     self.check_korean_auto_battle(auto_enabled)
                     time.sleep(0.6)
                     continue
@@ -462,11 +463,15 @@ class DivergentUniverse:
         route = du.stage_route(station_id)
         new_stage = f"{current}/{total}|第{plane}位面|{station}"
         if new_stage != self.current_stage:
+            resume_after_battle = not self.current_stage and self.process_stage
             self.stage_finish = False
             self.current_stage = new_stage
             log.hr(f"当前阶段 {current}/{total}，第{plane}位面，区域：{station}", 2)
             if route == "battle":
-                self.process_battle_stage()
+                if du.game_language(cfg) == "ko_KR" and resume_after_battle:
+                    self.process_battle_stage_finish()
+                else:
+                    self.process_battle_stage()
             elif route == "walk":
                 auto.press_mouse()
                 time.sleep(2)
@@ -1112,7 +1117,7 @@ class DivergentUniverse:
 
     def process_korean_battle_finish(self):
         key = cfg.get_game_hotkey("hotkey_interact", "f")
-        for _ in range(4):
+        for attempt in range(3):
             frame = self.korean_frame()
             if self.stage_finish or self.check_click_close(frame) or self.check_title(frame):
                 return
@@ -1125,8 +1130,26 @@ class DivergentUniverse:
                 continue
             if self.process_korean_door(frame):
                 return
-            time.sleep(1)
+            if attempt == 1 and self.scan_for_korean_door(frame.stage()):
+                return
+            time.sleep(0.5)
         raise RuntimeError("전투 후 어디로나 문에 접근하거나 상호작용하지 못했습니다. 탐사 진도를 보존했습니다.")
+
+    def scan_for_korean_door(self, stage):
+        log.info("전투 후 문이 화면에 없어 제자리에서 주변을 확인합니다.")
+        for _ in range(8):
+            if not auto.turn_local_camera(420):
+                return False
+            time.sleep(0.2)
+            if not self.stage_visible():
+                return False
+            if not self.detect_random_door():
+                continue
+            frame = self.korean_frame()
+            if frame.stage() != stage:
+                return False
+            return self.process_korean_door(frame)
+        return False
 
     def process_leave(self):
         if du.game_language(cfg) == "ko_KR":
@@ -1435,6 +1458,8 @@ class DivergentUniverse:
         return True
 
     def process_korean_title(self, title, frame):
+        if title == "blessing":
+            self.process_stage = True
         now = time.monotonic()
         if self._korean_selection is None or self._korean_selection[0] != title:
             self._korean_selection = title, now

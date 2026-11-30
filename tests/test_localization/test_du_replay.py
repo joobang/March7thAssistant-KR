@@ -751,3 +751,36 @@ def test_event_station_options_follow_the_same_dialogue_transition(task):
     assert auto.click_element_with_pos.call_args.args == ((confirm["box"][0], confirm["box"][2]),)
     set_ocr(auto, header, confirm)
     assert not obj.check_title()
+
+
+def test_event_uses_separate_rows_when_both_options_award_shop(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (736, 615))
+    header = row("축복및방정식보기", x=506, y=17, width=105)
+    first = row("+최고의선택으로향한다", x=451, y=268, width=160)
+    second = row("+운명의종착지로향한다", x=450, y=363, width=161)
+    set_ocr(auto, header, first, row("레벨이Lv3인[상점]구역을1개획득한다", x=447, y=289, width=248),
+            second, row("'먹킷리스트'비콘이있는Lv1[상점]구역", x=446, y=383, width=246),
+            row("을1개획득한다", x=447, y=401, width=98))
+    frame = du.KoreanFrame(auto)
+
+    assert [station for station, _, _ in frame.event_choices] == ["shop", "shop"]
+    assert obj.check_title(frame)
+    auto.click_element_with_pos.assert_called_once_with((second["box"][0], second["box"][2]))
+
+
+def test_event_options_allow_rewards_without_station_names(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (736, 615))
+    header = row("축복및방정식보기", x=506, y=17, width=105)
+    first = row("+첫번째이야기를고른다", x=451, y=268, width=160)
+    second = row("+두번째이야기를고른다", x=450, y=363, width=161)
+    set_ocr(auto, header, first, row("우주 조각을 획득한다", x=447, y=289, width=200),
+            second, row("축복을 획득한다", x=446, y=383, width=180))
+
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((second["box"][0], second["box"][2]))

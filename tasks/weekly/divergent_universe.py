@@ -1613,15 +1613,18 @@ class DivergentUniverse:
                 log.info(f"사건 버튼 입력 {label}")
                 return
 
-        if frame.event_station_choices:
-            station, position = frame.event_station_choices[-1]
-            signature = tuple(choice for choice, _ in frame.event_station_choices)
+        if frame.event_choices:
+            station, _, position = frame.event_choices[-1]
+            signature = tuple(text for _, text, _ in frame.event_choices)
             if self._korean_event_choice and self._korean_event_choice[0] == signature:
                 return
             if not auto.click_element_with_pos(position):
                 raise RuntimeError("사건 구역 선택지를 클릭하지 못했습니다.")
             self._korean_event_choice = signature, time.monotonic()
-            log.info(f"사건 구역 선택 입력 {du.STATION_BY_ID[station]}")
+            if station:
+                log.info(f"사건 구역 선택 입력 {du.STATION_BY_ID[station]}")
+            else:
+                log.info("사건 선택지 입력")
             return
 
         if frame.event_control:

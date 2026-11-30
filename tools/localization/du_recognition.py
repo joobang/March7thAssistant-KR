@@ -510,6 +510,18 @@ class KoreanFrame:
             return self.find("mask_confirm", "confirm")
         return None
 
+    def world_event_prompt(self, key):
+        labels = []
+        for _, (text, confidence) in self.in_area(n150_area(500, 333, 463, 180)):
+            token = compact(text).strip("•·:").lower()
+            if confidence < MIN_CONFIDENCE:
+                continue
+            if token == "사건":
+                labels.append("label")
+            elif re.fullmatch(re.escape(key.lower()) + r"[→➜▷▸▶:>]*사건", token):
+                labels.append("key")
+        return labels[0] if len(labels) == 1 else None
+
     @cached_property
     def has_event_options_header(self):
         return any(compact(text) == "축복및방정식보기" and score >= MIN_CONFIDENCE

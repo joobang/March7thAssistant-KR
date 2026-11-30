@@ -784,3 +784,51 @@ def test_event_options_allow_rewards_without_station_names(task):
 
     assert obj.check_title()
     auto.click_element_with_pos.assert_called_once_with((second["box"][0], second["box"][2]))
+
+
+def test_event_prompt_interacts_even_when_model_has_not_run(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    cfg = obj.open_korean_world_event.__func__.__globals__["cfg"]
+    cfg.get_game_hotkey = lambda name, default: default
+    set_ocr(auto, row("(6/13) 제2차원-사건", x=30, y=10, width=170))
+    assert not obj.open_korean_world_event(du.KoreanFrame(auto), None)
+    auto.press_key.assert_not_called()
+
+    set_ocr(auto, row("F → 사건", x=575, y=400, width=85))
+    assert obj.open_korean_world_event(du.KoreanFrame(auto), None)
+    assert obj.open_korean_world_event(du.KoreanFrame(auto), None)
+    auto.press_key.assert_called_once_with("f")
+
+
+def test_separate_event_label_needs_verified_world_context(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    cfg = obj.open_korean_world_event.__func__.__globals__["cfg"]
+    cfg.get_game_hotkey = lambda name, default: default
+    set_ocr(auto, row("사건", x=622, y=406, width=34))
+    frame = du.KoreanFrame(auto)
+    auto.find_element.return_value = None
+
+    assert not obj.open_korean_world_event(frame, None)
+    assert obj.open_korean_world_event(frame, du.Stage(6, 13, 2, "event"))
+    auto.press_key.assert_called_once_with("f")
+
+
+def test_korean_world_event_approaches_during_an_unreadable_stage_header(task):
+    obj, auto, _ = task
+    frame = Mock(resolution=(1147, 851))
+    auto.screenshot_scale_factor = 1
+    auto.screenshot_pos = (0, 0)
+    obj.detect_events = Mock(return_value=[((495, 163), (598, 304))])
+    obj.detect_random_door = Mock()
+
+    obj.process_korean_event_world(frame, allow_door=False)
+
+    auto.press_key.assert_called_once_with("w", 0.25)
+    auto.press_key_down.assert_not_called()
+    obj.detect_random_door.assert_not_called()

@@ -10,7 +10,7 @@ from tasks.base.base import Base
 from tasks.base.task_steps import optional_reward
 from utils.date import Date
 from module.overview import plan
-from utils.game_key_templates import find_interact_prompt
+from utils.game_key_templates import find_interact_prompt, find_key_prompt
 from typing import Literal, Tuple, Optional
 import numpy as np
 import time
@@ -36,6 +36,8 @@ class DivergentUniverse:
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
         self._korean_event_choice = None
+        self._korean_world_event = (0, 0.0)
+        self._korean_event_steps = 0
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -360,6 +362,8 @@ class DivergentUniverse:
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
         self._korean_event_choice = None
+        self._korean_world_event = (0, 0.0)
+        self._korean_event_steps = 0
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -393,15 +397,22 @@ class DivergentUniverse:
                 if self.check_click_close(frame) or self.check_title(frame):
                     time.sleep(0.35)
                     continue
+                if self.open_korean_world_event(frame, stage):
+                    time.sleep(0.35)
+                    continue
                 if stage:
                     self._korean_auto_request = None
                     self._korean_route_pending = None
                     if self.open_korean_door(frame, stage):
                         time.sleep(2)
                         continue
-                    self.check_stage(stage)
-                    time.sleep(1)
+                    self.check_stage(stage, frame=frame)
+                    time.sleep(0.35 if du.stage_route(stage.station) == "event" else 1)
                     continue
+                # The world HUD and an event card remain detectable when
+                # the small stage-number text is clipped or unreadable.
+                if self.stage_visible():
+                    self.process_korean_event_world(frame, allow_door=False)
                 time.sleep(0.6)
                 continue
 
@@ -435,7 +446,7 @@ class DivergentUniverse:
 
             time.sleep(4)
 
-    def check_stage(self, stage=None):
+    def check_stage(self, stage=None, *, frame=None):
         if du.game_language(cfg) == "ko_KR":
             stage = stage or self.korean_frame().stage()
             if not stage:
@@ -468,6 +479,7 @@ class DivergentUniverse:
             resume_after_battle = not self.current_stage and self.process_stage
             self.stage_finish = False
             self.current_stage = new_stage
+            self._korean_event_steps = 0
             log.hr(f"当前阶段 {current}/{total}，第{plane}位面，区域：{station}", 2)
             if route == "battle":
                 if du.game_language(cfg) == "ko_KR" and resume_after_battle:
@@ -485,7 +497,10 @@ class DivergentUniverse:
                 auto.press_key("w", 2)
                 self.process_battle_stage_finish()
             elif route == "event":
-                self.process_event_stage()
+                if du.game_language(cfg) == "ko_KR":
+                    self.process_korean_event_world(frame or self.korean_frame())
+                else:
+                    self.process_event_stage()
             else:
                 if du.game_language(cfg) == "ko_KR":
                     raise RuntimeError(f"자동 이동을 지원하지 않는 구역입니다 ({station_id}).")
@@ -521,6 +536,8 @@ class DivergentUniverse:
             # 避免区域相同 反复重进
             self.current_stage = ""  # 重置当前关卡阶段
 
+        elif route == "event" and du.game_language(cfg) == "ko_KR":
+            self.process_korean_event_world(frame or self.korean_frame())
         elif self.process_stage and route in ("battle", "event"):
             self.process_battle_stage_finish()
 
@@ -631,6 +648,53 @@ class DivergentUniverse:
         width = max(0, bottom_right[0] - top_left[0])
         height = max(0, bottom_right[1] - top_left[1])
         return width * height
+
+    def open_korean_world_event(self, frame, stage):
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        prompt = frame.world_event_prompt(key)
+        if not prompt:
+            return False
+        # A distinct prompt in a verified event station is sufficient. If the
+        # stage line is missing, require the interaction key beside the label.
+        if prompt != "key" and (not stage or du.stage_route(stage.station) != "event"):
+            crop = du.n150_area(495, 333, 164, 180)
+            if key.lower() == "f":
+                key_visible = auto.find_element(
+                    "./assets/images/screen/divergent_universe/ko_interact_f.png", "image",
+                    0.90, crop=crop, scale_range=(0.6, 1.45),
+                )
+            else:
+                key_visible = find_key_prompt(auto, key.lower(), crop, scale_range=(0.6, 1.45))
+            if not key_visible:
+                return False
+        attempts, last_pressed = self._korean_world_event
+        now = time.monotonic()
+        if attempts and now - last_pressed < 1.5:
+            return True
+        if attempts >= 2:
+            raise RuntimeError("사건 안내가 그대로입니다. 상호작용 키를 두 번 눌렀지만 사건이 열리지 않았습니다.")
+        if auto.press_key(key) is False:
+            raise RuntimeError("사건 상호작용 키를 보내지 못했습니다.")
+        self._korean_world_event = attempts + 1, now
+        self._korean_event_steps = 0
+        log.info(f"사건 안내 확인. 상호작용 키 입력 ({attempts + 1}/2)")
+        return True
+
+    def process_korean_event_world(self, frame, *, allow_door=True):
+        events = self.detect_events()
+        if events:
+            if self._korean_event_steps >= 20:
+                raise RuntimeError("사건에 접근했지만 상호작용 안내를 찾지 못했습니다. 사건 앞에서 중간 인수를 실행해 주세요.")
+            width = frame.resolution[0] / auto.screenshot_scale_factor
+            center = auto.screenshot_pos[0] + width / 2
+            left, right = self.find_closest_event(events, center)
+            offset = (left[0] + right[0]) / 2 - center
+            key = "w" if abs(offset) <= width * 0.08 else ("a" if offset < 0 else "d")
+            if auto.press_key(key, 0.25) is False:
+                raise RuntimeError("사건 쪽으로 이동하는 키를 보내지 못했습니다.")
+            self._korean_event_steps += 1
+        elif allow_door and self.detect_random_door():
+            self.process_korean_door(frame)
 
     def process_event_stage(self):
         stable_mode = get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
@@ -1462,6 +1526,8 @@ class DivergentUniverse:
         return True
 
     def process_korean_title(self, title, frame):
+        if title == "event":
+            self._korean_world_event = (0, 0.0)
         if title == "blessing":
             self.process_stage = True
         now = time.monotonic()

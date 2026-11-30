@@ -522,6 +522,12 @@ class KoreanFrame:
                 labels.append("key")
         return labels[0] if len(labels) == 1 else None
 
+    def event_progress_text(self):
+        rows = self.in_area(KOREAN_EVENT_PANEL)
+        lines = [compact(text) for _, (text, score) in rows if score >= MIN_CONFIDENCE]
+        actions = tuple(sorted({line for line in lines if line in {"선택", "확인"}}))
+        return actions, "".join(lines)
+
     @cached_property
     def has_event_options_header(self):
         return any(compact(text) == "축복및방정식보기" and score >= MIN_CONFIDENCE

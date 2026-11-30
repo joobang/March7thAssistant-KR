@@ -11,6 +11,7 @@ from tasks.base.task_steps import optional_reward
 from utils.date import Date
 from module.overview import plan
 from utils.game_key_templates import find_interact_prompt, find_key_prompt
+from difflib import SequenceMatcher
 from typing import Literal, Tuple, Optional
 import numpy as np
 import time
@@ -38,6 +39,7 @@ class DivergentUniverse:
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_steps = 0
+        self._korean_event_progress = None
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -364,6 +366,7 @@ class DivergentUniverse:
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_steps = 0
+        self._korean_event_progress = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -401,6 +404,7 @@ class DivergentUniverse:
                     time.sleep(0.35)
                     continue
                 if stage:
+                    self._korean_event_progress = None
                     self._korean_auto_request = None
                     self._korean_route_pending = None
                     if self.open_korean_door(frame, stage):
@@ -1499,6 +1503,7 @@ class DivergentUniverse:
         if korean:
             if title != "event":
                 self._korean_event_choice = None
+                self._korean_event_progress = None
             if title != "next_station":
                 self._korean_route_pending = None
             self.process_korean_title(title, frame)
@@ -1525,22 +1530,40 @@ class DivergentUniverse:
         handlers[title]()
         return True
 
+    def check_korean_event_progress(self, frame, now):
+        actions, text = frame.event_progress_text()
+        if self._korean_event_progress is None:
+            self._korean_event_progress = now, now, actions, text
+            return
+        started, changed, previous_actions, previous_text = self._korean_event_progress
+        if now - started > 180:
+            raise RuntimeError("사건을 3분 안에 마치지 못했습니다.")
+        new_action = bool(set(actions) - set(previous_actions))
+        new_text = text and previous_text and SequenceMatcher(None, previous_text, text, autojunk=False).ratio() < 0.92
+        if new_action or new_text:
+            self._korean_event_progress = started, now, actions, text
+            log.info("사건 다음 페이지 확인")
+        elif not previous_text and text:
+            self._korean_event_progress = started, changed, actions, text
+        if not (new_action or new_text) and now - changed > 45:
+            raise RuntimeError("사건 화면이 45초 동안 진행되지 않았습니다.")
+
     def process_korean_title(self, title, frame):
         if title == "event":
             self._korean_world_event = (0, 0.0)
         if title == "blessing":
             self.process_stage = True
         now = time.monotonic()
+        if title == "event":
+            self.check_korean_event_progress(frame, now)
         if self._korean_selection is None or self._korean_selection[0] != title:
             self._korean_selection = title, now
             log.info(f"차분화 우주 선택 화면 {title}")
-        elif now - self._korean_selection[1] > 45:
+        elif title != "event" and now - self._korean_selection[1] > 45:
             if title == "next_station":
                 cards = [station for station, _ in frame.route_choices()]
                 confirm = "인식함" if frame.route_confirmation() else "인식하지 못함"
                 raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
-            if title == "event":
-                raise RuntimeError("사건 화면에서 진행 버튼이나 선택지를 확정하지 못했습니다.")
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":

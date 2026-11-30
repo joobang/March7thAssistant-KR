@@ -832,3 +832,30 @@ def test_korean_world_event_approaches_during_an_unreadable_stage_header(task):
     auto.press_key.assert_called_once_with("w", 0.25)
     auto.press_key_down.assert_not_called()
     obj.detect_random_door.assert_not_called()
+
+
+def test_korean_event_timeout_tracks_progress_across_multiple_pages(task):
+    obj, _, _ = task
+    frame = Mock()
+    frame.event_progress_text.side_effect = [
+        ((), "시뮬레이션우주당신은개척을시작했다"),
+        ((), "시뮬레이션우주당신은새로운선택을한다"),
+        ((), "구역선택상점을획득한다확인"),
+        ((), "구역선택상점을획득한다확인"),
+    ]
+    obj.check_korean_event_progress(frame, 0)
+    obj.check_korean_event_progress(frame, 30)
+    obj.check_korean_event_progress(frame, 49)
+    with pytest.raises(RuntimeError, match="45초"):
+        obj.check_korean_event_progress(frame, 95)
+
+
+def test_korean_event_timeout_caps_total_dialogue_time(task):
+    obj, _, _ = task
+    frame = Mock()
+    frame.event_progress_text.side_effect = [((), letter * 25) for letter in "가나다라마바"]
+    for now in (0, 40, 80, 120, 160):
+        obj.check_korean_event_progress(frame, now)
+
+    with pytest.raises(RuntimeError, match="3분"):
+        obj.check_korean_event_progress(frame, 181)

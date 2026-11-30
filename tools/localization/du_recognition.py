@@ -177,7 +177,7 @@ KOREAN_AREAS.update({
     "blessing_confirm": n150_area(832, 648, 148, 77),
     "curio_confirm": n150_area(845, 650, 150, 78),
     "discard_confirm": n150_area(845, 650, 150, 78),
-    "station_confirm": n150_area(320, 648, 372, 82),
+    "station_confirm": n150_area(290, 604, 480, 146),
     "station_1": n150_area(345, 374, 111, 181),
     "station_2": n150_area(480, 374, 128, 181),
     "station_3": n150_area(624, 374, 124, 181),
@@ -322,9 +322,14 @@ class KoreanFrame:
         probe = PROBES[group]
         rows = self.in_area(KOREAN_AREAS.get(group, probe.area))
         guard = KOREAN_GUARDS.get(group)
-        guarded = bool(guard and (self.is_event() if group == "event_confirm" else self.find(*guard)))
+        if group == "event_confirm":
+            guarded = self.is_event()
+        elif group == "station_confirm":
+            guarded = self.is_route_selection()
+        else:
+            guarded = bool(guard and self.find(*guard))
         if group.startswith("station_") and group[-1].isdigit():
-            guarded = bool(self.find("title", "next_station"))
+            guarded = self.is_route_selection()
         if group == "title" and only == "event":
             guarded = bool(self.find("du_header"))
         if guard and not guarded:
@@ -335,6 +340,50 @@ class KoreanFrame:
             if only is None or hit["id"] == only:
                 return hit["id"], self.auto.calculate_text_position(rows[hit["row"]][0], relative=False)
         return None
+
+    def is_route_selection(self):
+        label = next(label for label in PROBES["title"].labels if label.id == "next_station")
+        heading, verified = korean_label("title", label, self.registry)
+        header = self.in_area(n150_area(0, 0, 490, 124))
+        if verified and any(compact(text).lstrip("•·※.") == heading and score >= MIN_CONFIDENCE
+               for _, (text, score) in header):
+            return True
+
+        # The upper action bar and the reroll counter identify this screen
+        # even when the title is clipped or a decorative icon is merged into it.
+        actions = {compact(text) for _, (text, score) in self.in_area(n150_area(645, 0, 365, 120))
+                   if score >= MIN_CONFIDENCE}
+        if not {"구역설명", "현재경로보기"} <= actions:
+            return False
+        buttons = self.in_area(n150_area(300, 600, 410, 150))
+        return any(re.fullmatch(r"다시뽑기[0-9]+", compact(text)) and score >= MIN_CONFIDENCE
+                   for _, (text, score) in buttons)
+
+    def route_choices(self):
+        if not self.is_route_selection():
+            return []
+        aliases = {}
+        for label in STATIONS:
+            if stage_route(label.id) == "unsupported":
+                continue
+            for group in ("station_1", "station_2", "station_3"):
+                expected, verified = korean_label(group, label, self.registry)
+                if verified:
+                    for spelling in (expected, *map(compact, label.variants)):
+                        aliases.setdefault(spelling, set()).add(label.id)
+
+        possible = []
+        for box, (text, score) in self.in_area(n150_area(255, 336, 525, 223)):
+            matches = aliases.get(compact(text), ())
+            if len(matches) == 1 and score >= MIN_CONFIDENCE:
+                possible.append((box, next(iter(matches))))
+        # Do not click when the same card column contains competing OCR rows.
+        # Equal names on different cards are valid and preserve left-to-right order.
+        width = self.resolution[0] * self.viewport[2]
+        distinct = [(box, station) for box, station in possible
+                    if sum(abs(box[0][0] - other[0][0]) < width * 0.06 for other, _ in possible) == 1]
+        return [(station, self.auto.calculate_text_position(box, relative=False))
+                for box, station in sorted(distinct, key=lambda item: item[0][0][0])]
 
     def selected_shop_card(self):
         return any(compact(text) == "상점" and confidence >= MIN_CONFIDENCE

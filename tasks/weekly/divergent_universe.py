@@ -1314,6 +1314,8 @@ class DivergentUniverse:
         if korean:
             frame = frame or self.korean_frame()
             found = frame.find("title")
+            if not found and frame.is_route_selection():
+                found = ("next_station", None)
             if not found and frame.mask_confirmation():
                 found = ("mask", None)
             if not found and frame.is_event():
@@ -1357,6 +1359,10 @@ class DivergentUniverse:
             self._korean_selection = title, now
             log.info(f"차분화 우주 선택 화면 {title}")
         elif now - self._korean_selection[1] > 45:
+            if title == "next_station":
+                cards = [station for station, _ in frame.route_choices()]
+                confirm = "인식함" if frame.find("station_confirm", "confirm") else "인식하지 못함"
+                raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":
@@ -1429,8 +1435,7 @@ class DivergentUniverse:
                 elif name in cfg.divergent_station_priority:
                     priorities[station] = cfg.divergent_station_priority[name]
 
-        stations = [frame.find(f"station_{index}") for index in range(1, 4)]
-        choices = [station for station in stations if station and du.stage_route(station[0]) != "unsupported"]
+        choices = frame.route_choices()
         if choices:
             station, pos = min(choices, key=lambda choice: priorities.get(choice[0], 100))
             if not auto.click_element_with_pos(pos):
@@ -1442,7 +1447,7 @@ class DivergentUniverse:
             return
         time.sleep(0.8)
         if du.click_text(auto, cfg, "station_confirm", "confirm"):
-            log.info(f"다음 행선지 선택 {station}")
+            log.info(f"다음 행선지 확인 입력 {station}")
 
     def process_korean_event(self, frame):
         for action in ("select", "confirm"):

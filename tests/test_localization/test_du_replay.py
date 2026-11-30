@@ -504,3 +504,32 @@ def test_korean_shop_upgrade_confirms_the_selected_shop_card(task):
     set_ocr(auto, title, shop, confirm, upgrade)
     assert obj.check_title()
     auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))
+
+
+def test_korean_route_uses_recognized_positions_with_the_title_cropped_upward(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (988, 729))
+    title = row("다음행선지선택", x=46, y=17, width=96)
+    directions = row("현재경로보기", x=784, y=10, width=74)
+    help_text = row("구역설명", x=690, y=9, width=54)
+    battle = row("전투", x=401, y=464, width=38)
+    shop = row("상점", x=549, y=453, width=35)
+    forge = row("주조", x=688, y=453, width=35)
+    reroll = row("다시뽑기2", x=357, y=644, width=70)
+    confirm = row("확인", x=600, y=645, width=25)
+
+    set_ocr(auto, battle, shop, forge, confirm)
+    assert not obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    for header in ((title,), (directions, help_text, reroll)):
+        set_ocr(auto, *header, battle, shop, forge, confirm)
+        frame = du.KoreanFrame(auto)
+        assert [name for name, _ in frame.route_choices()] == ["battle", "shop", "forge"]
+        assert obj.check_title(frame)
+        assert [call.args[0] for call in auto.click_element_with_pos.call_args_list] == [
+            (battle["box"][0], battle["box"][2]), (confirm["box"][0], confirm["box"][2]),
+        ]
+        auto.click_element_with_pos.reset_mock()

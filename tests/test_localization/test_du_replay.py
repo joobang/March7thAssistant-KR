@@ -468,3 +468,20 @@ def test_korean_door_accepts_the_nearby_prompt_and_limits_retries(task):
     with pytest.raises(RuntimeError, match="두 번"):
         obj.open_korean_door(frame, stage)
     assert auto.press_key.call_count == 2
+
+
+def test_korean_mask_level_popup_supports_the_higher_close_label(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    close = row("빈곳을클릭해닫기", x=438, y=561, width=106)
+    level = row("가면레벨업완료", x=692, y=443, width=91)
+
+    set_ocr(auto, close)
+    assert not obj.check_click_close()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, level, close)
+    assert obj.check_click_close()
+    auto.click_element_with_pos.assert_called_once_with((close["box"][0], close["box"][2]))

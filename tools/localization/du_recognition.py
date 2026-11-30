@@ -139,6 +139,12 @@ PROBES.update({
     "entry_confirm": Probe(n150_area(528, 405, 245, 153), (
         Label("confirm", "", "확인"),
     )),
+    "mask_level_popup": Probe(n150_area(550, 335, 380, 220), (
+        Label("level_up", "", "가면 레벨업 완료"),
+    )),
+    "mask_level_close": Probe(n150_area(345, 460, 335, 285), (
+        Label("close", "", "빈 곳을 클릭해 닫기"),
+    )),
     "close_popup": Probe(n150_area(395, 590, 240, 158), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
     "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
     "card_confirm": Probe(n150_area(795, 635, 142, 82), (Label("confirm", "", "확인"),)),
@@ -197,6 +203,7 @@ VERIFIED_KOREAN = {
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
         "mask_deck", "mask_effect", "mask_confirm", "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_upgrade", "event_confirm", "loot", "disconnect",
         "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm",
+        "mask_level_popup", "mask_level_close",
     )},
     **{f"station_{index}": {"battle", "elite", "event", "reward", "wealth", "shop", "forge", "boss", "rest", "abnormal", "blank"}
        for index in range(1, 4)},
@@ -204,6 +211,7 @@ VERIFIED_KOREAN = {
 
 # Short tokens only become actionable alongside an independently recognized screen.
 KOREAN_GUARDS = {
+    "mask_level_close": ("mask_level_popup", "level_up"),
     "mask_confirm": ("mask_deck", "deck"),
     "entry_confirm": ("entry_warning", "no_points"),
     "equation_confirm": ("title", "equation"),

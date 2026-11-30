@@ -378,7 +378,7 @@ class DivergentUniverse:
                     last_progress = time.monotonic()
                 if time.monotonic() - last_progress > 360:
                     raise RuntimeError("6분 동안 다음 구역 진입을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
-                if self.check_title(frame) or self.check_click_close(frame):
+                if self.check_click_close(frame) or self.check_title(frame):
                     time.sleep(1)
                     continue
                 if stage:
@@ -2054,7 +2054,12 @@ class DivergentUniverse:
         检查并点击 “点击空白处关闭” 或 “点击领取今日补给” 的按钮
         """
         if du.game_language(cfg) == "ko_KR":
-            found = (frame or self.korean_frame()).find("close_popup")
+            frame = frame or self.korean_frame()
+            level_up = frame.find("mask_level_close", "close")
+            if level_up and auto.click_element_with_pos(level_up[1]):
+                log.info("가면 레벨업 알림 닫기")
+                return True
+            found = frame.find("close_popup")
             return bool(found and auto.click_element_with_pos(found[1]))
         if auto.click_element(("点击空白处关闭", "点击领取今日补给"), 'text', None, crop=(816 / 1920, 778 / 1080, 284 / 1920, 298 / 1080), include=True):
             log.info(f"检测到 “{auto.matched_text}” 的按钮，尝试点击")

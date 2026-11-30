@@ -35,6 +35,7 @@ class DivergentUniverse:
         self._korean_route_pending = None
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
+        self._korean_event_choice = None
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -358,6 +359,7 @@ class DivergentUniverse:
         entry_confirmed = False
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
+        self._korean_event_choice = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -1420,7 +1422,7 @@ class DivergentUniverse:
                 found = ("next_station", None)
             if not found and frame.mask_confirmation():
                 found = ("mask", None)
-            if not found and frame.is_event():
+            if not found and (frame.is_event() or self.pending_korean_event_confirmation(frame)):
                 found = ("event", None)
         else:
             found = du.find_text(auto, cfg, "title")
@@ -1431,6 +1433,8 @@ class DivergentUniverse:
 
         title, _ = found
         if korean:
+            if title != "event":
+                self._korean_event_choice = None
             if title != "next_station":
                 self._korean_route_pending = None
             self.process_korean_title(title, frame)
@@ -1582,7 +1586,23 @@ class DivergentUniverse:
         log.info(f"다음 행선지 확인 입력 {station} ({source}, {attempts + 1}/2)")
         time.sleep(0.65)
 
+    def pending_korean_event_confirmation(self, frame):
+        if self._korean_event_choice is None:
+            return None
+        _, pressed_at = self._korean_event_choice
+        if time.monotonic() - pressed_at >= 15:
+            self._korean_event_choice = None
+            return None
+        return frame.event_choice_confirmation()
+
     def process_korean_event(self, frame):
+        confirmation = self.pending_korean_event_confirmation(frame)
+        if confirmation:
+            if not auto.click_element_with_pos(confirmation):
+                raise RuntimeError("사건 구역 선택 확인을 클릭하지 못했습니다.")
+            self._korean_event_choice = None
+            log.info("사건 구역 선택 확인 입력")
+            return
         if not frame.is_event():
             return
         for action, label in (("confirm", "확인"), ("select", "선택")):
@@ -1592,6 +1612,17 @@ class DivergentUniverse:
                     raise RuntimeError(f"사건의 '{label}' 버튼 클릭을 보내지 못했습니다.")
                 log.info(f"사건 버튼 입력 {label}")
                 return
+
+        if frame.event_station_choices:
+            station, position = frame.event_station_choices[-1]
+            signature = tuple(choice for choice, _ in frame.event_station_choices)
+            if self._korean_event_choice and self._korean_event_choice[0] == signature:
+                return
+            if not auto.click_element_with_pos(position):
+                raise RuntimeError("사건 구역 선택지를 클릭하지 못했습니다.")
+            self._korean_event_choice = signature, time.monotonic()
+            log.info(f"사건 구역 선택 입력 {du.STATION_BY_ID[station]}")
+            return
 
         if frame.event_control:
             if not auto.click_element_with_pos(frame.event_control):

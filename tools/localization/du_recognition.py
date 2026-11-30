@@ -510,7 +510,53 @@ class KoreanFrame:
             return self.find("mask_confirm", "confirm")
         return None
 
+    @cached_property
+    def has_event_options_header(self):
+        return any(compact(text) == "축복및방정식보기" and score >= MIN_CONFIDENCE
+                   for _, (text, score) in self.in_area(n150_area(620, 15, 404, 100)))
+
+    def event_choice_confirmation(self):
+        if not self.has_event_options_header:
+            return None
+        rows = self.in_area(KOREAN_EVENT_PANEL)
+        status, hits = korean_match("event_confirm", PROBES["event_confirm"], rows,
+                                    self.registry, only="confirm", guarded=True)
+        if status == "matched":
+            return self.auto.calculate_text_position(rows[hits[0]["row"]][0], relative=False)
+        return None
+
+    @cached_property
+    def event_station_choices(self):
+        if not self.has_event_options_header:
+            return []
+        stations = {compact(label.candidate): label.id for label in STATIONS}
+        stations.update({"전튀": "battle", "주죄": "forge"})
+        rows = self.in_area(KOREAN_EVENT_PANEL)
+        choices = []
+        width, height = self.resolution
+        for box, (text, score) in rows:
+            reward = re.fullmatch(r"[\[【]([가-힣]{2,3})[\]】]?구역을획득할수있다[.!]?", compact(text))
+            if reward is None or score < MIN_CONFIDENCE:
+                continue
+            station = stations.get(reward[1])
+            if not station:
+                continue
+            x, y = box[0]
+            # An option heading directly above the reward distinguishes
+            # clickable rows from mentions of station rewards in dialogue.
+            heading = [title for title, (label, confidence) in rows if confidence >= MIN_CONFIDENCE
+                       and len(compact(label)) >= 7 and abs(title[0][0] - x) <= width * 0.045
+                       and height * 0.015 <= y - title[0][1] <= height * 0.055]
+            if len(heading) == 1:
+                choices.append((y, station, heading[0]))
+        if len({station for _, station, _ in choices}) < 2:
+            return []
+        return [(station, self.auto.calculate_text_position(box, relative=False))
+                for _, station, box in sorted(choices, key=lambda item: item[0])]
+
     def is_event(self):
+        if self.event_station_choices:
+            return True
         header = self.find("du_header")
         if header and self.find("title", "event"):
             return True

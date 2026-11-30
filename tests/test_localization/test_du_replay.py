@@ -722,3 +722,32 @@ def test_korean_event_uses_rescaled_control_with_imperfect_heading(task):
     set_ocr(auto, row("16사건:", x=25, y=42, width=43, confidence=0.83))
     assert obj.check_title()
     auto.click_element_with_pos.assert_called_once_with(((672, 405), (676, 409)))
+
+
+def test_event_station_options_follow_the_same_dialogue_transition(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (826, 711))
+    header = row("축복 및 방정식 보기", x=579, y=39, width=105)
+    battle = row("+가장 험난한 곳으로 향한다", x=522, y=201, width=183)
+    battle_reward = row("[전튀]구역을획득할수있다", x=519, y=223, width=171)
+    forge = row("+장비를 업그레이드할 수 있는 곳으로 향한다", x=523, y=394, width=249)
+    forge_reward = row("[주죄구역을획득할수있다", x=520, y=414, width=169)
+    shop = row("+더러운 돈을 펑펑 쓸 수 있는 곳으로 향한다", x=523, y=488, width=244)
+    shop_reward = row("[상점]구역을획득할수있다", x=520, y=510, width=169)
+    confirm = row("확인", x=640, y=630, width=30)
+
+    set_ocr(auto, header, confirm)
+    assert not obj.check_title()
+    set_ocr(auto, battle, battle_reward, forge, forge_reward, shop, shop_reward)
+    assert not obj.check_title()
+    set_ocr(auto, header, battle, battle_reward, forge, forge_reward, shop, shop_reward)
+    assert obj.check_title()
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((shop["box"][0], shop["box"][2]))
+    set_ocr(auto, header, confirm)
+    assert obj.check_title()
+    assert auto.click_element_with_pos.call_args.args == ((confirm["box"][0], confirm["box"][2]),)
+    set_ocr(auto, header, confirm)
+    assert not obj.check_title()

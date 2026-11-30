@@ -1,6 +1,7 @@
 """Divergent Universe OCR rules shared by the task and collector replay."""
 
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 import re
 
@@ -406,7 +407,7 @@ class KoreanFrame:
         rows = self.in_area(KOREAN_AREAS.get(group, probe.area))
         guard = KOREAN_GUARDS.get(group)
         if group == "card_confirm":
-            guarded = bool(self.find("title", "station_card") or self.is_blank_card_selection())
+            guarded = bool(self.find("title", "station_card") or self.station_card_replacement_kind)
         elif group == "event_confirm":
             guarded = self.is_event()
         elif group == "station_confirm":
@@ -503,12 +504,44 @@ class KoreanFrame:
         return [(station, self.auto.calculate_text_position(box, relative=False))
                 for box, station in sorted(distinct, key=lambda item: item[0][0][0])]
 
-    def is_blank_card_selection(self):
-        if not self.find("card_to_blank", "convert"):
-            return False
-        deck_labels = {compact(text) for _, (text, score) in self.in_area(n150_area(0, 10, 260, 270))
+    @cached_property
+    def station_card_replacement_kind(self):
+        deck_labels = {compact(text) for _, (text, score) in self.in_area(n150_area(0, 10, 260, 285))
                        if score >= MIN_CONFIDENCE}
-        return {"카드더미", "버린카드더미"} <= deck_labels
+        if not {"카드더미", "버린카드더미"} <= deck_labels:
+            return None
+        if self.find("card_to_blank", "convert"):
+            return "공백"
+        expected = "구역1개를지정하고같은레벨의랜덤구역으로변경한다"
+        for _, (text, score) in self.in_area(n150_area(0, 12, 725, 118)):
+            token = compact(text).replace(",", "").replace(".", "")
+            if (score >= MIN_CONFIDENCE and "지정하고" in token
+                    and re.search(r"구역으로[변민]경한다$", token)
+                    and SequenceMatcher(None, expected, token).ratio() >= 0.70):
+                return "같은 레벨의 랜덤"
+        return None
+
+    def card_replacement_confirmation(self):
+        found = self.find("card_confirm", "confirm")
+        if found:
+            return found[1]
+        # The active light button and both deck headings corroborate a
+        # low-confidence reading of the exact confirmation label.
+        if not self.station_card_replacement_kind or not hasattr(self.image, "crop"):
+            return None
+        labels = [box for box, (text, score) in self.in_area(PROBES["card_confirm"].area)
+                  if compact(text) == "확인" and score >= 0.75]
+        if len(labels) != 1:
+            return None
+        box = labels[0]
+        left, top = map(int, box[0])
+        right, bottom = map(int, box[2])
+        padding = max(2, (bottom - top) // 3)
+        button = self.image.crop((left - padding, top, right + padding, bottom)).convert("L")
+        histogram = button.histogram()
+        if sum(histogram[200:]) < button.width * button.height * 0.60:
+            return None
+        return self.auto.calculate_text_position(box, relative=False)
 
     def has_selected_station_card(self):
         names = {compact(label.candidate) for label in STATIONS}

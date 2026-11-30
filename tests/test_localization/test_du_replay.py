@@ -884,3 +884,25 @@ def test_korean_loop_replays_wish_blank_card_and_route_across_stage_deadline(tas
     assert [click.args[0] for click in auto.click_element_with_pos.call_args_list] == [
         (button["box"][0], button["box"][2]) for button in (wish_confirm, blank_confirm, route_card, route_confirm)
     ]
+
+
+def test_same_level_card_reroll_accepts_noisy_description_and_verified_button(task):
+    from PIL import Image, ImageDraw
+
+    obj, auto, _ = task
+    image = Image.new("RGB", (726, 510))
+    auto.screenshot = image
+    heading = row("스테이션카드선택", x=1, y=0, width=88)
+    operation = row("역음개지정하고갈은레별의변구역으로민경한다", x=22, y=32, width=223, confidence=0.92)
+    deck = row("카드더미", x=0, y=57, width=39)
+    discarded = row("버린카드더미", x=0, y=166, width=59)
+    selected = row("사건", x=551, y=54, width=24)
+    confirm = row("확인", x=628, y=473, width=23, confidence=0.79)
+    set_ocr(auto, heading, operation, deck, discarded, selected, confirm)
+
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    ImageDraw.Draw(image).rounded_rectangle((560, 470, 719, 490), radius=10, fill="white")
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))

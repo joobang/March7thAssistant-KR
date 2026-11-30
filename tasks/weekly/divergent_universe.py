@@ -39,7 +39,7 @@ class DivergentUniverse:
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_progress = None
-        self._korean_blank_confirm = None
+        self._korean_card_replacement_confirm = None
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -368,7 +368,7 @@ class DivergentUniverse:
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_progress = None
-        self._korean_blank_confirm = None
+        self._korean_card_replacement_confirm = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -419,7 +419,7 @@ class DivergentUniverse:
                     time.sleep(0.35)
                     continue
                 if stage:
-                    self._korean_blank_confirm = None
+                    self._korean_card_replacement_confirm = None
                     self._korean_event_progress = None
                     self._korean_auto_request = None
                     self._korean_route_pending = None
@@ -1389,7 +1389,7 @@ class DivergentUniverse:
         if korean:
             frame = frame or self.korean_frame()
             found = frame.find("title")
-            if not found and frame.is_blank_card_selection():
+            if not found and frame.station_card_replacement_kind:
                 found = ("station_card", None)
             if not found and frame.is_route_selection():
                 found = ("next_station", None)
@@ -1412,7 +1412,7 @@ class DivergentUniverse:
             if title != "next_station":
                 self._korean_route_pending = None
             if title != "station_card":
-                self._korean_blank_confirm = None
+                self._korean_card_replacement_confirm = None
             self.process_korean_title(title, frame)
             return True
         log.info(f"检测到差分宇宙界面：{title}")
@@ -1508,8 +1508,8 @@ class DivergentUniverse:
         if confirm is None:
             raise RuntimeError(f"지원하지 않는 선택 화면입니다 ({title}).")
         if title == "station_card":
-            if frame.is_blank_card_selection():
-                self.process_korean_blank_card(frame)
+            if frame.station_card_replacement_kind:
+                self.process_korean_card_replacement(frame)
                 return
             if frame.find("shop_card_upgrade", "upgrade"):
                 self.process_korean_shop_card_upgrade(frame)
@@ -1528,20 +1528,20 @@ class DivergentUniverse:
             if button:
                 auto.click_element_with_pos(button[1])
 
-    def process_korean_blank_card(self, frame):
-        confirmation = frame.find("card_confirm", "confirm")
+    def process_korean_card_replacement(self, frame):
+        confirmation = frame.card_replacement_confirmation()
         if not confirmation or not frame.has_selected_station_card():
             return
         now = time.monotonic()
-        attempts, last_click = self._korean_blank_confirm or (0, 0)
+        attempts, last_click = self._korean_card_replacement_confirm or (0, 0)
         if attempts and now - last_click < 1.5:
             return
         if attempts >= 2:
-            raise RuntimeError("공백 구역 변경 확인을 두 번 눌렀지만 화면이 바뀌지 않았습니다.")
-        if not auto.click_element_with_pos(confirmation[1]):
-            raise RuntimeError("공백 구역 변경 확인을 클릭하지 못했습니다.")
-        self._korean_blank_confirm = attempts + 1, now
-        log.info(f"공백 구역 변경 확인 입력 ({attempts + 1}/2)")
+            raise RuntimeError("구역 변경 확인을 두 번 눌렀지만 화면이 바뀌지 않았습니다.")
+        if not auto.click_element_with_pos(confirmation):
+            raise RuntimeError("구역 변경 확인을 클릭하지 못했습니다.")
+        self._korean_card_replacement_confirm = attempts + 1, now
+        log.info(f"{frame.station_card_replacement_kind} 구역 변경 확인 입력 ({attempts + 1}/2)")
 
     def process_korean_shop_card_upgrade(self, frame):
         if frame.selected_shop_card():

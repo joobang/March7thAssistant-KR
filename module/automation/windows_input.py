@@ -313,6 +313,20 @@ class WindowsInputApi:
     def foreground(self):
         return self.gui.GetForegroundWindow()
 
+    def foreground_game_title(self, process_name):
+        hwnd = self.foreground()
+        if not hwnd:
+            return None
+        try:
+            title = self.gui.GetWindowText(hwnd)
+        except self._pywin_error:
+            return None
+        if title:
+            window, problem = self.inspect(title, process_name)
+            if window and problem is None and window.hwnd == hwnd and self.foreground() == hwnd:
+                return title
+        return None
+
     def focus(self, window, expected, watch=None):
         def allowed():
             return (self.foreground() == expected and self.identity(window.hwnd) == window

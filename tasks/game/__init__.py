@@ -132,6 +132,28 @@ def prepare_local_takeover():
         raise GameStartupUnavailable(f"无法接管本地游戏：{error}") from error
 
 
+def prepare_korean_local_takeover():
+    """Accept the running local client even if Windows denies automatic foreground activation."""
+    api = WindowsInputApi()
+    controller = StarRailController(cfg=cfg, logger=log)
+
+    def ready():
+        pause_ctl.checkpoint()
+        title = api.foreground_game_title(controller.process_name)
+        if title:
+            if title != controller.window_name:
+                os.environ["MARCH7TH_GAME_TITLE_NAME"] = title
+                auto.reload_connection()
+            return True
+        return controller.switch_to_game()
+
+    log.info("붕괴: 스타레일 창을 확인합니다. 자동으로 전환되지 않으면 게임 창을 직접 클릭해 주세요.")
+    if not wait_until(ready, WINDOW_WAIT_SECONDS):
+        raise GameStartupUnavailable("붕괴: 스타레일 창을 확인하지 못했습니다. 게임이 열린 상태에서 창을 앞으로 가져와 주세요.")
+    pause_ctl.checkpoint()
+    log.info("붕괴: 스타레일 창 연결 확인")
+
+
 def connect_to_running_cloud_game():
     """有限重试连接已有云游戏会话。"""
     attempts = 3

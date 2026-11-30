@@ -118,6 +118,7 @@ def n150_area(x, y, width, height):
 
 KOREAN_STAGE_AREA = n150_area(10, 4, 275, 34)
 KOREAN_WEEKLY_SCORE_AREA = n150_area(70, 673, 190, 60)
+KOREAN_EVENT_PANEL = n150_area(620, 58, 404, 696)
 KOREAN_AREAS = {
     "mode": n150_area(220, 170, 200, 238),
 }
@@ -157,7 +158,7 @@ PROBES.update({
     "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨"),)),
     "report_content": Probe(n150_area(345, 235, 311, 65), (Label("report", "", "차분화 우주 구축 내용"),)),
     "du_header": Probe(n150_area(35, 33, 116, 33), (Label("header", "", "차분화 우주"),)),
-    "event_confirm": Probe(n150_area(692, 100, 332, 590), (
+    "event_confirm": Probe(KOREAN_EVENT_PANEL, (
         Label("confirm", "", "확인"), Label("select", "", "선택"),
     )),
     "loot": Probe(n150_area(585, 385, 305, 85), (
@@ -510,14 +511,19 @@ class KoreanFrame:
         return None
 
     def is_event(self):
-        if not self.find("du_header"):
-            return False
-        if self.find("title", "event"):
+        header = self.find("du_header")
+        if header and self.find("title", "event"):
             return True
-        # Some captures omit the short header but retain the event narrator
-        # in the right-hand panel.
-        return any(compact(text) in {"시뮬레이션우주", "시물레이션우주"} and score >= MIN_CONFIDENCE
-                   for _, (text, score) in self.in_area(n150_area(695, 75, 300, 415)))
+        # Speaker tags occupy the leading column of the event transcript.
+        narrators = [box[0] for box, (text, score) in self.in_area(n150_area(620, 58, 225, 502))
+                     if compact(text) in {"시뮬레이션우주", "시물레이션우주"} and score >= MIN_CONFIDENCE]
+        if header and narrators:
+            return True
+        # A clipped header can be replaced by two aligned speaker tags on
+        # separate dialogue blocks, never by a generic choice label alone.
+        width, height = self.resolution
+        return any(abs(x - px) <= width * 0.025 and abs(y - py) >= height * 0.05
+                   for i, (x, y) in enumerate(narrators) for px, py in narrators[:i])
 
     def is_report(self):
         return bool(self.find("report_heading") and self.find("report_content"))

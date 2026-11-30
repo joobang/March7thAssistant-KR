@@ -1469,6 +1469,8 @@ class DivergentUniverse:
                 cards = [station for station, _ in frame.route_choices()]
                 confirm = "인식함" if frame.route_confirmation() else "인식하지 못함"
                 raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
+            if title == "event":
+                raise RuntimeError("사건 화면에서 진행 버튼이나 선택지를 확정하지 못했습니다.")
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":
@@ -1581,23 +1583,31 @@ class DivergentUniverse:
         time.sleep(0.65)
 
     def process_korean_event(self, frame):
-        for action in ("select", "confirm"):
+        if not frame.is_event():
+            return
+        for action, label in (("confirm", "확인"), ("select", "선택")):
             button = frame.find("event_confirm", action)
             if button:
-                auto.click_element_with_pos(button[1])
+                if not auto.click_element_with_pos(button[1]):
+                    raise RuntimeError(f"사건의 '{label}' 버튼 클릭을 보내지 못했습니다.")
+                log.info(f"사건 버튼 입력 {label}")
                 return
-        right_panel = du.n150_area(679, 69, 332, 659)
+
+        auto.take_screenshot(crop=du.KOREAN_EVENT_PANEL)
         for icon in ("event_next", "event_choose", "event_leave"):
             if auto.click_element(f"./assets/images/screen/divergent_universe/{icon}.png",
-                                  "image", 0.9, crop=right_panel, scale_range=(0.55, 1)):
+                                  "image", 0.9, take_screenshot=False, scale_range=(0.45, 1)):
+                log.info("사건 진행 버튼 이미지 클릭")
                 return
         candidates = auto.find_element("./assets/images/screen/divergent_universe/event_option.png",
-                                       "image_with_multiple_targets", 0.9, crop=right_panel)
+                                       "image_with_multiple_targets", 0.9, take_screenshot=False)
         if not candidates:
             candidates = auto.find_element("./assets/images/screen/divergent_universe/event_option.png",
-                                           "image_with_multiple_targets", 0.9, crop=right_panel, scale_range=0.6)
+                                           "image_with_multiple_targets", 0.9, take_screenshot=False, scale_range=0.6)
         if candidates:
-            auto.click_element_with_pos(max(candidates, key=lambda box: box[0][1]))
+            if not auto.click_element_with_pos(max(candidates, key=lambda box: box[0][1])):
+                raise RuntimeError("사건 선택지 클릭을 보내지 못했습니다.")
+            log.info("사건 선택지 입력")
 
     def process_mask(self):
         """

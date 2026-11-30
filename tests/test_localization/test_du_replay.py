@@ -663,3 +663,43 @@ def test_korean_door_scan_turns_in_place_until_a_door_appears(task):
     obj.process_korean_door.assert_called_once_with(frame)
     auto.press_key.assert_not_called()
     auto.press_mouse.assert_not_called()
+
+
+def test_clipped_korean_event_chooses_bottom_button_from_transcript(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (769, 430))
+    first = row("시물레이션우주", x=502, y=58, width=86)
+    second = row("시물레이션우주", x=502, y=121, width=86)
+    select = {"text": "선택", "confidence": 0.99,
+              "box": [[539, 370], [568, 370], [568, 389], [539, 389]]}
+
+    set_ocr(auto, first, select)
+    assert not obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, first, second, select)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((select["box"][0], select["box"][2]))
+    auto.click_element.assert_not_called()
+
+
+def test_korean_event_confirms_next_frame_without_reselecting(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (769, 430))
+    transcript = (row("시뮬레이션 우주", x=502, y=58, width=86),
+                  row("시뮬레이션 우주", x=503, y=121, width=86))
+    select = row("선택", x=539, y=374, width=29)
+    confirm = row("확인", x=644, y=397, width=33)
+
+    set_ocr(auto, *transcript, select, confirm)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))
+    auto.click_element_with_pos.reset_mock()
+
+    set_ocr(auto, row("(5/13) 제2차원-사건", x=35, y=11, width=142))
+    assert not obj.check_title()
+    auto.click_element_with_pos.assert_not_called()

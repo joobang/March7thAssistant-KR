@@ -645,3 +645,21 @@ def test_korean_auto_battle_only_toggles_once_for_confirmed_off_state(task):
         obj.check_korean_auto_battle(state)
 
     auto.press_key.assert_called_once_with("v")
+
+
+def test_korean_door_scan_turns_in_place_until_a_door_appears(task):
+    obj, auto, _ = task
+    stage = du.Stage(3, 13, 1, "battle")
+    frame = Mock()
+    frame.stage.return_value = stage
+    obj.korean_frame = Mock(return_value=frame)
+    auto.turn_local_camera.return_value = True
+    obj.stage_visible = Mock(return_value=True)
+    obj.detect_random_door = Mock(side_effect=[None, ((45, 50), (225, 560))])
+    obj.process_korean_door = Mock(return_value=True)
+
+    assert obj.scan_for_korean_door(stage)
+    assert auto.turn_local_camera.call_count == 2
+    obj.process_korean_door.assert_called_once_with(frame)
+    auto.press_key.assert_not_called()
+    auto.press_mouse.assert_not_called()

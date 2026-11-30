@@ -1,7 +1,7 @@
 """Divergent Universe OCR rules shared by the task and collector replay."""
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 import re
 
 from .runtime import game_language, normalize, strings
@@ -514,16 +514,47 @@ class KoreanFrame:
         header = self.find("du_header")
         if header and self.find("title", "event"):
             return True
-        # Speaker tags occupy the leading column of the event transcript.
         narrators = [box[0] for box, (text, score) in self.in_area(n150_area(620, 58, 225, 502))
                      if compact(text) in {"시뮬레이션우주", "시물레이션우주"} and score >= MIN_CONFIDENCE]
         if header and narrators:
             return True
-        # A clipped header can be replaced by two aligned speaker tags on
+        # A clipped header can be replaced by aligned speaker tags on
         # separate dialogue blocks, never by a generic choice label alone.
         width, height = self.resolution
-        return any(abs(x - px) <= width * 0.025 and abs(y - py) >= height * 0.05
-                   for i, (x, y) in enumerate(narrators) for px, py in narrators[:i])
+        if any(abs(x - px) <= width * 0.025 and abs(y - py) >= height * 0.05
+               for i, (x, y) in enumerate(narrators) for px, py in narrators[:i]):
+            return True
+        heading = any(re.fullmatch(r"(?:[B0-9]{1,2})?사건[:：]?", compact(text))
+                      and score >= MIN_CONFIDENCE
+                      for _, (text, score) in self.in_area(n150_area(12, 20, 400, 106)))
+        return bool(heading and self.event_control)
+
+    @cached_property
+    def event_control(self):
+        from pathlib import Path
+        import cv2
+        import numpy as np
+        from utils.image_utils import ImageUtils
+
+        if not hasattr(self.image, "crop"):
+            return None
+        width, height = self.resolution
+        x, y, w, h = area_in_viewport(KOREAN_EVENT_PANEL, self.viewport)
+        left, top = int(x * width), int(y * height)
+        panel = self.image.crop((left, top, int((x + w) * width), int((y + h) * height)))
+        pixels = cv2.cvtColor(np.asarray(panel.convert("RGB")), cv2.COLOR_RGB2BGR)
+        templates = Path("assets/images/screen/divergent_universe")
+        for icon in ("event_next", "event_choose", "event_leave"):
+            template = ImageUtils.read_image(templates / f"{icon}.png")
+            if template is None or any(size > room for size, room in zip(template.shape, pixels.shape)):
+                continue
+            score, (gx, gy) = ImageUtils.scale_and_match_template(pixels, template, 0.90, (0.425, 1.025))
+            if score >= 0.90:
+                # The first few pixels remain inside the glyph at every scale.
+                px, py = left + gx, top + gy
+                box = ((px + 3, py + 3), (px + 7, py + 3), (px + 7, py + 7), (px + 3, py + 7))
+                return self.auto.calculate_text_position(box, relative=False)
+        return None
 
     def is_report(self):
         return bool(self.find("report_heading") and self.find("report_content"))

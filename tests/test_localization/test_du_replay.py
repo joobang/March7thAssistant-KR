@@ -703,3 +703,22 @@ def test_korean_event_confirms_next_frame_without_reselecting(task):
     set_ocr(auto, row("(5/13) 제2차원-사건", x=35, y=11, width=142))
     assert not obj.check_title()
     auto.click_element_with_pos.assert_not_called()
+
+
+def test_korean_event_uses_rescaled_control_with_imperfect_heading(task):
+    import cv2
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (820, 615))
+    template = cv2.imread("assets/images/screen/divergent_universe/event_next.png")
+    button = cv2.resize(template, None, fx=0.475, fy=0.475, interpolation=cv2.INTER_AREA)
+    auto.screenshot.paste(Image.fromarray(cv2.cvtColor(button, cv2.COLOR_BGR2RGB)), (669, 402))
+
+    set_ocr(auto, row("선택", x=690, y=403, width=28))
+    assert not obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, row("16사건:", x=25, y=42, width=43, confidence=0.83))
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with(((672, 405), (676, 409)))

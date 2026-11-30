@@ -1593,12 +1593,13 @@ class DivergentUniverse:
                 log.info(f"사건 버튼 입력 {label}")
                 return
 
+        if frame.event_control:
+            if not auto.click_element_with_pos(frame.event_control):
+                raise RuntimeError("사건 진행 버튼 클릭을 보내지 못했습니다.")
+            log.info("사건 진행 버튼 이미지 클릭")
+            return
+
         auto.take_screenshot(crop=du.KOREAN_EVENT_PANEL)
-        for icon in ("event_next", "event_choose", "event_leave"):
-            if auto.click_element(f"./assets/images/screen/divergent_universe/{icon}.png",
-                                  "image", 0.9, take_screenshot=False, scale_range=(0.45, 1)):
-                log.info("사건 진행 버튼 이미지 클릭")
-                return
         candidates = auto.find_element("./assets/images/screen/divergent_universe/event_option.png",
                                        "image_with_multiple_targets", 0.9, take_screenshot=False)
         if not candidates:

@@ -34,6 +34,7 @@ class DivergentUniverse:
         self._korean_selection = None
         self._korean_route_pending = None
         self._korean_door_attempts = (None, 0)
+        self._korean_auto_request = None
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -159,8 +160,8 @@ class DivergentUniverse:
             return False
 
     @staticmethod
-    def korean_frame():
-        frame = du.KoreanFrame(auto)
+    def korean_frame(*, capture=True):
+        frame = du.KoreanFrame(auto, capture=capture)
         if frame.find("disconnect"):
             raise RuntimeError("서버 연결이 끊겼습니다. 게임에 다시 로그인한 뒤 탐사를 이어가세요.")
         return frame
@@ -356,11 +357,23 @@ class DivergentUniverse:
         last_progress = start_time
         entry_confirmed = False
         self._korean_door_attempts = (None, 0)
+        self._korean_auto_request = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
                     raise RuntimeError("탐사 실행 시간 120분을 초과했습니다.")
-                frame = self.korean_frame()
+                if self.current_stage != last_stage:
+                    last_stage = self.current_stage
+                    last_progress = time.monotonic()
+                if time.monotonic() - last_progress > 360:
+                    raise RuntimeError("6분 동안 다음 구역 진입을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
+                auto.take_screenshot()
+                combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
+                if combat:
+                    self.check_korean_auto_battle(auto_enabled)
+                    time.sleep(0.6)
+                    continue
+                frame = self.korean_frame(capture=False)
                 if not self.current_stage and not entry_confirmed:
                     confirmation = frame.find("entry_confirm", "confirm")
                     if confirmation:
@@ -374,15 +387,11 @@ class DivergentUniverse:
                     return self.finish_korean_run()
 
                 stage = frame.stage()
-                if self.current_stage != last_stage:
-                    last_stage = self.current_stage
-                    last_progress = time.monotonic()
-                if time.monotonic() - last_progress > 360:
-                    raise RuntimeError("6분 동안 다음 구역 진입을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
                 if self.check_click_close(frame) or self.check_title(frame):
-                    time.sleep(1)
+                    time.sleep(0.35)
                     continue
                 if stage:
+                    self._korean_auto_request = None
                     self._korean_route_pending = None
                     if self.open_korean_door(frame, stage):
                         time.sleep(2)
@@ -390,8 +399,7 @@ class DivergentUniverse:
                     self.check_stage(stage)
                     time.sleep(1)
                     continue
-                self.check_auto_battle()
-                time.sleep(2)
+                time.sleep(0.6)
                 continue
 
             # 检查超时
@@ -866,16 +874,17 @@ class DivergentUniverse:
         self.process_leave()
 
     def process_battle_stage(self):
+        if du.game_language(cfg) == "ko_KR":
+            self.process_korean_battle_entry()
+            return
+
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         is_boss = self.current_stage.endswith("|首领")
         forward_attempts = 0
-        korean = du.game_language(cfg) == "ko_KR"
-        approach_seconds = 0.8 if korean else 3
-
         for _ in range(3):
             time.sleep(2)
             enemy_crop = (675 / 1920, 41 / 1080, 274 / 1920, 37 / 1080)
-            sprint = not korean and get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode
+            sprint = get_control_backend(cfg) != "cloud" and not cfg.weekly_divergent_stable_mode
             auto.press_key_down("w")
             try:
                 time.sleep(0.2)
@@ -888,8 +897,7 @@ class DivergentUniverse:
                         break
                 else:
                     log.info("未检测到敌对目标")
-                if not korean:
-                    time.sleep(0.8)
+                time.sleep(0.8)
             finally:
                 try:
                     auto.press_key_up("w")
@@ -962,10 +970,42 @@ class DivergentUniverse:
             else:
                 self.process_stage = True
                 return
-        if korean:
-            raise RuntimeError("세 차례 시도 후 전투 진입을 확인하지 못했습니다. 현재 구역에서 탐사를 이어갈 수 있습니다.")
         log.info("多次尝试进入战斗失败")
         self.process_stage = True
+
+    def process_korean_battle_entry(self):
+        enemy_crop = du.n150_area(325, 17, 255, 48)
+        for _ in range(2):
+            frame = self.korean_frame()
+            if self.check_click_close(frame) or self.check_title(frame):
+                self.process_stage = True
+                return
+            stage = frame.stage()
+            if not stage:
+                return
+            if self.open_korean_door(frame, stage):
+                self.process_stage = True
+                return
+            if not auto.find_element("./assets/images/screen/divergent_universe/enemy.png", "image",
+                                     0.90, crop=enemy_crop, scale_range=(0.45, 1.0)):
+                if frame.find("loot", "loot") or self.detect_random_door():
+                    self.process_stage = True
+                    return
+                break
+            log.info("적 대상 표시를 확인해 한 번 공격합니다.")
+            if auto.press_mouse() is False:
+                raise RuntimeError("적을 확인했지만 공격 입력을 보내지 못했습니다.")
+            time.sleep(0.7)
+            auto.take_screenshot()
+            combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
+            if combat:
+                self.process_stage = True
+                self.check_korean_auto_battle(auto_enabled)
+                return
+            if not self.stage_visible(max_retries=2):
+                self.process_stage = True
+                return
+        raise RuntimeError("공격할 적이나 출구를 확인하지 못했습니다. 게임에서 적을 화면 중앙에 두고 중간 인수를 다시 실행해 주세요.")
 
     def process_battle_stage_finish(self):
         if du.game_language(cfg) == "ko_KR":
@@ -1451,8 +1491,12 @@ class DivergentUniverse:
             # The first card occupies this strip in both the 2- and 3-card layouts.
             choice = du.n150_area(295, 305, 70, 112)
         if frame.find(confirm, "confirm") and auto.click_element(choice, "crop", take_screenshot=False):
-            time.sleep(0.8)
-            du.click_text(auto, cfg, confirm, "confirm")
+            time.sleep(0.30)
+            button_area = du.KOREAN_AREAS.get(confirm, du.PROBES[confirm].area)
+            refreshed = du.KoreanFrame(auto, areas=(du.KOREAN_AREAS["title"], button_area))
+            button = refreshed.find(confirm, "confirm")
+            if button:
+                auto.click_element_with_pos(button[1])
 
     def process_korean_shop_card_upgrade(self, frame):
         if frame.selected_shop_card():
@@ -1492,8 +1536,10 @@ class DivergentUniverse:
             return
         self._korean_route_pending = station, 0
         log.info(f"다음 행선지 카드 선택 입력 {station}")
-        time.sleep(0.8)
-        self.confirm_korean_route(self.korean_frame())
+        time.sleep(0.30)
+        route = du.KoreanFrame(auto, areas=(du.n150_area(0, 0, 1015, 124),
+                                           du.KOREAN_AREAS["station_confirm"]))
+        self.confirm_korean_route(route)
 
     def confirm_korean_route(self, frame):
         confirmation = frame.route_confirmation()
@@ -1507,7 +1553,7 @@ class DivergentUniverse:
             raise RuntimeError("다음 행선지 확인 버튼을 찾았지만 클릭을 전송하지 못했습니다.")
         self._korean_route_pending = station, attempts + 1
         log.info(f"다음 행선지 확인 입력 {station} ({source}, {attempts + 1}/2)")
-        time.sleep(2)
+        time.sleep(0.65)
 
     def process_korean_event(self, frame):
         for action in ("select", "confirm"):
@@ -2118,12 +2164,25 @@ class DivergentUniverse:
         auto.click_element('确定', 'text', None, 10, crop=(1105 / 1920, 94 / 1080, 702 / 1920, 858 / 1080), include=False)
         time.sleep(2)
 
+    def check_korean_auto_battle(self, enabled):
+        if enabled is True and self._korean_auto_request == "pending":
+            log.info("자동 전투 켜짐 확인")
+            self._korean_auto_request = "confirmed"
+        if (enabled is not False or self._korean_auto_request is not None
+                or not game_option_enabled(cfg, "auto_battle_detect_enable")):
+            return False
+        self._korean_auto_request = "pending"
+        log.info("자동 전투 꺼짐 확인. 자동 전투 키를 누릅니다.")
+        if auto.press_key(cfg.get_game_hotkey("hotkey_auto_battle", "v")) is False:
+            log.warning("자동 전투 키 입력을 보내지 못했습니다.")
+        return True
+
     def check_auto_battle(self):
-        """
-        检查并开启自动战斗
-        """
-        scales = (0.55, 1.1) if du.game_language(cfg) == "ko_KR" else None
-        if game_option_enabled(cfg, "auto_battle_detect_enable") and auto.find_element("./assets/images/share/base/not_auto.png", "image", 0.9, crop=(0.0 / 1920, 903.0 / 1080, 144.0 / 1920, 120.0 / 1080), scale_range=scales):
+        if du.game_language(cfg) == "ko_KR":
+            auto.take_screenshot()
+            combat, enabled = du.korean_battle_controls(auto.screenshot)
+            return combat and self.check_korean_auto_battle(enabled)
+        if game_option_enabled(cfg, "auto_battle_detect_enable") and auto.find_element("./assets/images/share/base/not_auto.png", "image", 0.9, crop=(0.0 / 1920, 903.0 / 1080, 144.0 / 1920, 120.0 / 1080)):
             log.info("尝试开启自动战斗")
             auto.press_key(cfg.get_game_hotkey("hotkey_auto_battle", "v"))
             return True

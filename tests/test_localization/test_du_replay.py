@@ -598,3 +598,50 @@ def test_korean_battle_finish_stops_without_blind_movement(task):
         obj.process_battle_stage_finish()
     auto.press_key.assert_not_called()
     auto.press_mouse.assert_not_called()
+
+
+def test_korean_battle_entry_does_not_walk_or_attack_without_target(task):
+    obj, auto, _ = task
+    frame = Mock()
+    frame.stage.return_value = du.Stage(3, 13, 1, "battle")
+    frame.find.return_value = None
+    obj.korean_frame = Mock(return_value=frame)
+    obj.check_click_close = Mock(return_value=False)
+    obj.check_title = Mock(return_value=False)
+    auto.find_element.return_value = None
+
+    with pytest.raises(RuntimeError, match="공격할 적이나 출구"):
+        obj.process_battle_stage()
+    auto.press_key_down.assert_not_called()
+    auto.press_key.assert_not_called()
+    auto.press_mouse.assert_not_called()
+
+
+def test_korean_battle_entry_attacks_once_before_detecting_real_combat(task, monkeypatch):
+    obj, auto, _ = task
+    frame = Mock()
+    frame.stage.return_value = du.Stage(3, 13, 1, "battle")
+    frame.find.return_value = None
+    obj.korean_frame = Mock(return_value=frame)
+    obj.check_click_close = Mock(return_value=False)
+    obj.check_title = Mock(return_value=False)
+    auto.find_element.return_value = ((360, 40), (370, 56))
+    monkeypatch.setattr(du, "korean_battle_controls", lambda _: (True, True))
+
+    obj.process_battle_stage()
+
+    auto.press_mouse.assert_called_once()
+    auto.press_key_down.assert_not_called()
+    auto.press_key.assert_not_called()
+    assert obj.process_stage
+
+
+def test_korean_auto_battle_only_toggles_once_for_confirmed_off_state(task):
+    obj, auto, _ = task
+    cfg = obj.check_korean_auto_battle.__func__.__globals__["cfg"]
+    cfg.get_game_hotkey = lambda name, default: default
+
+    for state in (None, True, False, False, True, None, False):
+        obj.check_korean_auto_battle(state)
+
+    auto.press_key.assert_called_once_with("v")

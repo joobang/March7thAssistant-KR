@@ -1,6 +1,7 @@
 """Divergent Universe OCR rules shared by the task and collector replay."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 import re
 
 from .runtime import game_language, normalize, strings
@@ -303,16 +304,92 @@ def rows_in_area(rows, resolution, area):
     ]
 
 
+@lru_cache(maxsize=2)
+def _battle_template(path):
+    import cv2
+    from utils.image_utils import ImageUtils
+
+    return ImageUtils.read_image("./assets/images/" + path, cv2.IMREAD_GRAYSCALE)
+
+
+def korean_battle_controls(image):
+    """Return (combat HUD visible, auto state), with None for uncertain state."""
+    import cv2
+    import numpy as np
+
+    if not hasattr(image, "crop"):
+        return False, None
+    viewport = korean_viewport(image)
+    x, y, w, h = area_in_viewport(n150_area(910, 9, 114, 47), viewport)
+    width, height = image.size
+    strip = np.asarray(image.crop((int(x * width), int(y * height),
+                                 int((x + w) * width), int((y + h) * height))).convert("RGB"))
+    gray = cv2.cvtColor(strip, cv2.COLOR_RGB2GRAY)
+    pause = _battle_template("purefiction/battle_pause.png")
+    glyph = _battle_template("screen/currency_wars/s2_auto_button.png")
+    if pause is None or glyph is None:
+        return False, None
+
+    def match(template, region, scales):
+        best = 0, (0, 0), template.shape, 1.0
+        for scale in scales:
+            scaled = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            if scaled.shape[0] > region.shape[0] or scaled.shape[1] > region.shape[1]:
+                continue
+            _, score, _, point = cv2.minMaxLoc(cv2.matchTemplate(region, scaled, cv2.TM_CCOEFF_NORMED))
+            if score > best[0]:
+                best = score, point, scaled.shape, scale
+        return best
+
+    unit = height * viewport[3] / 768
+    split = int(gray.shape[1] * 0.58)
+    pause_score, (pause_x, pause_y), _, scale = match(
+        pause, gray[:, split:], tuple(unit * value for value in (0.45, 0.5, 0.55, 0.65, 0.72, 0.8)))
+    if pause_score < 0.86:
+        return False, None
+    pause_x += split
+    left = max(0, pause_x - int(67 * unit))
+    right = max(left, pause_x - int(22 * unit))
+    top = max(0, pause_y - int(7 * unit))
+    bottom = min(len(gray), pause_y + int(20 * unit))
+    score, (gx, gy), (gh, gw), _ = match(glyph, gray[top:bottom, left:right], tuple(scale * value for value in (0.85, 0.95, 1.05, 1.15, 1.25, 1.35)))
+    if score < 0.68:
+        return True, None
+    colors = strip[top + gy:top + gy + gh, left + gx:left + gx + gw]
+    hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
+    bright = hsv[:, :, 2] >= 155
+    if np.count_nonzero(bright) < gh * gw * 0.12:
+        return True, None
+    hues = hsv[bright]
+    gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
+    neutral = np.mean(hues[:, 1] < 45)
+    if gold >= 0.32:
+        return True, True
+    if neutral >= 0.80:
+        return True, False
+    return True, None
+
+
 class KoreanFrame:
     """Read multiple probes from one capture before making a decision."""
 
-    def __init__(self, auto):
+    def __init__(self, auto, *, capture=True, areas=()):
         self.auto = auto
-        auto.take_screenshot()
-        auto.perform_ocr()
+        if capture:
+            auto.take_screenshot()
         self.image = auto.screenshot
         self.resolution = self.image.size
         self.viewport = korean_viewport(self.image)
+        if areas:
+            width, height = self.resolution
+            regions = []
+            for area in areas:
+                x, y, w, h = area_in_viewport(area, self.viewport)
+                regions.append((int(x * width), int(y * height),
+                                int((x + w) * width), int((y + h) * height)))
+            auto.perform_ocr(regions=regions)
+        else:
+            auto.perform_ocr()
         self.rows = auto.ocr_result
         self.registry = strings()
 

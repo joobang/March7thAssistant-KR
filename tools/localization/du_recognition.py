@@ -143,7 +143,7 @@ PROBES.update({
     "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
     "card_confirm": Probe(n150_area(795, 635, 142, 82), (Label("confirm", "", "확인"),)),
     "card_upgrade": Probe(n150_area(40, 82, 340, 41), (Label("upgrade", "", "구역 1개를 지정해 레벨+1"),)),
-    "world_door": Probe(n150_area(600, 400, 253, 55), (Label("open", "", "어디로나 문"),)),
+    "world_door": Probe(n150_area(550, 374, 345, 134), (Label("open", "", "어디로나 문"),)),
     "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨"),)),
     "report_content": Probe(n150_area(345, 235, 311, 65), (Label("report", "", "차분화 우주 구축 내용"),)),
     "du_header": Probe(n150_area(35, 33, 116, 33), (Label("header", "", "차분화 우주"),)),

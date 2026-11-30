@@ -449,3 +449,22 @@ def test_korean_mask_confirmation_works_without_a_visible_title(task):
     set_ocr(auto, deck, effect, confirm)
     assert obj.check_title()
     auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))
+
+
+def test_korean_door_accepts_the_nearby_prompt_and_limits_retries(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (797, 688))
+    auto.press_key.return_value = True
+    obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
+    stage = du.Stage(1, 13, 1, "battle")
+    set_ocr(auto, row("어디로나문", x=511, y=394, width=74))
+
+    frame = du.KoreanFrame(auto)
+    assert not obj.open_korean_door(frame, None)
+    assert obj.open_korean_door(frame, stage)
+    assert obj.open_korean_door(frame, stage)
+    with pytest.raises(RuntimeError, match="두 번"):
+        obj.open_korean_door(frame, stage)
+    assert auto.press_key.call_count == 2

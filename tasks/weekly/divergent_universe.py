@@ -32,6 +32,7 @@ class DivergentUniverse:
         self.stage_finish: bool = False  # 是否完成当前阶段
         self.unsupported_area: bool = False  # 是否遇到暂不支持区域
         self._korean_selection = None
+        self._korean_door_attempts = (None, 0)
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -353,6 +354,7 @@ class DivergentUniverse:
         last_stage = ""
         last_progress = start_time
         entry_confirmed = False
+        self._korean_door_attempts = (None, 0)
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -380,6 +382,9 @@ class DivergentUniverse:
                     time.sleep(1)
                     continue
                 if stage:
+                    if self.open_korean_door(frame, stage):
+                        time.sleep(2)
+                        continue
                     self.check_stage(stage)
                     time.sleep(1)
                     continue
@@ -1158,9 +1163,29 @@ class DivergentUniverse:
         auto.fill_crop_with_color(remove_crop, (0, 0, 0))
         return auto.find_element((LOWER, UPPER), "hsv", take_screenshot=False)
 
+    def open_korean_door(self, frame, stage):
+        if not stage or not frame.find("world_door", "open"):
+            return False
+        last_progress, attempts = self._korean_door_attempts
+        if last_progress != stage.progress:
+            attempts = 0
+        if attempts >= 2:
+            raise RuntimeError("어디로나 문을 확인했지만 두 번 상호작용한 뒤에도 열리지 않았습니다.")
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        if auto.press_key(key) is False:
+            raise RuntimeError("어디로나 문의 상호작용 키를 보내지 못했습니다.")
+        self._korean_door_attempts = stage.progress, attempts + 1
+        log.info(f"어디로나 문 상호작용 ({attempts + 1}/2)")
+        return True
+
     def process_random_door(self, stable_mode=False, timeout=15):
         if self.stage_finish:
             return True
+        korean = du.game_language(cfg) == "ko_KR"
+        if korean:
+            frame = self.korean_frame()
+            if self.open_korean_door(frame, frame.stage()):
+                return True
         if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
@@ -1233,19 +1258,20 @@ class DivergentUniverse:
         try:
             start_time = time.monotonic()
             # time.sleep(1)
-            korean = du.game_language(cfg) == "ko_KR"
             while time.monotonic() - start_time < timeout:
                 if self.interact_prompt(interact_key, compact=True):
                     if not stable_mode:
                         auto.press_key_up("w")
                     if korean:
                         frame = self.korean_frame()
-                        door = frame.find("world_door") and frame.stage()
+                        if self.open_korean_door(frame, frame.stage()):
+                            return True
+                        door = None
                     else:
                         door = auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop)
 
                     if door:
-                        for _ in range(1 if korean else 5):
+                        for _ in range(5):
                             auto.press_key(interact_key)
                         time.sleep(2)
                         if self.stage_visible():

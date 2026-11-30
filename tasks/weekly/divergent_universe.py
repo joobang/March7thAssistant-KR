@@ -1288,6 +1288,8 @@ class DivergentUniverse:
         if korean:
             frame = frame or self.korean_frame()
             found = frame.find("title")
+            if not found and frame.mask_confirmation():
+                found = ("mask", None)
             if not found and frame.is_event():
                 found = ("event", None)
         else:
@@ -1332,6 +1334,11 @@ class DivergentUniverse:
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":
+            confirmation = frame.mask_confirmation()
+            if confirmation:
+                if not auto.click_element_with_pos(confirmation[1]):
+                    raise RuntimeError("가면 선택 화면의 확인 버튼을 클릭하지 못했습니다.")
+                return
             mask = frame.find("mask_action", "choose_mask")
             if mask:
                 names = [(box, text) for box, (text, score) in frame.in_area(du.n150_area(85, 355, 255, 340))

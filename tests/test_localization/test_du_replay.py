@@ -431,3 +431,21 @@ def test_korean_entry_confirmation_requires_the_no_points_warning(task):
     assert du.KoreanFrame(auto).find("entry_confirm", "confirm") == (
         "confirm", (confirm["box"][0], confirm["box"][2]),
     )
+
+
+def test_korean_mask_confirmation_works_without_a_visible_title(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    deck = row("초기덱보기", x=598, y=669, width=68)
+    effect = row("가면효과", x=615, y=448, width=60)
+    confirm = row("확인", x=817, y=669, width=28)
+
+    set_ocr(auto, deck, confirm)
+    assert not obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, deck, effect, confirm)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))

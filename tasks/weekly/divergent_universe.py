@@ -968,6 +968,10 @@ class DivergentUniverse:
         self.process_stage = True
 
     def process_battle_stage_finish(self):
+        if du.game_language(cfg) == "ko_KR":
+            self.process_korean_battle_finish()
+            return
+
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         time.sleep(2)
         self.process_stage = False
@@ -1066,6 +1070,24 @@ class DivergentUniverse:
 
         self.process_leave()
 
+    def process_korean_battle_finish(self):
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        for _ in range(4):
+            frame = self.korean_frame()
+            if self.stage_finish or self.check_click_close(frame) or self.check_title(frame):
+                return
+            if not frame.stage():
+                return
+            if frame.find("loot", "loot") and self.interact_prompt(key):
+                if auto.press_key(key) is False:
+                    raise RuntimeError("전리품 상호작용 키를 보내지 못했습니다.")
+                time.sleep(1)
+                continue
+            if self.process_korean_door(frame):
+                return
+            time.sleep(1)
+        raise RuntimeError("전투 후 어디로나 문에 접근하거나 상호작용하지 못했습니다. 탐사 진도를 보존했습니다.")
+
     def process_leave(self):
         if du.game_language(cfg) == "ko_KR":
             if self.korean_frame().is_report():
@@ -1157,21 +1179,13 @@ class DivergentUniverse:
     def detect_random_door(self):
         # On the N150 replay, HUD decorations scored near 0.02. Only a stronger
         # candidate can drive movement in the Korean route.
-        threshold = 0.20 if du.game_language(cfg) == "ko_KR" else 0.01
+        korean = du.game_language(cfg) == "ko_KR"
         return auto.find_element(
-            target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "door"},
+            target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"],
+                    "target_class": "door", "retry_at_horizontal_edges": korean},
             find_type="yolo",
-            threshold=threshold,
+            threshold=0.20 if korean else 0.01,
         )
-        # LOWER = np.array([112, 82, 174])
-        # UPPER = np.array([170, 126, 239])
-        # crop = (68 / 1920, 4 / 1080, 1718 / 1920, 818 / 1080)
-        # return auto.find_element((LOWER, UPPER), "hsv", crop=crop)
-        LOWER = np.array([129, 57, 143])
-        UPPER = np.array([174, 163, 229])
-        remove_crop = (1494 / 1920, 0 / 1080, 424 / 1920, 268 / 1080)
-        auto.fill_crop_with_color(remove_crop, (0, 0, 0))
-        return auto.find_element((LOWER, UPPER), "hsv", take_screenshot=False)
 
     def open_korean_door(self, frame, stage):
         if not stage or not frame.find("world_door", "open"):
@@ -1188,15 +1202,36 @@ class DivergentUniverse:
         log.info(f"어디로나 문 상호작용 ({attempts + 1}/2)")
         return True
 
+    def process_korean_door(self, frame, timeout=15):
+        deadline = time.monotonic() + min(timeout, 15)
+        initial_stage = frame.stage()
+        for attempt in range(8):
+            stage = frame.stage()
+            if not stage or stage != initial_stage or time.monotonic() >= deadline:
+                return False
+            if self.open_korean_door(frame, stage):
+                return True
+            door = self.detect_random_door()
+            if not door:
+                return False
+            if attempt == 0:
+                log.info("어디로나 문을 감지했습니다. 접근 후 상호작용합니다.")
+            width = frame.resolution[0] / auto.screenshot_scale_factor
+            center = auto.screenshot_pos[0] + width / 2
+            offset = (door[0][0] + door[1][0]) / 2 - center
+            key = "w" if abs(offset) <= width * 0.10 else ("a" if offset < 0 else "d")
+            if auto.press_key(key, 0.25) is False:
+                raise RuntimeError("어디로나 문으로 이동하는 키를 보내지 못했습니다.")
+            frame = self.korean_frame()
+        stage = frame.stage()
+        return bool(stage and stage == initial_stage and self.open_korean_door(frame, stage))
+
     def process_random_door(self, stable_mode=False, timeout=15):
         if self.stage_finish:
             return True
-        korean = du.game_language(cfg) == "ko_KR"
-        if korean:
-            frame = self.korean_frame()
-            if self.open_korean_door(frame, frame.stage()):
-                return True
-        if korean or get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
+        if du.game_language(cfg) == "ko_KR":
+            return self.process_korean_door(self.korean_frame(), timeout)
+        if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
@@ -1263,7 +1298,7 @@ class DivergentUniverse:
         #     auto.press_key("w", 1.5)
 
         if stable_mode:
-            timeout = min(timeout, 15) if korean else 60
+            timeout = 60
 
         try:
             start_time = time.monotonic()
@@ -1272,13 +1307,7 @@ class DivergentUniverse:
                 if self.interact_prompt(interact_key, compact=True):
                     if not stable_mode:
                         auto.press_key_up("w")
-                    if korean:
-                        frame = self.korean_frame()
-                        if self.open_korean_door(frame, frame.stage()):
-                            return True
-                        door = None
-                    else:
-                        door = auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop)
+                    door = auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop)
 
                     if door:
                         for _ in range(5):

@@ -779,13 +779,29 @@ class Automation(metaclass=SingletonMeta):
             session = self._get_yolo_session(model_path)
             img = cv2.cvtColor(np.array(self.screenshot), cv2.COLOR_RGB2BGR)
             input_size = self._resolve_yolo_input_size(session, input_size)
-            input_tensor, scale = self._yolo_preprocess(img, input_size)
-
             input_name = session.get_inputs()[0].name
-            outputs = session.run(None, {input_name: input_tensor})
-            preds = outputs[0][0]
 
-            results = self._yolo_postprocess(preds, scale, names, target_class, threshold)
+            def detect(image):
+                input_tensor, scale = self._yolo_preprocess(image, input_size)
+                preds = session.run(None, {input_name: input_tensor})[0][0]
+                return self._yolo_postprocess(preds, scale, names, target_class, threshold)
+
+            results = detect(img)
+            if not results and target.get("retry_at_horizontal_edges"):
+                _, width = img.shape[:2]
+                pad_x = int(width * 0.45)
+                pad_y = pad_x // 3
+                padded = cv2.copyMakeBorder(img, pad_y, pad_y, pad_x, pad_x,
+                                            cv2.BORDER_CONSTANT, value=(114, 114, 114))
+                # Only accept retry detections overlapping an original screen edge.
+                for name, score, x1, y1, x2, y2 in detect(padded):
+                    left, right = x1 - pad_x, x2 - pad_x
+                    visible_width = min(width, right) - max(0, left)
+                    if (visible_width >= width * 0.08
+                            and (left <= width * 0.035 or right >= width * 0.965)):
+                        results = [(name, score, max(0, left), y1 - pad_y,
+                                    min(width, right), y2 - pad_y)]
+                        break
             if not results:
                 target_desc = ', '.join(target_class) if target_class else 'any'
                 self.logger.debug(f"YOLO未检测到目标：{target_desc} 阈值：{threshold}")

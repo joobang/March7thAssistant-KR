@@ -563,3 +563,38 @@ def test_korean_door_detection_rejects_low_confidence_movement_targets(task, mon
     monkeypatch.setenv("M7A_GAME_LANGUAGE", "zh_CN")
     obj.detect_random_door()
     assert auto.find_element.call_args.kwargs["threshold"] == 0.01
+
+
+def test_korean_door_approach_uses_detected_side_then_interacts(task):
+    obj, auto, _ = task
+    stage = du.Stage(3, 13, 1, "battle")
+    frame = Mock(resolution=(700, 573))
+    frame.stage.return_value = stage
+    frame.find.return_value = None
+    near = Mock()
+    near.stage.return_value = stage
+    obj.korean_frame = Mock(return_value=near)
+    obj.detect_random_door = Mock(return_value=((150, 50), (458, 560)))
+    auto.screenshot_scale_factor = 1
+    auto.screenshot_pos = (150, 20)
+    obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
+
+    assert obj.process_korean_door(frame)
+    assert [call.args for call in auto.press_key.call_args_list] == [("a", 0.25), ("f",)]
+
+
+def test_korean_battle_finish_stops_without_blind_movement(task):
+    obj, auto, _ = task
+    frame = Mock()
+    frame.stage.return_value = du.Stage(3, 13, 1, "battle")
+    frame.find.return_value = None
+    obj.korean_frame = Mock(return_value=frame)
+    obj.check_click_close = Mock(return_value=False)
+    obj.check_title = Mock(return_value=False)
+    obj.detect_random_door = Mock(return_value=None)
+    obj.process_korean_battle_finish.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
+
+    with pytest.raises(RuntimeError, match="어디로나 문"):
+        obj.process_battle_stage_finish()
+    auto.press_key.assert_not_called()
+    auto.press_mouse.assert_not_called()

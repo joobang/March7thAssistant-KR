@@ -104,6 +104,9 @@ def _load_divergent():
             "module.notification.notification": _stub("module.notification.notification", NotificationLevel=MagicMock()),
             "tasks.base.base": _stub("tasks.base.base", Base=MagicMock()),
             "tasks.power.power": _stub("tasks.power.power", Power=MagicMock()),
+            "module.config.platform": _stub("module.config.platform", get_control_backend=lambda _cfg: "local"),
+            "tasks.base.task_steps": _stub("tasks.base.task_steps", optional_reward=MagicMock()),
+            "tasks.weekly.weekly_reward": _stub("tasks.weekly.weekly_reward", claim_weekly_reward=MagicMock()),
         }
         path = ROOT / "tasks" / "weekly" / "divergent_universe.py"
         spec = importlib.util.spec_from_file_location("divergent_universe_under_test", path)

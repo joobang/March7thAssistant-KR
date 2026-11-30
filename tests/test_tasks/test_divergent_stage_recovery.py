@@ -30,6 +30,9 @@ def task(monkeypatch):
         "tasks.base.base": {"Base": Mock()},
         "utils.date": {"Date": Mock()},
         "tasks.power.power": {"Power": Mock()},
+        "module.config.platform": {"get_control_backend": lambda _cfg: "local"},
+        "tasks.base.task_steps": {"optional_reward": Mock()},
+        "tasks.weekly.weekly_reward": {"claim_weekly_reward": Mock()},
     }
     for name, members in services.items():
         module = ModuleType(name)

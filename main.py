@@ -615,7 +615,7 @@ def run_sub_task(action, task_override=None):
         from module.accounts.runtime import verify_ready
 
         task_power_request.acquire(log)
-        game.prepare_local_takeover()
+        game.prepare_korean_local_takeover()
         verify_ready(cfg)
     elif action in ("currencywars", "currencywarsloop"):
         game.start(headless=None, screen_ready=CurrencyWars.game_screen_ready, preserve_cloud_session=True)

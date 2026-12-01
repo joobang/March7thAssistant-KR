@@ -10,7 +10,8 @@ from tasks.base.base import Base
 from tasks.base.task_steps import optional_reward
 from utils.date import Date
 from module.overview import plan
-from utils.game_key_templates import find_interact_prompt
+from utils.game_key_templates import find_interact_prompt, find_key_prompt
+from difflib import SequenceMatcher
 from typing import Literal, Tuple, Optional
 import numpy as np
 import time
@@ -32,6 +33,13 @@ class DivergentUniverse:
         self.stage_finish: bool = False  # 是否完成当前阶段
         self.unsupported_area: bool = False  # 是否遇到暂不支持区域
         self._korean_selection = None
+        self._korean_route_pending = None
+        self._korean_door_attempts = (None, 0)
+        self._korean_auto_request = None
+        self._korean_event_choice = None
+        self._korean_world_event = (0, 0.0)
+        self._korean_event_progress = None
+        self._korean_card_replacement_confirm = None
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -148,6 +156,7 @@ class DivergentUniverse:
                 auto.take_screenshot()
                 viewport = du.korean_viewport(auto.screenshot)
                 with capture_viewport(viewport):
+                    log.info("차분화 우주 원본 이동 경로 사용")
                     return self.loop() if resume else self.run(universe_type)
         except RuntimeError as error:
             log.error(f"차분화 우주 중지. {error}")
@@ -157,8 +166,8 @@ class DivergentUniverse:
             return False
 
     @staticmethod
-    def korean_frame():
-        frame = du.KoreanFrame(auto)
+    def korean_frame(*, capture=True):
+        frame = du.KoreanFrame(auto, capture=capture)
         if frame.find("disconnect"):
             raise RuntimeError("서버 연결이 끊겼습니다. 게임에 다시 로그인한 뒤 탐사를 이어가세요.")
         return frame
@@ -352,29 +361,75 @@ class DivergentUniverse:
         korean = du.game_language(cfg) == "ko_KR"
         last_stage = ""
         last_progress = start_time
+        seen_selection_titles = set()
+        entry_confirmed = False
+        self._korean_door_attempts = (None, 0)
+        self._korean_auto_request = None
+        self._korean_event_choice = None
+        self._korean_world_event = (0, 0.0)
+        self._korean_event_progress = None
+        self._korean_card_replacement_confirm = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
                     raise RuntimeError("탐사 실행 시간 120분을 초과했습니다.")
-                frame = self.korean_frame()
+                if self.current_stage != last_stage:
+                    last_stage = self.current_stage
+                    last_progress = time.monotonic()
+                    seen_selection_titles.clear()
+                auto.take_screenshot()
+                combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
+                if combat:
+                    self.check_korean_stage_deadline(last_progress)
+                    self.process_stage = True
+                    self.check_korean_auto_battle(auto_enabled)
+                    time.sleep(0.6)
+                    continue
+                frame = self.korean_frame(capture=False)
+                if not self.current_stage and not entry_confirmed:
+                    confirmation = frame.find("entry_confirm", "confirm")
+                    if confirmation:
+                        if not auto.click_element_with_pos(confirmation[1]):
+                            raise RuntimeError("입장 안내의 확인 버튼을 클릭하지 못했습니다.")
+                        entry_confirmed = True
+                        log.info("입장 안내 확인. 이 난이도에서는 주간 점수를 획득할 수 없습니다.")
+                        time.sleep(1)
+                        continue
                 if self.check_korean_settlement(frame):
                     return self.finish_korean_run()
 
                 stage = frame.stage()
-                if self.current_stage != last_stage:
-                    last_stage = self.current_stage
-                    last_progress = time.monotonic()
-                if time.monotonic() - last_progress > 360:
-                    raise RuntimeError("6분 동안 다음 구역 진입을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
-                if self.check_title(frame) or self.check_click_close(frame):
-                    time.sleep(1)
+                if self.check_click_close(frame):
+                    if "close_popup" not in seen_selection_titles:
+                        seen_selection_titles.add("close_popup")
+                        last_progress = time.monotonic()
+                    self.check_korean_stage_deadline(last_progress)
+                    time.sleep(0.35)
+                    continue
+                if self.check_title(frame):
+                    title = self._korean_selection[0]
+                    if title not in seen_selection_titles:
+                        seen_selection_titles.add(title)
+                        last_progress = time.monotonic()
+                    self.check_korean_stage_deadline(last_progress)
+                    time.sleep(0.35)
+                    continue
+                self.check_korean_stage_deadline(last_progress)
+                if self.open_korean_world_event(frame, stage):
+                    time.sleep(0.35)
                     continue
                 if stage:
+                    self._korean_card_replacement_confirm = None
+                    self._korean_event_progress = None
+                    self._korean_auto_request = None
+                    self._korean_route_pending = None
+                    if self.open_korean_door(frame, stage):
+                        time.sleep(2)
+                        continue
                     self.check_stage(stage)
                     time.sleep(1)
                     continue
-                self.check_auto_battle()
-                time.sleep(2)
+                time.sleep(0.6)
                 continue
 
             # 检查超时
@@ -407,6 +462,11 @@ class DivergentUniverse:
 
             time.sleep(4)
 
+    @staticmethod
+    def check_korean_stage_deadline(last_progress):
+        if time.monotonic() - last_progress > 360:
+            raise RuntimeError("6분 동안 구역 진행을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
+
     def check_stage(self, stage=None):
         if du.game_language(cfg) == "ko_KR":
             stage = stage or self.korean_frame().stage()
@@ -437,11 +497,15 @@ class DivergentUniverse:
         route = du.stage_route(station_id)
         new_stage = f"{current}/{total}|第{plane}位面|{station}"
         if new_stage != self.current_stage:
+            resume_after_battle = not self.current_stage and self.process_stage
             self.stage_finish = False
             self.current_stage = new_stage
             log.hr(f"当前阶段 {current}/{total}，第{plane}位面，区域：{station}", 2)
             if route == "battle":
-                self.process_battle_stage()
+                if du.game_language(cfg) == "ko_KR" and resume_after_battle:
+                    self.process_battle_stage_finish()
+                else:
+                    self.process_battle_stage()
             elif route == "walk":
                 auto.press_mouse()
                 time.sleep(2)
@@ -600,7 +664,38 @@ class DivergentUniverse:
         height = max(0, bottom_right[1] - top_left[1])
         return width * height
 
+    def open_korean_world_event(self, frame, stage):
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        prompt = frame.world_event_prompt(key)
+        if not prompt:
+            return False
+        # A distinct prompt in a verified event station is sufficient. If the
+        # stage line is missing, require the interaction key beside the label.
+        if prompt != "key" and (not stage or du.stage_route(stage.station) != "event"):
+            crop = du.n150_area(495, 333, 164, 180)
+            if key.lower() == "f":
+                key_visible = auto.find_element(
+                    "./assets/images/screen/divergent_universe/ko_interact_f.png", "image",
+                    0.90, crop=crop, scale_range=(0.6, 1.45),
+                )
+            else:
+                key_visible = find_key_prompt(auto, key.lower(), crop, scale_range=(0.6, 1.45))
+            if not key_visible:
+                return False
+        attempts, last_pressed = self._korean_world_event
+        now = time.monotonic()
+        if attempts and now - last_pressed < 1.5:
+            return True
+        if attempts >= 2:
+            raise RuntimeError("사건 안내가 그대로입니다. 상호작용 키를 두 번 눌렀지만 사건이 열리지 않았습니다.")
+        if auto.press_key(key) is False:
+            raise RuntimeError("사건 상호작용 키를 보내지 못했습니다.")
+        self._korean_world_event = attempts + 1, now
+        log.info(f"사건 안내 확인. 상호작용 키 입력 ({attempts + 1}/2)")
+        return True
+
     def process_event_stage(self):
+        korean = du.game_language(cfg) == "ko_KR"
         stable_mode = get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
@@ -702,13 +797,18 @@ class DivergentUniverse:
                         log.debug("检测到交互键提示")
                         if not stable_mode:
                             auto.press_key_up("w")
-                        if (du.game_language(cfg) == "ko_KR"
-                                or auto.find_element("事件", "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True)):
-                            auto.press_key(interact_key)
+                        if korean:
+                            frame = self.korean_frame()
+                            opened = self.open_korean_world_event(frame, frame.stage())
+                        else:
+                            opened = auto.find_element("事件", "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True)
+                            if opened:
+                                auto.press_key(interact_key)
+                        if opened:
                             time.sleep(2)
                             event_start_time = time.monotonic()
                             # for _ in range(100):
-                            event_timeout = 120 if du.game_language(cfg) == "ko_KR" else 30 * 60
+                            event_timeout = 180 if korean else 30 * 60
                             while time.monotonic() - event_start_time < event_timeout:  # 最多等待30分钟 应该不会有人战斗能打半小时吧
                                 if self.check_click_close() or self.check_title() or self.check_auto_battle():
                                     if self.stage_finish:
@@ -852,7 +952,6 @@ class DivergentUniverse:
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         is_boss = self.current_stage.endswith("|首领")
         forward_attempts = 0
-
         for _ in range(3):
             time.sleep(2)
             enemy_crop = (675 / 1920, 41 / 1080, 274 / 1920, 37 / 1080)
@@ -1136,21 +1235,32 @@ class DivergentUniverse:
         return auto.find_element(
             target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "door"},
             find_type="yolo",
-            threshold=0.01
+            threshold=0.01,
         )
-        # LOWER = np.array([112, 82, 174])
-        # UPPER = np.array([170, 126, 239])
-        # crop = (68 / 1920, 4 / 1080, 1718 / 1920, 818 / 1080)
-        # return auto.find_element((LOWER, UPPER), "hsv", crop=crop)
-        LOWER = np.array([129, 57, 143])
-        UPPER = np.array([174, 163, 229])
-        remove_crop = (1494 / 1920, 0 / 1080, 424 / 1920, 268 / 1080)
-        auto.fill_crop_with_color(remove_crop, (0, 0, 0))
-        return auto.find_element((LOWER, UPPER), "hsv", take_screenshot=False)
+
+    def open_korean_door(self, frame, stage):
+        if not stage or not frame.find("world_door", "open"):
+            return False
+        last_progress, attempts = self._korean_door_attempts
+        if last_progress != stage.progress:
+            attempts = 0
+        if attempts >= 2:
+            raise RuntimeError("어디로나 문을 확인했지만 두 번 상호작용한 뒤에도 열리지 않았습니다.")
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        if auto.press_key(key) is False:
+            raise RuntimeError("어디로나 문의 상호작용 키를 보내지 못했습니다.")
+        self._korean_door_attempts = stage.progress, attempts + 1
+        log.info(f"어디로나 문 상호작용 ({attempts + 1}/2)")
+        return True
 
     def process_random_door(self, stable_mode=False, timeout=15):
         if self.stage_finish:
             return True
+        korean = du.game_language(cfg) == "ko_KR"
+        if korean:
+            frame = self.korean_frame()
+            if self.open_korean_door(frame, frame.stage()):
+                return True
         if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
@@ -1223,19 +1333,20 @@ class DivergentUniverse:
         try:
             start_time = time.monotonic()
             # time.sleep(1)
-            korean = du.game_language(cfg) == "ko_KR"
             while time.monotonic() - start_time < timeout:
                 if self.interact_prompt(interact_key, compact=True):
                     if not stable_mode:
                         auto.press_key_up("w")
                     if korean:
                         frame = self.korean_frame()
-                        door = frame.find("world_door") and frame.stage()
+                        if self.open_korean_door(frame, frame.stage()):
+                            return True
+                        door = None
                     else:
                         door = auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop)
 
                     if door:
-                        for _ in range(1 if korean else 5):
+                        for _ in range(5):
                             auto.press_key(interact_key)
                         time.sleep(2)
                         if self.stage_visible():
@@ -1278,7 +1389,13 @@ class DivergentUniverse:
         if korean:
             frame = frame or self.korean_frame()
             found = frame.find("title")
-            if not found and frame.is_event():
+            if not found and frame.station_card_replacement_kind:
+                found = ("station_card", None)
+            if not found and frame.is_route_selection():
+                found = ("next_station", None)
+            if not found and frame.mask_confirmation():
+                found = ("mask", None)
+            if not found and (frame.is_event() or self.pending_korean_event_confirmation(frame)):
                 found = ("event", None)
         else:
             found = du.find_text(auto, cfg, "title")
@@ -1289,6 +1406,13 @@ class DivergentUniverse:
 
         title, _ = found
         if korean:
+            if title != "event":
+                self._korean_event_choice = None
+                self._korean_event_progress = None
+            if title != "next_station":
+                self._korean_route_pending = None
+            if title != "station_card":
+                self._korean_card_replacement_confirm = None
             self.process_korean_title(title, frame)
             return True
         log.info(f"检测到差分宇宙界面：{title}")
@@ -1313,15 +1437,52 @@ class DivergentUniverse:
         handlers[title]()
         return True
 
+    def check_korean_event_progress(self, frame, now):
+        actions, text = frame.event_progress_text()
+        if self._korean_event_progress is None:
+            self._korean_event_progress = now, now, actions, text
+            return
+        started, changed, previous_actions, previous_text = self._korean_event_progress
+        if now - started > 180:
+            raise RuntimeError("사건을 3분 안에 마치지 못했습니다.")
+        new_action = bool(set(actions) - set(previous_actions))
+        new_text = text and previous_text and SequenceMatcher(None, previous_text, text, autojunk=False).ratio() < 0.92
+        if new_action or new_text:
+            self._korean_event_progress = started, now, actions, text
+            log.info("사건 다음 페이지 확인")
+        elif not previous_text and text:
+            self._korean_event_progress = started, changed, actions, text
+        if not (new_action or new_text) and now - changed > 45:
+            raise RuntimeError("사건 화면이 45초 동안 진행되지 않았습니다.")
+
     def process_korean_title(self, title, frame):
+        if title == "event":
+            self._korean_world_event = (0, 0.0)
+        if title == "blessing":
+            self.process_stage = True
         now = time.monotonic()
+        if title == "event":
+            self.check_korean_event_progress(frame, now)
         if self._korean_selection is None or self._korean_selection[0] != title:
             self._korean_selection = title, now
             log.info(f"차분화 우주 선택 화면 {title}")
-        elif now - self._korean_selection[1] > 45:
+        elif title != "event" and now - self._korean_selection[1] > 45:
+            if title == "next_station":
+                cards = [station for station, _ in frame.route_choices()]
+                confirm = "인식함" if frame.route_confirmation() else "인식하지 못함"
+                raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
+            if title == "station_card" and frame.station_card_replacement_kind:
+                selected = "인식함" if frame.has_selected_station_card() else "인식하지 못함"
+                confirm = "인식함" if frame.card_replacement_confirmation() else "인식하지 못함"
+                raise RuntimeError(f"구역 변경 화면에서 진행하지 못했습니다. 선택된 카드 {selected}, 확인 버튼 {confirm}.")
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":
+            confirmation = frame.mask_confirmation()
+            if confirmation:
+                if not auto.click_element_with_pos(confirmation[1]):
+                    raise RuntimeError("가면 선택 화면의 확인 버튼을 클릭하지 못했습니다.")
+                return
             mask = frame.find("mask_action", "choose_mask")
             if mask:
                 names = [(box, text) for box, (text, score) in frame.in_area(du.n150_area(85, 355, 255, 340))
@@ -1351,6 +1512,12 @@ class DivergentUniverse:
         if confirm is None:
             raise RuntimeError(f"지원하지 않는 선택 화면입니다 ({title}).")
         if title == "station_card":
+            if frame.station_card_replacement_kind:
+                self.process_korean_card_replacement(frame)
+                return
+            if frame.find("shop_card_upgrade", "upgrade"):
+                self.process_korean_shop_card_upgrade(frame)
+                return
             if not frame.find("card_upgrade"):
                 return
             choice = du.n150_area(62, 166, 95, 80)
@@ -1358,10 +1525,45 @@ class DivergentUniverse:
             # The first card occupies this strip in both the 2- and 3-card layouts.
             choice = du.n150_area(295, 305, 70, 112)
         if frame.find(confirm, "confirm") and auto.click_element(choice, "crop", take_screenshot=False):
-            time.sleep(0.8)
-            du.click_text(auto, cfg, confirm, "confirm")
+            time.sleep(0.30)
+            button_area = du.KOREAN_AREAS.get(confirm, du.PROBES[confirm].area)
+            refreshed = du.KoreanFrame(auto, areas=(du.KOREAN_AREAS["title"], button_area))
+            button = refreshed.find(confirm, "confirm")
+            if button:
+                auto.click_element_with_pos(button[1])
+
+    def process_korean_card_replacement(self, frame):
+        confirmation = frame.card_replacement_confirmation()
+        if not confirmation or not frame.has_selected_station_card():
+            return
+        now = time.monotonic()
+        attempts, last_click = self._korean_card_replacement_confirm or (0, 0)
+        if attempts and now - last_click < 1.5:
+            return
+        if attempts >= 2:
+            raise RuntimeError("구역 변경 확인을 두 번 눌렀지만 화면이 바뀌지 않았습니다.")
+        if not auto.click_element_with_pos(confirmation):
+            raise RuntimeError("구역 변경 확인을 클릭하지 못했습니다.")
+        self._korean_card_replacement_confirm = attempts + 1, now
+        log.info(f"{frame.station_card_replacement_kind} 구역 변경 확인 입력 ({attempts + 1}/2)")
+
+    def process_korean_shop_card_upgrade(self, frame):
+        if frame.selected_shop_card():
+            confirmation = frame.find("card_confirm", "confirm")
+            if confirmation and auto.click_element_with_pos(confirmation[1]):
+                log.info("상점 구역 카드 레벨 +2 확인")
+            return
+
+        cards = frame.shop_cards()
+        if cards:
+            first = min(cards, key=lambda box: box[0][0])
+            auto.click_element_with_pos(auto.calculate_text_position(first, relative=False))
 
     def process_korean_station(self, frame):
+        if self._korean_route_pending:
+            self.confirm_korean_route(frame)
+            return
+
         priorities = {"boss": 0, "rest": 0, "battle": 1, "elite": 1, "reward": 2, "event": 2,
                       "forge": 3, "shop": 3, "wealth": 3, "abnormal": 3, "blank": 3}
         if cfg.divergent_station_priority_enable:
@@ -1371,8 +1573,7 @@ class DivergentUniverse:
                 elif name in cfg.divergent_station_priority:
                     priorities[station] = cfg.divergent_station_priority[name]
 
-        stations = [frame.find(f"station_{index}") for index in range(1, 4)]
-        choices = [station for station in stations if station and du.stage_route(station[0]) != "unsupported"]
+        choices = frame.route_choices()
         if choices:
             station, pos = min(choices, key=lambda choice: priorities.get(choice[0], 100))
             if not auto.click_element_with_pos(pos):
@@ -1382,28 +1583,84 @@ class DivergentUniverse:
             station = "boss"
         else:
             return
-        time.sleep(0.8)
-        if du.click_text(auto, cfg, "station_confirm", "confirm"):
-            log.info(f"다음 행선지 선택 {station}")
+        self._korean_route_pending = station, 0
+        log.info(f"다음 행선지 카드 선택 입력 {station}")
+        time.sleep(0.30)
+        route = du.KoreanFrame(auto, areas=(du.n150_area(0, 0, 1015, 124),
+                                           du.KOREAN_AREAS["station_confirm"]))
+        self.confirm_korean_route(route)
+
+    def confirm_korean_route(self, frame):
+        confirmation = frame.route_confirmation()
+        if not confirmation:
+            return
+        station, attempts = self._korean_route_pending
+        if attempts >= 2:
+            raise RuntimeError(f"다음 행선지 확인을 두 번 눌렀지만 화면이 그대로입니다 ({station}).")
+        source, position = confirmation
+        if not auto.click_element_with_pos(position):
+            raise RuntimeError("다음 행선지 확인 버튼을 찾았지만 클릭을 전송하지 못했습니다.")
+        self._korean_route_pending = station, attempts + 1
+        log.info(f"다음 행선지 확인 입력 {station} ({source}, {attempts + 1}/2)")
+        time.sleep(0.65)
+
+    def pending_korean_event_confirmation(self, frame):
+        if self._korean_event_choice is None:
+            return None
+        _, pressed_at = self._korean_event_choice
+        if time.monotonic() - pressed_at >= 15:
+            self._korean_event_choice = None
+            return None
+        return frame.event_choice_confirmation()
 
     def process_korean_event(self, frame):
-        for action in ("select", "confirm"):
+        confirmation = self.pending_korean_event_confirmation(frame)
+        if confirmation:
+            if not auto.click_element_with_pos(confirmation):
+                raise RuntimeError("사건 구역 선택 확인을 클릭하지 못했습니다.")
+            self._korean_event_choice = None
+            log.info("사건 구역 선택 확인 입력")
+            return
+        if not frame.is_event():
+            return
+        for action, label in (("confirm", "확인"), ("select", "선택")):
             button = frame.find("event_confirm", action)
             if button:
-                auto.click_element_with_pos(button[1])
+                if not auto.click_element_with_pos(button[1]):
+                    raise RuntimeError(f"사건의 '{label}' 버튼 클릭을 보내지 못했습니다.")
+                log.info(f"사건 버튼 입력 {label}")
                 return
-        right_panel = du.n150_area(679, 69, 332, 659)
-        for icon in ("event_next", "event_choose", "event_leave"):
-            if auto.click_element(f"./assets/images/screen/divergent_universe/{icon}.png",
-                                  "image", 0.9, crop=right_panel, scale_range=(0.55, 1)):
+
+        if frame.event_choices:
+            station, _, position = frame.event_choices[-1]
+            signature = tuple(text for _, text, _ in frame.event_choices)
+            if self._korean_event_choice and self._korean_event_choice[0] == signature:
                 return
+            if not auto.click_element_with_pos(position):
+                raise RuntimeError("사건 구역 선택지를 클릭하지 못했습니다.")
+            self._korean_event_choice = signature, time.monotonic()
+            if station:
+                log.info(f"사건 구역 선택 입력 {du.STATION_BY_ID[station]}")
+            else:
+                log.info("사건 선택지 입력")
+            return
+
+        if frame.event_control:
+            if not auto.click_element_with_pos(frame.event_control):
+                raise RuntimeError("사건 진행 버튼 클릭을 보내지 못했습니다.")
+            log.info("사건 진행 버튼 이미지 클릭")
+            return
+
+        auto.take_screenshot(crop=du.KOREAN_EVENT_PANEL)
         candidates = auto.find_element("./assets/images/screen/divergent_universe/event_option.png",
-                                       "image_with_multiple_targets", 0.9, crop=right_panel)
+                                       "image_with_multiple_targets", 0.9, take_screenshot=False)
         if not candidates:
             candidates = auto.find_element("./assets/images/screen/divergent_universe/event_option.png",
-                                           "image_with_multiple_targets", 0.9, crop=right_panel, scale_range=0.6)
+                                           "image_with_multiple_targets", 0.9, take_screenshot=False, scale_range=0.6)
         if candidates:
-            auto.click_element_with_pos(max(candidates, key=lambda box: box[0][1]))
+            if not auto.click_element_with_pos(max(candidates, key=lambda box: box[0][1])):
+                raise RuntimeError("사건 선택지 클릭을 보내지 못했습니다.")
+            log.info("사건 선택지 입력")
 
     def process_mask(self):
         """
@@ -1995,12 +2252,25 @@ class DivergentUniverse:
         auto.click_element('确定', 'text', None, 10, crop=(1105 / 1920, 94 / 1080, 702 / 1920, 858 / 1080), include=False)
         time.sleep(2)
 
+    def check_korean_auto_battle(self, enabled):
+        if enabled is True and self._korean_auto_request == "pending":
+            log.info("자동 전투 켜짐 확인")
+            self._korean_auto_request = "confirmed"
+        if (enabled is not False or self._korean_auto_request is not None
+                or not game_option_enabled(cfg, "auto_battle_detect_enable")):
+            return False
+        self._korean_auto_request = "pending"
+        log.info("자동 전투 꺼짐 확인. 자동 전투 키를 누릅니다.")
+        if auto.press_key(cfg.get_game_hotkey("hotkey_auto_battle", "v")) is False:
+            log.warning("자동 전투 키 입력을 보내지 못했습니다.")
+        return True
+
     def check_auto_battle(self):
-        """
-        检查并开启自动战斗
-        """
-        scales = (0.55, 1.1) if du.game_language(cfg) == "ko_KR" else None
-        if game_option_enabled(cfg, "auto_battle_detect_enable") and auto.find_element("./assets/images/share/base/not_auto.png", "image", 0.9, crop=(0.0 / 1920, 903.0 / 1080, 144.0 / 1920, 120.0 / 1080), scale_range=scales):
+        if du.game_language(cfg) == "ko_KR":
+            auto.take_screenshot()
+            combat, enabled = du.korean_battle_controls(auto.screenshot)
+            return combat and self.check_korean_auto_battle(enabled)
+        if game_option_enabled(cfg, "auto_battle_detect_enable") and auto.find_element("./assets/images/share/base/not_auto.png", "image", 0.9, crop=(0.0 / 1920, 903.0 / 1080, 144.0 / 1920, 120.0 / 1080)):
             log.info("尝试开启自动战斗")
             auto.press_key(cfg.get_game_hotkey("hotkey_auto_battle", "v"))
             return True
@@ -2011,7 +2281,12 @@ class DivergentUniverse:
         检查并点击 “点击空白处关闭” 或 “点击领取今日补给” 的按钮
         """
         if du.game_language(cfg) == "ko_KR":
-            found = (frame or self.korean_frame()).find("close_popup")
+            frame = frame or self.korean_frame()
+            level_up = frame.find("mask_level_close", "close")
+            if level_up and auto.click_element_with_pos(level_up[1]):
+                log.info("가면 레벨업 알림 닫기")
+                return True
+            found = frame.find("close_popup")
             return bool(found and auto.click_element_with_pos(found[1]))
         if auto.click_element(("点击空白处关闭", "点击领取今日补给"), 'text', None, crop=(816 / 1920, 778 / 1080, 284 / 1920, 298 / 1080), include=True):
             log.info(f"检测到 “{auto.matched_text}” 的按钮，尝试点击")

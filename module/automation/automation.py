@@ -477,10 +477,30 @@ class Automation(metaclass=SingletonMeta):
         self.logger.debug(f"目标文字：{', '.join(targets)} 未找到匹配文字")
         return None, None
 
-    def perform_ocr(self, *, raise_on_error=False):
+    def perform_ocr(self, *, raise_on_error=False, regions=None):
         """刷新 OCR 结果。调用方需要重试时，可以接收识别异常。"""
         try:
-            self.ocr_result = ocr.recognize_multi_lines(np.array(self.screenshot))
+            image = np.array(self.screenshot)
+            if regions:
+                tiles = [(image[top:bottom, left:right], left, top) for left, top, right, bottom in regions]
+                height = sum(tile.shape[0] + 12 for tile, _, _ in tiles)
+                width = max(tile.shape[1] for tile, _, _ in tiles)
+                packed = np.zeros((height, width, 3), dtype=image.dtype)
+                positions = []
+                y = 0
+                for tile, left, top in tiles:
+                    h, w = tile.shape[:2]
+                    packed[y:y + h, :w] = tile[:, :, :3]
+                    positions.append((y, y + h, w, left, top - y))
+                    y += h + 12
+                self.ocr_result = []
+                for box, result in ocr.recognize_multi_lines(packed) or ():
+                    for start, end, w, dx, dy in positions:
+                        if all(0 <= x < w and start <= y < end for x, y in box):
+                            self.ocr_result.append(([(x + dx, y + dy) for x, y in box], result))
+                            break
+            else:
+                self.ocr_result = ocr.recognize_multi_lines(image)
             if not self.ocr_result:
                 self.logger.debug(f"未识别出任何文字")
                 self.ocr_result = []

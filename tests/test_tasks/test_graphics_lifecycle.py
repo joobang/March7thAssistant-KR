@@ -760,3 +760,18 @@ def test_epic_failure_restores_graphics_without_replaying(startup):
     game.restore_temporary_graphics.assert_called_once()
     controller.start_game_process.assert_called_once()
     controller.stop_game.assert_not_called()
+
+
+def test_korean_takeover_accepts_the_manually_focused_game(startup, monkeypatch):
+    game, controller, _ = startup
+    controller.window_name = "old window title"
+    game.WindowsInputApi.return_value.foreground_game_title.side_effect = [None, "붕괴: 스타레일"]
+    monkeypatch.setenv("MARCH7TH_GAME_TITLE_NAME", controller.window_name)
+    monkeypatch.setattr(game, "auto", Mock())
+    game.wait_until.side_effect = lambda ready, timeout: ready() or ready()
+
+    game.prepare_korean_local_takeover()
+
+    controller.switch_to_game.assert_called_once()
+    game.auto.reload_connection.assert_called_once()
+    assert game.os.environ["MARCH7TH_GAME_TITLE_NAME"] == "붕괴: 스타레일"

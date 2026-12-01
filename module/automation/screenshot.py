@@ -50,6 +50,28 @@ class Screenshot:
             for window in windows:
                 if window.title == title:
                     return window
+        if sys.platform == "win32" and title == getattr(cfg, "game_title_name", None):
+            from tools.localization.runtime import game_language
+
+            if game_language(cfg) == "ko_KR":
+                return Screenshot._find_korean_game_window(title)
+        return False
+
+    @staticmethod
+    def _find_korean_game_window(title):
+        from pygetwindow import Win32Window
+
+        api = WindowsInputApi()
+        process_name = cfg.game_process_name
+        window, problem = api.inspect(title, process_name)
+        if window and problem is None:
+            return Win32Window(window.hwnd)
+
+        foreground_title = api.foreground_game_title(process_name)
+        if foreground_title:
+            window, problem = api.inspect(foreground_title, process_name)
+            if window and problem is None and window.hwnd == api.foreground():
+                return Win32Window(window.hwnd)
         return False
 
     # @staticmethod

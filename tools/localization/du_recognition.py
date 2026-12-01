@@ -546,7 +546,7 @@ class KoreanFrame:
     def has_selected_station_card(self):
         names = {compact(label.candidate) for label in STATIONS}
         return any(compact(text) in names and score >= MIN_CONFIDENCE
-                   for _, (text, score) in self.in_area(n150_area(770, 20, 170, 140)))
+                   for _, (text, score) in self.in_area(n150_area(725, 20, 255, 140)))
 
     def selected_shop_card(self):
         return any(compact(text) == "상점" and confidence >= MIN_CONFIDENCE

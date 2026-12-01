@@ -1471,6 +1471,10 @@ class DivergentUniverse:
                 cards = [station for station, _ in frame.route_choices()]
                 confirm = "인식함" if frame.route_confirmation() else "인식하지 못함"
                 raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
+            if title == "station_card" and frame.station_card_replacement_kind:
+                selected = "인식함" if frame.has_selected_station_card() else "인식하지 못함"
+                confirm = "인식함" if frame.card_replacement_confirmation() else "인식하지 못함"
+                raise RuntimeError(f"구역 변경 화면에서 진행하지 못했습니다. 선택된 카드 {selected}, 확인 버튼 {confirm}.")
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":

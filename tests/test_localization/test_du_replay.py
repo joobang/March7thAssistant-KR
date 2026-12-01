@@ -906,3 +906,32 @@ def test_same_level_card_reroll_accepts_noisy_description_and_verified_button(ta
     ImageDraw.Draw(image).rounded_rectangle((560, 470, 719, 490), radius=10, fill="white")
     assert obj.check_title()
     auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))
+
+
+def test_full_n150_card_view_recognizes_selection_in_right_details_panel(task):
+    from PIL import Image, ImageDraw
+
+    obj, auto, _ = task
+    image = Image.new("RGB", (1024, 1280))
+    ImageDraw.Draw(image).rectangle((0, 256, 1023, 1023), fill="#333333")
+    auto.screenshot = image
+
+    def viewport_row(text, x, y, width):
+        return row(text, x=x, y=y + 256, width=width)
+
+    common = (
+        viewport_row("스테이션카드선택", 52, 53, 105),
+        viewport_row("구역을1개지정하고같은레벨의랜덤구역으로변경한다", 64, 96, 296),
+        viewport_row("카드더미", 38, 128, 55),
+        viewport_row("버린카드더미", 38, 267, 81),
+        viewport_row("전투", 107, 233, 28),
+    )
+    confirm = viewport_row("확인", 852, 665, 30)
+
+    set_ocr(auto, *common, confirm)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_not_called()
+
+    set_ocr(auto, *common, viewport_row("전투", 755, 124, 28), confirm)
+    assert obj.check_title()
+    auto.click_element_with_pos.assert_called_once_with((confirm["box"][0], confirm["box"][2]))

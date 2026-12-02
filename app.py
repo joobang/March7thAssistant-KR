@@ -409,4 +409,9 @@ if __name__ == "__main__":
         _session_timer.timeout.connect(check_desktop_twin_host)
         _session_timer.start()
 
+    if os.environ.get("M7A_N150_GUI_SESSION_DIR") and not _desktop_twin_context:
+        from app.common.n150_gui_session import install
+
+        install(w)
+
     sys.exit(app.exec())

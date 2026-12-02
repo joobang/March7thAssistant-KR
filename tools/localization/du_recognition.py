@@ -28,13 +28,13 @@ class Probe:
 
 
 STATIONS = (
-    Label("battle", "战斗", "전투"), Label("elite", "精英", "정예", ("정에",)),
+    Label("battle", "战斗", "전투"), Label("elite", "精英", "정예", ("정에", "점에")),
     Label("event", "事件", "사건"), Label("abnormal", "异常", "이상"),
     Label("reward", "奖励", "보상"), Label("wealth", "财富", "재물"),
     Label("adventure", "冒险", "모험"), Label("shop", "商店", "상점"),
     Label("forge", "铸造", "주조"), Label("blank", "空白", "공백"),
     Label("encounter", "奇遇", "기연"), Label("boss", "首领", "보스", ("우두머리",)),
-    Label("rest", "休整", "휴식"), Label("conversion", "转化", "전환"),
+    Label("rest", "休整", "휴식", ("정비",)), Label("conversion", "转化", "전환"),
 )
 STATION_BY_ID = {label.id: label.zh for label in STATIONS}
 STAGE_ROUTES = {
@@ -118,6 +118,9 @@ def n150_area(x, y, width, height):
 
 
 KOREAN_STAGE_AREA = n150_area(10, 4, 275, 34)
+KOREAN_WORLD_EVENT_LABEL = n150_area(642, 398, 222, 54)
+KOREAN_WORLD_DOOR_LABEL = n150_area(642, 398, 245, 62)
+KOREAN_WORLD_ENEMY_AREA = n150_area(175, 4, 690, 310)
 KOREAN_WEEKLY_SCORE_AREA = n150_area(70, 673, 190, 60)
 KOREAN_EVENT_PANEL = n150_area(620, 58, 404, 696)
 KOREAN_AREAS = {
@@ -149,6 +152,16 @@ PROBES.update({
         Label("close", "", "빈 곳을 클릭해 닫기"),
     )),
     "close_popup": Probe(n150_area(395, 590, 240, 158), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
+    "first_clear_reward": Probe(n150_area(417, 72, 188, 54), (Label("reward", "", "첫 클리어 보상 획득"),)),
+    "first_clear_close": Probe(n150_area(411, 488, 200, 61), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
+    "du_update_notice": Probe(n150_area(304, 255, 335, 36), (
+        Label("notice", "", "차분화 우주가 업데이트되었습니다!", ("소차분화우주가업데이트되었습니다!",)),
+    )),
+    "du_update_close": Probe(n150_area(418, 516, 200, 64), (
+        Label("close", "", "빈 곳을 클릭해 닫기", ("빈곳플클릭해닫기", "빈곳몰클릭해닫기")),
+    )),
+    "score_reward_popup": Probe(n150_area(32, 259, 113, 36), (Label("heading", "", "점수 보상"),)),
+    "score_reward_rules": Probe(n150_area(818, 258, 99, 40), (Label("rules", "", "규칙 설명"),)),
     "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
     "card_confirm": Probe(n150_area(795, 635, 170, 113), (Label("confirm", "", "확인"),)),
     "shop_card_upgrade": Probe(n150_area(18, 82, 385, 63), (
@@ -160,7 +173,7 @@ PROBES.update({
     )),
     "card_upgrade": Probe(n150_area(40, 82, 340, 41), (Label("upgrade", "", "구역 1개를 지정해 레벨+1"),)),
     "world_door": Probe(n150_area(550, 374, 345, 134), (Label("open", "", "어디로나 문"),)),
-    "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨"),)),
+    "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨", ("적합 레벨>",)),)),
     "report_content": Probe(n150_area(345, 235, 311, 65), (Label("report", "", "차분화 우주 구축 내용"),)),
     "du_header": Probe(n150_area(35, 33, 116, 33), (Label("header", "", "차분화 우주"),)),
     "event_confirm": Probe(KOREAN_EVENT_PANEL, (
@@ -173,6 +186,12 @@ PROBES.update({
         Label("disconnected", "", "서버와 연결이 끊겼습니다. 다시 로그인해 주세요",
               ("서버와 연결이 끊겼습니다 다시 로그인해 주세요",)),
     )),
+})
+PROBES.update({
+    "disconnect_confirm": Probe(n150_area(403, 430, 218, 58), (Label("confirm", "", "확인"),), True),
+    "game_session": Probe(n150_area(930, 140, 94, 92), (Label("signed_in", "", "로그아웃", ("로그아무", "로그아뭇")),)),
+    "game_start": Probe(n150_area(407, 602, 216, 69), (Label("start", "", "게임 시작"),)),
+    "game_connect": Probe(n150_area(414, 710, 198, 48), (Label("connect", "", "클릭하여 접속"),)),
 })
 DISCONNECT_PROBE = PROBES["disconnect"]
 KOREAN_AREAS.update({
@@ -192,8 +211,7 @@ KOREAN_AREAS.update({
     "settlement_result": n150_area(135, 230, 240, 144),
 })
 
-# Screen-local matches for the PC layout. A success label still requires an
-# explicit verified override until a Korean success report is captured.
+# Screen-local matches for the Korean PC layout.
 VERIFIED_KOREAN = {
     "title": {"mask", "equation", "blessing", "curio", "wish", "next_station", "event", "station_card",
               "shop", "workbench"},
@@ -204,11 +222,21 @@ VERIFIED_KOREAN = {
     "continue_run": {"continue"},
     "mask_action": {"choose_mask"},
     "settlement_action": {"return_main"},
-    "settlement_result": {"interrupted"},
+    "settlement_result": {"success", "interrupted"},
+    "disconnect_confirm": {"confirm"},
+    "game_session": {"signed_in"},
+    "game_start": {"start"},
+    "game_connect": {"connect"},
     "du_header": {"header"},
     "world_door": {"open"},
     "report_heading": {"report"},
     "report_content": {"report"},
+    "first_clear_reward": {"reward"},
+    "first_clear_close": {"close"},
+    "du_update_notice": {"notice"},
+    "du_update_close": {"close"},
+    "score_reward_popup": {"heading"},
+    "score_reward_rules": {"rules"},
     **{group: {label.id for label in PROBES[group].labels} for group in (
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
         "mask_deck", "mask_effect", "mask_confirm", "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_to_blank", "card_upgrade", "event_confirm", "loot", "disconnect",
@@ -221,6 +249,11 @@ VERIFIED_KOREAN = {
 
 # Short tokens only become actionable alongside an independently recognized screen.
 KOREAN_GUARDS = {
+    "first_clear_close": ("first_clear_reward", "reward"),
+    "du_update_close": ("du_update_notice", "notice"),
+    "disconnect_confirm": ("disconnect", "disconnected"),
+    "game_start": ("game_session", "signed_in"),
+    "game_connect": ("game_session", "signed_in"),
     "mask_level_close": ("mask_level_popup", "level_up"),
     "mask_confirm": ("mask_deck", "deck"),
     "entry_confirm": ("entry_warning", "no_points"),
@@ -318,6 +351,50 @@ def _battle_template(path):
     return ImageUtils.read_image("./assets/images/" + path, cv2.IMREAD_GRAYSCALE)
 
 
+def korean_reward_card_sample(image):
+    from PIL import Image
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return None
+    width, height = image.size
+    viewport = korean_viewport(image)
+    x, y, w, h = area_in_viewport(n150_area(190, 247, 636, 138), viewport)
+    cards = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
+    return np.asarray(cards.convert("L").resize((64, 24)), dtype=np.int16)
+
+
+def korean_boss_view_sample(image):
+    from PIL import Image
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return None
+    width, height = image.size
+    viewport = korean_viewport(image)
+    boxes = (n150_area(253, 115, 160, 405), n150_area(625, 115, 226, 405))
+    samples = []
+    for box in boxes:
+        x, y, w, h = area_in_viewport(box, viewport)
+        region = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
+        samples.append(np.asarray(region.convert("L").resize((32, 48)), dtype=np.int16))
+    return np.concatenate(samples, axis=1)
+
+
+def korean_boundary_ahead(image):
+    from PIL import Image
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return False
+    x, y, w, h = area_in_viewport(n150_area(270, 180, 475, 310), korean_viewport(image))
+    width, height = image.size
+    crop = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
+    red, green, blue = np.asarray(crop.convert("RGB"), dtype=np.int16).transpose(2, 0, 1)
+    warning = (red >= 160) & (red - green >= 70) & (red - blue >= 70)
+    return float(warning.mean(axis=1).max()) >= 0.30
+
+
 def korean_battle_controls(image):
     """Return (combat HUD visible, auto state), with None for uncertain state."""
     import cv2
@@ -363,15 +440,20 @@ def korean_battle_controls(image):
         return True, None
     colors = strip[top + gy:top + gy + gh, left + gx:left + gx + gw]
     hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
-    bright = hsv[:, :, 2] >= 155
+    value = hsv[:, :, 2]
+    bright = value >= 155
+    if np.count_nonzero(bright) < gh * gw * 0.12 and score >= 0.78:
+        # In dark arenas even the disabled glyph can be below the fixed cutoff.
+        bright = value >= max(75, np.percentile(value, 85))
     if np.count_nonzero(bright) < gh * gw * 0.12:
         return True, None
     hues = hsv[bright]
     gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
     neutral = np.mean(hues[:, 1] < 45)
+    blue = np.mean((hues[:, 0] >= 95) & (hues[:, 0] <= 115) & (hues[:, 1] >= 65))
     if gold >= 0.32:
         return True, True
-    if neutral >= 0.80:
+    if neutral >= 0.80 or (score >= 0.78 and gold < 0.10 and blue >= 0.78):
         return True, False
     return True, None
 
@@ -561,6 +643,30 @@ class KoreanFrame:
             return self.find("mask_confirm", "confirm")
         return None
 
+    def world_enemy(self):
+        width, height = self.resolution
+        rows = []
+        for box, (text, confidence) in self.in_area(KOREAN_WORLD_ENEMY_AREA):
+            if confidence >= MIN_CONFIDENCE:
+                xs, ys = zip(*box)
+                rows.append((compact(text), min(xs), max(xs), sum(ys) / len(ys)))
+
+        level = r"l[vwy]?[.]?\d{1,3}"
+        hits = [(text, (left + right) / (2 * width)) for text, left, right, _ in rows
+                if re.fullmatch(level + r"[_:.-]?[가-힣]{2,}", text, re.IGNORECASE)]
+        if not hits:
+            for value, left, right, y in rows:
+                if not re.fullmatch(level, value, re.IGNORECASE):
+                    continue
+                hits.extend(
+                    (value + name, (left + name_right) / (2 * width))
+                    for name, name_left, name_right, name_y in rows
+                    if re.fullmatch(r"[가-힣]{3,}", name)
+                    and -0.005 * width <= name_left - right <= 0.045 * width
+                    and abs(name_y - y) <= 0.022 * height
+                )
+        return hits[0] if len(hits) == 1 else None
+
     def world_event_prompt(self, key):
         labels = []
         for _, (text, confidence) in self.in_area(n150_area(500, 333, 463, 180)):
@@ -583,6 +689,14 @@ class KoreanFrame:
     def has_event_options_header(self):
         return any(compact(text) == "축복및방정식보기" and score >= MIN_CONFIDENCE
                    for _, (text, score) in self.in_area(n150_area(620, 15, 404, 100)))
+
+    @cached_property
+    def event_leave_choice(self):
+        if not self.has_event_options_header:
+            return None
+        choices = [box for box, (text, score) in self.in_area(n150_area(700, 215, 290, 455))
+                   if score >= MIN_CONFIDENCE and re.fullmatch(r"[+✦✧★☆※*#]+떠난다", compact(text))]
+        return self.auto.calculate_text_position(choices[0], relative=False) if len(choices) == 1 else None
 
     def event_choice_confirmation(self):
         if not self.has_event_options_header:
@@ -632,7 +746,7 @@ class KoreanFrame:
         return choices
 
     def is_event(self):
-        if self.event_choices:
+        if self.event_choices or self.event_leave_choice:
             return True
         header = self.find("du_header")
         if header and self.find("title", "event"):
@@ -694,8 +808,19 @@ class KoreanFrame:
                 hits.append(int(value) if value.isdecimal() else levels[value])
         return hits == [wanted]
 
-    def stage(self):
-        status, hits = korean_stage(self.in_area(KOREAN_STAGE_AREA), self.registry)
+    def truncated_boss_progress(self):
+        hits = []
+        for _, (text, confidence) in self.in_area(KOREAN_STAGE_AREA):
+            match = KO_STAGE.fullmatch(compact(text).lstrip("•·\x60:*+"))
+            if not match or confidence < MIN_CONFIDENCE or match[4].rstrip(":") != "보":
+                continue
+            current, total = int(match[1]), 13 if match[2] == "113" else int(match[2])
+            if 1 <= current <= total:
+                hits.append((current, total))
+        return hits[0] if len(hits) == 1 else None
+
+    def stage(self, *, expected_progress=None):
+        status, hits = korean_stage(self.in_area(KOREAN_STAGE_AREA), self.registry, expected_progress=expected_progress)
         return hits[0][2] if status == "matched" else None
 
     def score(self):
@@ -807,16 +932,21 @@ def weekly_score_hits(rows):
     return (hits[0]["status"] if hits else "missing"), hits
 
 
-def korean_stage(rows, registry):
+def korean_stage(rows, registry, *, expected_progress=None):
     hits = []
     for index, (_, (text, confidence)) in enumerate(rows):
-        match = KO_STAGE.fullmatch(compact(text).lstrip("•·\x60:"))
+        match = KO_STAGE.fullmatch(compact(text).lstrip("•·\x60:*+"))
         if not match:
             continue
         current, total, plane_text, station_text = match.groups()
-        current, total = int(current), 13 if total == "113" else int(total)
-        if not 1 <= current <= total:
-            continue
+        total = 13 if total == "113" else int(total)
+        current_number = int(current)
+        if not 1 <= current_number <= total:
+            if not (current.startswith("1") and len(current) == 2
+                    and (int(current[1]), total) == expected_progress):
+                continue
+            current_number = int(current[1])
+        current = current_number
         for plane_index, plane in enumerate(PLANES, 1):
             expected_plane, plane_verified = korean_label("stage", plane, registry)
             if compact(plane_text) != expected_plane:

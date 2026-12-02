@@ -22,6 +22,14 @@ from tasks.weekly.weekly_reward import claim_weekly_reward
 from tools.localization import du_recognition as du
 
 
+class KoreanDisconnect(RuntimeError):
+    pass
+
+
+class KoreanBattleUnreachable(RuntimeError):
+    pass
+
+
 class DivergentUniverse:
     def __init__(self):
         self.screenshot = None  # 任务截图
@@ -33,6 +41,7 @@ class DivergentUniverse:
         self.stage_finish: bool = False  # 是否完成当前阶段
         self.unsupported_area: bool = False  # 是否遇到暂不支持区域
         self._korean_selection = None
+        self._korean_reward_before_confirm = None
         self._korean_route_pending = None
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
@@ -157,7 +166,20 @@ class DivergentUniverse:
                 viewport = du.korean_viewport(auto.screenshot)
                 with capture_viewport(viewport):
                     log.info("차분화 우주 원본 이동 경로 사용")
-                    return self.loop() if resume else self.run(universe_type)
+                    if resume:
+                        areas = tuple(du.PROBES[key].area for key in ("disconnect", "game_session", "game_start", "game_connect"))
+                        frame = du.KoreanFrame(auto, capture=False, areas=areas)
+                        if frame.find("disconnect") or frame.find("game_start") or frame.find("game_connect"):
+                            self.reconnect_korean_stage()
+                    for reconnects in range(3):
+                        try:
+                            return self.loop(resume=True) if resume else self.run(universe_type)
+                        except KoreanDisconnect:
+                            if reconnects == 2 or (not resume and not self.current_stage):
+                                raise
+                            save_error_screenshot(log)
+                            self.reconnect_korean_stage()
+                            resume = True
         except RuntimeError as error:
             log.error(f"차분화 우주 중지. {error}")
             self.screenshot = auto.screenshot
@@ -166,11 +188,55 @@ class DivergentUniverse:
             return False
 
     @staticmethod
-    def korean_frame(*, capture=True):
-        frame = du.KoreanFrame(auto, capture=capture)
+    def korean_frame(*, capture=True, areas=()):
+        frame = du.KoreanFrame(auto, capture=capture, areas=areas)
         if frame.find("disconnect"):
-            raise RuntimeError("서버 연결이 끊겼습니다. 게임에 다시 로그인한 뒤 탐사를 이어가세요.")
+            raise KoreanDisconnect("서버 연결이 끊겼습니다. 게임에 다시 로그인한 뒤 탐사를 이어가세요.")
         return frame
+
+    def reconnect_korean_stage(self):
+        progress = self.current_stage.split("|", 1)[0]
+        expected = tuple(map(int, progress.split("/"))) if progress else None
+        log.info(f"{progress or '저장된'} 탐사 재접속을 시도합니다.")
+        deadline = time.monotonic() + 90
+        attempts = {"disconnect_confirm": 0, "game_start": 0, "game_connect": 0, "continue_run": 0}
+        while time.monotonic() < deadline:
+            frame = du.KoreanFrame(auto)
+            if frame.find("disconnect"):
+                action = "disconnect_confirm"
+            elif frame.find("game_session"):
+                action = "game_start" if frame.find("game_start") else "game_connect"
+            elif frame.find("mode_page"):
+                action = "continue_run"
+            else:
+                action = None
+                stage = frame.stage()
+                if stage:
+                    if expected and (stage.total != expected[1] or not expected[0] <= stage.current <= expected[0] + 1):
+                        raise RuntimeError(f"재접속 후 다른 탐사 구역을 인식했습니다 ({stage.current}/{stage.total}).")
+                    log.info(f"서버 재접속 확인. 탐사 {stage.current}/{stage.total} 재개")
+                    return
+                for name in ("game_start", "game_connect"):
+                    probe = du.PROBES[name]
+                    status, _ = du.korean_match(name, probe, frame.in_area(probe.area), frame.registry)
+                    if status == "matched":
+                        # Full-frame OCR can miss the small account-menu label.
+                        frame = du.KoreanFrame(auto, capture=False, areas=(du.PROBES["game_session"].area, probe.area))
+                        action = name if frame.find("game_session") else None
+                        break
+            if action and attempts[action] < 2:
+                button = frame.find(action)
+                if button:
+                    if not auto.click_element_with_pos(button[1]):
+                        raise RuntimeError(f"재접속 화면의 버튼을 누르지 못했습니다 ({action}).")
+                    attempts[action] += 1
+                    if action in ("game_start", "game_connect", "continue_run"):
+                        deadline = max(deadline, time.monotonic() + 120)
+                    log.info(f"재접속 화면 입력 {action} ({attempts[action]}/2)")
+                    time.sleep(3)
+                    continue
+            time.sleep(1)
+        raise RuntimeError("제한 시간 안에 탐사 재접속을 확인하지 못했습니다. 다시 로그인한 뒤 탐사를 이어가세요.")
 
     def wait_korean(self, group, action=None, timeout=20):
         deadline = time.monotonic() + timeout
@@ -180,6 +246,31 @@ class DivergentUniverse:
                 return frame
             time.sleep(1)
         return None
+
+    def continue_korean_saved_run(self, frame):
+        if frame.find("world_entry"):
+            key = cfg.get_game_hotkey("hotkey_interact", "f")
+            if auto.press_key(key) is False:
+                raise RuntimeError("차분화 우주 입구의 상호작용 키를 보내지 못했습니다.")
+            frame = self.wait_korean("lobby_start")
+        if not frame:
+            raise RuntimeError("저장된 탐사를 이어갈 차분화 우주 메인 화면을 찾지 못했습니다.")
+        if lobby := frame.find("lobby_start"):
+            if not auto.click_element_with_pos(lobby[1]):
+                raise RuntimeError("차분화 우주 게임 시작 버튼을 클릭하지 못했습니다.")
+            frame = self.wait_korean("mode_page")
+        if not frame or not frame.find("mode_page") or not (saved := frame.find("continue_run", "continue")):
+            raise RuntimeError("모드 선택 화면에 이어갈 탐사 진도가 표시되지 않았습니다.")
+        if not auto.click_element_with_pos(saved[1]):
+            raise RuntimeError("진도 계속하기 버튼을 클릭하지 못했습니다.")
+        log.info("저장된 차분화 우주 탐사에서 '진도 계속하기' 선택")
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            if stage := self.korean_frame().stage():
+                log.info(f"저장된 탐사 {stage.current}/{stage.total} 재개 확인")
+                return stage
+            time.sleep(0.75)
+        raise RuntimeError("진도 계속하기 후 저장된 구역을 확인하지 못했습니다.")
 
     def start_korean_war(self, mode):
         level = int(cfg.weekly_divergent_level)
@@ -343,7 +434,7 @@ class DivergentUniverse:
                         auto.press_key("esc")
             time.sleep(1.0)
 
-    def loop(self) -> bool:
+    def loop(self, *, resume=False) -> bool:
         """
         差分宇宙任务主循环
         """
@@ -363,12 +454,14 @@ class DivergentUniverse:
         last_progress = start_time
         seen_selection_titles = set()
         entry_confirmed = False
+        checked_truncated_door = None
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_progress = None
         self._korean_card_replacement_confirm = None
+        self._n150_last_confirm = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
@@ -377,7 +470,9 @@ class DivergentUniverse:
                     last_stage = self.current_stage
                     last_progress = time.monotonic()
                     seen_selection_titles.clear()
+                capture_started = time.monotonic()
                 auto.take_screenshot()
+                capture_finished = time.monotonic()
                 combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
                 if combat:
                     self.check_korean_stage_deadline(last_progress)
@@ -386,6 +481,7 @@ class DivergentUniverse:
                     time.sleep(0.6)
                     continue
                 frame = self.korean_frame(capture=False)
+                ocr_ms = (time.monotonic() - capture_finished) * 1000
                 if not self.current_stage and not entry_confirmed:
                     confirmation = frame.find("entry_confirm", "confirm")
                     if confirmation:
@@ -397,8 +493,16 @@ class DivergentUniverse:
                         continue
                 if self.check_korean_settlement(frame):
                     return self.finish_korean_run()
+                if resume and not self.current_stage and (
+                        frame.find("first_clear_reward") or frame.find("du_update_notice")
+                        or (frame.find("score_reward_popup") and frame.find("score_reward_rules"))):
+                    return self.finish_korean_run()
 
                 stage = frame.stage()
+                if resume and not stage and not self.current_stage and (
+                        frame.find("mode_page") or frame.find("lobby_start") or frame.find("world_entry")):
+                    self.continue_korean_saved_run(frame)
+                    continue
                 if self.check_click_close(frame):
                     if "close_popup" not in seen_selection_titles:
                         seen_selection_titles.add("close_popup")
@@ -406,9 +510,18 @@ class DivergentUniverse:
                     self.check_korean_stage_deadline(last_progress)
                     time.sleep(0.35)
                     continue
-                if self.check_title(frame):
-                    title = self._korean_selection[0]
-                    if title not in seen_selection_titles:
+                previous_confirm = self._n150_last_confirm
+                previous_selection = self._korean_selection
+                is_selection = self.check_title(frame)
+                title = self._korean_selection[0] if is_selection else None
+                if title in {"station_card", "next_station", "equation"}:
+                    log.debug(f"N150 {title} 캡처={(capture_finished - capture_started) * 1000:.0f}ms OCR·판정={ocr_ms:.0f}ms")
+                if previous_confirm and title != previous_confirm[0] and (is_selection or stage):
+                    log.debug(f"N150 {previous_confirm[0]} 확인 클릭→새 화면 감지={(capture_finished - previous_confirm[1]) * 1000:.0f}ms")
+                    if self._n150_last_confirm == previous_confirm:
+                        self._n150_last_confirm = None
+                if is_selection:
+                    if title not in seen_selection_titles or self._korean_selection != previous_selection:
                         seen_selection_titles.add(title)
                         last_progress = time.monotonic()
                     self.check_korean_stage_deadline(last_progress)
@@ -423,9 +536,17 @@ class DivergentUniverse:
                     self._korean_event_progress = None
                     self._korean_auto_request = None
                     self._korean_route_pending = None
-                    if self.open_korean_door(frame, stage):
-                        time.sleep(2)
-                        continue
+                if self.open_korean_door(frame, stage):
+                    time.sleep(2)
+                    continue
+                if not stage and (self.process_stage or (resume and not self.current_stage)):
+                    progress = frame.truncated_boss_progress()
+                    if progress and progress != checked_truncated_door:
+                        checked_truncated_door = progress
+                        log.info(f"구역명이 잘렸지만 {progress[0]}/{progress[1]} 확인. 출구 탐색")
+                        if self.process_random_door():
+                            continue
+                if stage:
                     self.check_stage(stage)
                     time.sleep(1)
                     continue
@@ -569,10 +690,10 @@ class DivergentUniverse:
             max_retries=max_retries, retry_delay=0.5,
         )
 
-    def interact_prompt(self, key, *, compact=False):
+    def interact_prompt(self, key, *, compact=False, threshold=0.90):
         if du.game_language(cfg) == "ko_KR" and key == "f":
             return auto.find_element(
-                "./assets/images/screen/divergent_universe/ko_interact_f.png", "image", 0.90,
+                "./assets/images/screen/divergent_universe/ko_interact_f.png", "image", threshold,
                 crop=du.n150_area(550, 370, 85, 100), scale_range=(0.8, 1.45),
             )
         return find_interact_prompt(auto, key, compact=compact)
@@ -638,11 +759,42 @@ class DivergentUniverse:
 
     def detect_events(self):
         """使用YOLO检测所有事件目标。"""
-        return auto.find_element(
-            target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "event"},
-            find_type="yolo_with_multiple_targets",
-            threshold=0.2
-        )
+        target = {"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"]}
+        events = auto.find_element({**target, "target_class": "event"}, "yolo_with_multiple_targets", 0.2)
+        if du.game_language(cfg) != "ko_KR":
+            return events
+
+        width, height = (size / auto.screenshot_scale_factor for size in auto.screenshot.size)
+
+        def card_box(box):
+            left, top = box[0]
+            right, bottom = box[1]
+            box_width, box_height = right - left, bottom - top
+            return (0.035 * height <= box_height <= 0.75 * height
+                    and 0.12 * box_height <= box_width <= 1.10 * box_height
+                    and box_width <= 0.38 * width)
+
+        cards = [event for event in events or () if card_box(event)]
+        if cards:
+            log.debug(f"사건 카드 검출 좌표 {cards}")
+            return cards
+        if events:
+            log.debug(f"카드 형태와 맞지 않는 검출 무시 {events}")
+
+        # From the side, a real event card can score low even next to a clearly visible door.
+        door = auto.find_element({**target, "target_class": "door"}, "yolo", 0.75, take_screenshot=False)
+        if not door:
+            return []
+        door_x = (door[0][0] + door[1][0]) / 2
+        door_y = (door[0][1] + door[1][1]) / 2
+        weak_events = auto.find_element({**target, "target_class": "event"}, "yolo_with_multiple_targets", 0.01,
+                                        take_screenshot=False)
+        cards = [event for event in weak_events or () if card_box(event)
+                 and 0.025 * width <= abs((event[0][0] + event[1][0]) / 2 - door_x) <= 0.14 * width
+                 and abs((event[0][1] + event[1][1]) / 2 - door_y) <= 0.16 * height]
+        if cards:
+            log.info(f"출구 주변에서 측면 사건 카드 위치 재확인 {cards}")
+        return cards
 
     def find_closest_event(self, events, screen_center_x):
         """从事件列表中找到距离屏幕中心最近的事件。"""
@@ -694,9 +846,17 @@ class DivergentUniverse:
         log.info(f"사건 안내 확인. 상호작용 키 입력 ({attempts + 1}/2)")
         return True
 
+    def nearby_korean_event(self, key):
+        # OCR starts to the right of the prompt icon, which can be read as part of "사건".
+        if not self.interact_prompt(key, compact=True, threshold=0.86):
+            return None
+        frame = self.korean_frame(areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_EVENT_LABEL))
+        return frame if frame.world_event_prompt(key) else None
+
     def process_event_stage(self):
         korean = du.game_language(cfg) == "ko_KR"
-        stable_mode = get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
+        # Keep movement independent of capture and inference latency on Korean PC.
+        stable_mode = korean or get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
         screen_center_x = win_x + width // 2
@@ -712,8 +872,38 @@ class DivergentUniverse:
 
             # 检测所有事件
             time.sleep(4)
-            events = self.detect_events()
-            if not events:
+            nearby_event = self.nearby_korean_event(interact_key) if korean else None
+            events = [] if nearby_event else self.detect_events()
+            if korean and not events:
+                if not nearby_event:
+                    # A previous card can disappear while another one remains out of view.
+                    for key, duration in (("s", 0.45), ("a", 0.35), ("d", 0.70)):
+                        log.info(f"사건 카드 재탐색. 이동 {key} {duration:.2f}초")
+                        if auto.press_key(key, duration) is False:
+                            raise RuntimeError("사건 카드를 다시 찾기 위한 이동 키를 보내지 못했습니다.")
+                        events = self.detect_events()
+                        if not events:
+                            nearby_event = self.nearby_korean_event(interact_key)
+                        if events or nearby_event:
+                            break
+                    turn_camera = getattr(auto.input_handler, "turn_camera", None)
+                    if not events and not nearby_event and window and turn_camera:
+                        for delta in (160, 160, -160, -160, -160, -160, 160, 160):
+                            if not turn_camera(window._hWnd, delta):
+                                log.info("게임이 전면에 없어 사건 카메라 탐색을 중단합니다.")
+                                break
+                            log.info(f"카메라 상대 이동 {delta:+d}. 사건 카드 재탐색")
+                            time.sleep(0.2)
+                            events = self.detect_events()
+                            if events:
+                                break
+                if not events and not nearby_event:
+                    if self.process_random_door():
+                        return
+                    nearby_event = self.nearby_korean_event(interact_key)
+                    if not nearby_event:
+                        raise RuntimeError("사건 카드와 통과할 수 있는 어디로나 문을 찾지 못했습니다. 탐사 진도를 보존했습니다.")
+            if not events and not nearby_event:
                 log.info("未检测到任何事件，尝试向前移动后重试")
                 auto.press_key("w", 1)
                 events = self.detect_events()
@@ -726,16 +916,16 @@ class DivergentUniverse:
                         self.process_stage = True
                         return
 
-            event_length = len(events)
-            log.info(f"检测到 {event_length} 个事件")
-
-            # 找到距离屏幕中心最近的事件
-            closest = self.find_closest_event(events, screen_center_x)
-            top_left, bottom_right = closest
-            event_center_x = (top_left[0] + bottom_right[0]) // 2
+            event_length = len(events or ())
+            if nearby_event:
+                log.info("카드 검출 없이 가까운 사건의 상호작용 안내를 확인했습니다.")
+            else:
+                log.info(f"检测到 {event_length} 个事件")
+                top_left, bottom_right = self.find_closest_event(events, screen_center_x)
+                event_center_x = (top_left[0] + bottom_right[0]) // 2
 
             # 左右移动，将事件对齐到屏幕中心
-            if abs(event_center_x - screen_center_x) > tolerance:
+            if not nearby_event and abs(event_center_x - screen_center_x) > tolerance:
                 key = "a" if event_center_x < screen_center_x else "d"
                 log.debug(f"事件在屏幕{'左边' if key == 'a' else '右边'}，正在调整位置")
                 if stable_mode:
@@ -772,8 +962,15 @@ class DivergentUniverse:
                                 break
                     finally:
                         auto.press_key_up(key)
-            else:
+            elif not nearby_event:
                 log.debug("事件已在屏幕中间")
+
+            if korean and not events and not nearby_event:
+                timeout_retries += 1
+                log.info("정렬 중 사건 카드가 시야에서 사라져 전진을 보류합니다.")
+                if timeout_retries >= 3:
+                    raise RuntimeError("이동 중 사건 카드의 위치를 다시 확인하지 못했습니다. 탐사 진도를 보존했습니다.")
+                continue
 
             # 向事件走去，边走边检测交互键和事件位置
             event_interacted = False
@@ -787,18 +984,22 @@ class DivergentUniverse:
             area_window_start_time = time.monotonic()
             area_window_start_value = None
             area_window_latest_value = None
+            area_window_detections = 0
             has_f_or_adjusted_in_window = False
 
             try:
                 start_time = time.monotonic()
                 while time.monotonic() - start_time < timeout:
-                    if self.interact_prompt(interact_key, compact=True):
+                    if korean and not nearby_event:
+                        nearby_event = self.nearby_korean_event(interact_key)
+                    if nearby_event or (not korean and self.interact_prompt(interact_key, compact=True)):
                         has_f_or_adjusted_in_window = True
                         log.debug("检测到交互键提示")
                         if not stable_mode:
                             auto.press_key_up("w")
                         if korean:
-                            frame = self.korean_frame()
+                            frame = nearby_event
+                            nearby_event = None
                             opened = self.open_korean_world_event(frame, frame.stage())
                         else:
                             opened = auto.find_element("事件", "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True)
@@ -809,16 +1010,26 @@ class DivergentUniverse:
                             event_start_time = time.monotonic()
                             # for _ in range(100):
                             event_timeout = 180 if korean else 30 * 60
-                            while time.monotonic() - event_start_time < event_timeout:  # 最多等待30分钟 应该不会有人战斗能打半小时吧
-                                if self.check_click_close() or self.check_title() or self.check_auto_battle():
-                                    if self.stage_finish:
-                                        return
-                                    time.sleep(2)
-                                elif self.stage_visible():
-                                    break
+                            event_screen_seen = False
+                            while time.monotonic() - event_start_time < event_timeout:
+                                if korean:
+                                    frame = self.korean_frame()
+                                    if not event_screen_seen and frame.is_event():
+                                        event_screen_seen = True
+                                        log.info("상호작용 뒤 사건 화면 열림 확인")
+                                    handled = self.check_click_close(frame) or self.check_title(frame) or self.check_auto_battle()
+                                    on_stage = frame.stage()
                                 else:
-                                    time.sleep(2)
-                            event_interacted = True
+                                    handled = self.check_click_close() or self.check_title() or self.check_auto_battle()
+                                    on_stage = not handled and self.stage_visible()
+                                if handled and self.stage_finish:
+                                    return
+                                if not handled and on_stage:
+                                    break
+                                time.sleep(2)
+                            event_interacted = not korean or event_screen_seen
+                            if not event_interacted:
+                                log.info("상호작용 입력 뒤 사건 화면을 확인하지 못했습니다.")
                             break
                         else:
                             if not stable_mode:
@@ -833,6 +1044,7 @@ class DivergentUniverse:
                             top_left, bottom_right = closest
                             current_area = self.calculate_area(top_left, bottom_right)
                             area_window_latest_value = current_area
+                            area_window_detections += 1
                             if area_window_start_value is None:
                                 area_window_start_value = current_area
 
@@ -852,6 +1064,12 @@ class DivergentUniverse:
                                 if stable_mode:
                                     auto.press_key("w")
                     else:
+                        if korean:
+                            nearby_event = self.nearby_korean_event(interact_key)
+                            if nearby_event:
+                                continue
+                            log.info("전진 중 사건 카드 검출이 끊겨 위치를 다시 확인합니다.")
+                            break
                         if timeout_retries > 1 and self.detect_random_door:
                             has_f_or_adjusted_in_window = True
                             # 可能将随意门识别成事件了，尝试一次直接找门
@@ -859,7 +1077,8 @@ class DivergentUniverse:
                                 log.info("中断事件处理，已检测到随意门并成功进入")
                                 return
 
-                    if time.monotonic() - area_window_start_time >= 2:
+                    enough_observations = not korean or area_window_detections >= 3
+                    if enough_observations and time.monotonic() - area_window_start_time >= 2:
                         area_growth_ok = (
                             area_window_start_value is not None
                             and area_window_latest_value is not None
@@ -892,6 +1111,7 @@ class DivergentUniverse:
 
                         area_window_start_time = time.monotonic()
                         area_window_start_value = area_window_latest_value
+                        area_window_detections = 0
                         has_f_or_adjusted_in_window = False
 
             finally:
@@ -902,9 +1122,11 @@ class DivergentUniverse:
                 # 事件交互后视角会变化，且不容易判断是否还有其他事件
                 # 重进关卡是最简单粗暴的解决办法，能大大提高稳定性
                 log.info("事件交互成功")
+                if korean:
+                    self._korean_world_event = (0, 0.0)
 
                 # 如果只有一个事件且检测到了随意门，尝试一下直接去找门
-                if event_length == 1:
+                if event_length <= 1:
                     time.sleep(2)  # 事件卡消失要一定时间
                     timeout = 40 if stable_mode else 10
                     if self.detect_random_door and self.process_random_door(timeout=timeout):
@@ -921,6 +1143,11 @@ class DivergentUniverse:
                     log.info("事件连续超时3次，尝试离开关卡")
                     self.process_leave()
                     return
+                if korean:
+                    log.info(f"사건 상호작용 미확인 ({timeout_retries}/3). 현재 구역에서 다시 탐색합니다.")
+                    if self.has_stage_changed():
+                        return
+                    continue
                 log.info(f"事件超时（第 {timeout_retries}/3 次），重新进入关卡重试")
 
                 if self.interact_prompt(interact_key) and self.loot_prompt():
@@ -948,9 +1175,184 @@ class DivergentUniverse:
         log.info("事件处理超过5轮，尝试离开关卡")
         self.process_leave()
 
+    def reload_korean_battle_stage(self, station):
+        if auto.press_key("esc") is False:
+            return False
+        heading_area = du.n150_area(712, 16, 235, 27)
+        exit_area = du.n150_area(700, 651, 192, 41)
+        finish_area = du.n150_area(700, 696, 192, 41)
+        time.sleep(0.8)
+        frame = self.korean_frame(areas=(heading_area, exit_area, finish_area))
+        headings = {du.compact(text) for _, (text, score) in frame.in_area(heading_area) if score >= du.MIN_CONFIDENCE}
+        finish = {du.compact(text) for _, (text, score) in frame.in_area(finish_area) if score >= du.MIN_CONFIDENCE}
+        exits = [box for box, (text, score) in frame.in_area(exit_area)
+                 if du.compact(text) == "나가기" and score >= du.MIN_CONFIDENCE]
+        if (len(exits) != 1 or "종료및결산" not in finish
+                or not any("차분화우주" in title and "연산" in title for title in headings)):
+            return False
+        if not auto.click_element_with_pos(auto.calculate_text_position(exits[0], relative=False)):
+            return False
+        frame = self.wait_korean("world_entry", "open", timeout=45)
+        if not frame:
+            raise RuntimeError("보스 구역에서 나온 뒤 차분화 우주 입구를 확인하지 못했습니다.")
+        restored = self.continue_korean_saved_run(frame)
+        expected = self.current_stage.split("|", 1)[0]
+        if restored.station != station or f"{restored.current}/{restored.total}" != expected:
+            raise RuntimeError("다시 입장한 화면에서 같은 보스 구역을 확인하지 못했습니다.")
+        return True
+
+    def process_korean_battle_approach(self, window, turn_camera, *, station="boss"):
+        target_name = "보스" if station == "boss" else "정예 적"
+        camera_steps = 0
+        scans_since_move = 0
+        recovery_moves = 0
+        approach_steps = 0
+        blocked_steps = 0
+        detours = 0
+        before_approach = None
+        missed_after_attack = False
+        attacked = False
+        focus_recovered = False
+        progress = self.current_stage.split("|", 1)[0]
+        expected_progress = tuple(map(int, progress.split("/"))) if progress else None
+
+        def turn(delta=0):
+            nonlocal focus_recovered
+            if turn_camera(window._hWnd, delta):
+                return True
+            if focus_recovered:
+                return False
+            from module.game import get_game_controller
+
+            focus_recovered = True
+            log.info(f"게임 창을 전면으로 되돌린 뒤 {target_name} 탐색을 이어갑니다.")
+            return get_game_controller().switch_to_game() and turn_camera(window._hWnd, delta)
+
+        for _ in range(36):
+            auto.take_screenshot()
+            combat, _ = du.korean_battle_controls(auto.screenshot)
+            if combat:
+                self.process_stage = True
+                log.info(f"{target_name} 전투 진입 확인")
+                return
+            frame = self.korean_frame(
+                capture=False, areas=(du.n150_area(27, 4, 138, 24), du.KOREAN_WORLD_ENEMY_AREA),
+            )
+            stage = frame.stage(expected_progress=expected_progress)
+            if not stage:
+                self.korean_frame(capture=False, areas=(du.PROBES["disconnect"].area,))
+                time.sleep(0.25)
+                continue
+            if stage.station != station:
+                return
+
+            enemy = frame.world_enemy()
+            boundary = du.korean_boundary_ahead(frame.image)
+            if enemy and boundary:
+                log.debug("경계 표시와 적 이름표가 함께 감지되어 공격 가능 여부를 확인합니다.")
+            view = du.korean_boss_view_sample(frame.image) if enemy or before_approach is not None else None
+            if before_approach is not None and view is not None:
+                blocked_steps = blocked_steps + 1 if np.median(np.abs(view - before_approach)) <= 3 else 0
+                before_approach = None
+            if (detours < 2 and (blocked_steps >= 2 or approach_steps >= 3 * (detours + 1))
+                    and not enemy and not attacked):
+                step, duration = ("d", 1.15) if detours == 0 else ("a", 1.65)
+                if not turn() or auto.press_key(step, duration) is False:
+                    break
+                detours += 1
+                blocked_steps = 0
+                scans_since_move = 6
+                log.info(f"접근 중 이름표를 놓쳐 옆으로 우회. 이동 {step} {duration:.2f}초 ({detours}/2)")
+                time.sleep(0.25)
+                continue
+            if not enemy:
+                if attacked and not missed_after_attack:
+                    missed_after_attack = True
+                    time.sleep(0.25)
+                    continue
+                attacked = False
+                if scans_since_move >= 6 and recovery_moves < 2 and not boundary:
+                    recovery_moves += 1
+                    scans_since_move = 0
+                    log.info(f"경계 표시가 없는 방향으로 짧게 이동 후 {target_name} 탐색 ({recovery_moves}/2)")
+                    if not turn() or auto.press_key("w", 0.65) is False:
+                        break
+                else:
+                    if camera_steps >= 18 or not turn(160):
+                        break
+                    camera_steps += 1
+                    scans_since_move += 1
+                    log.info(f"{target_name} 이름표 탐색. 시야 이동 {camera_steps}/18")
+                time.sleep(0.25)
+                continue
+
+            missed_after_attack = False
+            name, x = enemy
+            offset = x - 0.5
+            if abs(offset) > 0.10:
+                if not turn(round(offset * 380)):
+                    break
+                time.sleep(0.25)
+                continue
+            if detours < 2 and (blocked_steps >= 2 or approach_steps >= 4 * (detours + 1)):
+                step, duration = ("a", 1.10) if detours == 0 else ("d", 1.60)
+                if not turn() or auto.press_key(step, duration) is False:
+                    break
+                detours += 1
+                blocked_steps = 0
+                attacked = False
+                log.info(f"접근을 바꿔 옆으로 우회. 이동 {step} {duration:.2f}초 ({detours}/2)")
+                time.sleep(0.25)
+                auto.take_screenshot()
+                combat, _ = du.korean_battle_controls(auto.screenshot)
+                if combat:
+                    self.process_stage = True
+                    return
+                detour_frame = self.korean_frame(capture=False, areas=(
+                    du.n150_area(27, 4, 138, 24), du.PROBES["disconnect"].area,
+                ))
+                detour_stage = detour_frame.stage(expected_progress=expected_progress)
+                if (detour_stage and detour_stage.station == station
+                        and not du.korean_boundary_ahead(detour_frame.image)):
+                    if not turn() or auto.press_key("w", 0.65) is False:
+                        break
+                    log.info("우회한 방향으로 짧게 전진")
+                continue
+            if not attacked:
+                if not turn():
+                    break
+                log.info(f"{target_name} 이름표 확인. 공격 시도 ({name})")
+                auto.press_mouse()
+                attacked = True
+                time.sleep(0.8)
+            elif approach_steps < 8:
+                approach_steps += 1
+                before_approach = view
+                log.info(f"{target_name} 이름표를 보면서 짧게 접근 ({approach_steps}/8)")
+                if not turn() or auto.press_key("w", 0.35) is False:
+                    break
+                attacked = False
+                time.sleep(0.25)
+            else:
+                break
+
+        raise KoreanBattleUnreachable(f"{target_name} 이름표 또는 전투 진입을 확인하지 못했습니다. 탐사 진도를 보존했습니다.")
+
     def process_battle_stage(self):
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         is_boss = self.current_stage.endswith("|首领")
+        is_elite = self.current_stage.endswith("|精英")
+        if (is_boss or is_elite) and du.game_language(cfg) == "ko_KR" and get_control_backend(cfg) == "local":
+            turn_camera = getattr(auto.input_handler, "turn_camera", None)
+            window = Screenshot.get_window(cfg.game_title_name)
+            if window and turn_camera:
+                station = "boss" if is_boss else "elite"
+                try:
+                    return self.process_korean_battle_approach(window, turn_camera, station=station)
+                except KoreanBattleUnreachable:
+                    if not turn_camera(window._hWnd, 0) or not self.reload_korean_battle_stage(station):
+                        raise
+                    return self.process_korean_battle_approach(window, turn_camera, station=station)
         forward_attempts = 0
         for _ in range(3):
             time.sleep(2)
@@ -1239,17 +1641,20 @@ class DivergentUniverse:
         )
 
     def open_korean_door(self, frame, stage):
-        if not stage or not frame.find("world_door", "open"):
+        if not frame.find("world_door", "open"):
+            return False
+        progress = stage.progress if stage else frame.truncated_boss_progress()
+        if not progress:
             return False
         last_progress, attempts = self._korean_door_attempts
-        if last_progress != stage.progress:
+        if last_progress != progress:
             attempts = 0
         if attempts >= 2:
             raise RuntimeError("어디로나 문을 확인했지만 두 번 상호작용한 뒤에도 열리지 않았습니다.")
         key = cfg.get_game_hotkey("hotkey_interact", "f")
         if auto.press_key(key) is False:
             raise RuntimeError("어디로나 문의 상호작용 키를 보내지 못했습니다.")
-        self._korean_door_attempts = stage.progress, attempts + 1
+        self._korean_door_attempts = progress, attempts + 1
         log.info(f"어디로나 문 상호작용 ({attempts + 1}/2)")
         return True
 
@@ -1257,11 +1662,18 @@ class DivergentUniverse:
         if self.stage_finish:
             return True
         korean = du.game_language(cfg) == "ko_KR"
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         if korean:
             frame = self.korean_frame()
-            if self.open_korean_door(frame, frame.stage()):
+            stage = frame.stage()
+            if self.open_korean_door(frame, stage):
                 return True
-        if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
+            if (stage and du.stage_route(stage.station) == "event"
+                    and frame.world_event_prompt(interact_key)
+                    and self.interact_prompt(interact_key, compact=True)):
+                log.info("출구 탐색 중 남은 사건 안내를 확인했습니다.")
+                return False
+        if korean or get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
         win_x, _, width, _ = Screenshot.get_window_region(window)
@@ -1285,8 +1697,15 @@ class DivergentUniverse:
             if stable_mode:
                 start_time = time.monotonic()
                 while time.monotonic() - start_time < 10:
+                    if korean:
+                        if self.nearby_korean_event(interact_key):
+                            log.info("출구 정렬 중 남은 사건 안내를 확인했습니다.")
+                            return False
+                        key = "a" if door_center_x < screen_center_x else "d"
                     auto.press_key(key, wait_time=0.15)
                     result = self.detect_random_door()
+                    if korean and not result:
+                        result = self.detect_random_door()
                     if not result:
                         return False
                     top_left, bottom_right = result
@@ -1312,7 +1731,6 @@ class DivergentUniverse:
                     auto.press_key_up(key)
 
         # 向随意门走去，边走边检测交互键和门的位置
-        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         door_crop = (1146 / 1920, 585 / 1080, 57 / 1920, 57 / 1080)
 
         if stable_mode:
@@ -1330,6 +1748,9 @@ class DivergentUniverse:
         if stable_mode:
             timeout = 60
 
+        previous_door_area = None
+        centered_stalls = 0
+        next_door_label_probe = 0.0
         try:
             start_time = time.monotonic()
             # time.sleep(1)
@@ -1341,6 +1762,9 @@ class DivergentUniverse:
                         frame = self.korean_frame()
                         if self.open_korean_door(frame, frame.stage()):
                             return True
+                        if frame.world_event_prompt(interact_key):
+                            log.info("출구로 이동 중 남은 사건 안내를 확인했습니다.")
+                            return False
                         door = None
                     else:
                         door = auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop)
@@ -1360,13 +1784,23 @@ class DivergentUniverse:
 
                 # 检测随意门位置，细微调整方向
                 result = self.detect_random_door()
+                if korean and not result:
+                    result = self.detect_random_door()
                 if not result:
                     return False
                 top_left, bottom_right = result
                 door_center_x = (top_left[0] + bottom_right[0]) // 2
                 offset = door_center_x - screen_center_x
+                if (korean and self.calculate_area(top_left, bottom_right) >= width * width * 0.075
+                        and time.monotonic() >= next_door_label_probe):
+                    frame = self.korean_frame(capture=False, areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_DOOR_LABEL))
+                    if self.open_korean_door(frame, frame.stage()):
+                        return True
+                    next_door_label_probe = time.monotonic() + 1
 
                 if abs(offset) > fine_tolerance:
+                    previous_door_area = None
+                    centered_stalls = 0
                     adjust_key = "a" if offset < 0 else "d"
                     if stable_mode:
                         auto.press_key_down("w")
@@ -1376,6 +1810,17 @@ class DivergentUniverse:
                         if stable_mode:
                             auto.press_key_up("w")
                 else:
+                    if korean:
+                        door_area = self.calculate_area(top_left, bottom_right)
+                        if (door_area >= width * width * 0.12 and previous_door_area is not None
+                                and door_area <= previous_door_area * 1.03):
+                            centered_stalls += 1
+                        else:
+                            centered_stalls = 0
+                        previous_door_area = door_area
+                        if centered_stalls >= 3:
+                            log.info("가까운 어디로나 문에 상호작용 안내가 없어 전진을 중단합니다.")
+                            return False
                     if stable_mode:
                         auto.press_key("w")
         finally:
@@ -1463,9 +1908,21 @@ class DivergentUniverse:
         now = time.monotonic()
         if title == "event":
             self.check_korean_event_progress(frame, now)
+        reward_sample = (du.korean_reward_card_sample(frame.image)
+                         if title in {"blessing", "equation", "curio"} else None)
         if self._korean_selection is None or self._korean_selection[0] != title:
             self._korean_selection = title, now
+            self._korean_reward_before_confirm = None
             log.info(f"차분화 우주 선택 화면 {title}")
+        elif (reward_sample is not None and self._korean_reward_before_confirm is not None
+                and np.mean(np.abs(reward_sample - self._korean_reward_before_confirm)) >= 12):
+            self._korean_selection = title, now
+            self._korean_reward_before_confirm = None
+            if self._n150_last_confirm and self._n150_last_confirm[0] == title:
+                elapsed = (now - self._n150_last_confirm[1]) * 1000
+                log.debug(f"N150 {title} 확인 클릭→다음 카드 화면 감지={elapsed:.0f}ms")
+                self._n150_last_confirm = None
+            log.info(f"다음 {title} 카드 구성 확인")
         elif title != "event" and now - self._korean_selection[1] > 45:
             if title == "next_station":
                 cards = [station for station, _ in frame.route_choices()]
@@ -1530,7 +1987,10 @@ class DivergentUniverse:
             refreshed = du.KoreanFrame(auto, areas=(du.KOREAN_AREAS["title"], button_area))
             button = refreshed.find(confirm, "confirm")
             if button:
-                auto.click_element_with_pos(button[1])
+                started = time.monotonic()
+                if auto.click_element_with_pos(button[1]):
+                    self._n150_last_confirm = title, started
+                    self._korean_reward_before_confirm = reward_sample
 
     def process_korean_card_replacement(self, frame):
         confirmation = frame.card_replacement_confirmation()
@@ -1544,6 +2004,7 @@ class DivergentUniverse:
             raise RuntimeError("구역 변경 확인을 두 번 눌렀지만 화면이 바뀌지 않았습니다.")
         if not auto.click_element_with_pos(confirmation):
             raise RuntimeError("구역 변경 확인을 클릭하지 못했습니다.")
+        self._n150_last_confirm = "station_card", now
         self._korean_card_replacement_confirm = attempts + 1, now
         log.info(f"{frame.station_card_replacement_kind} 구역 변경 확인 입력 ({attempts + 1}/2)")
 
@@ -1631,9 +2092,13 @@ class DivergentUniverse:
                 log.info(f"사건 버튼 입력 {label}")
                 return
 
-        if frame.event_choices:
-            station, _, position = frame.event_choices[-1]
-            signature = tuple(text for _, text, _ in frame.event_choices)
+        if frame.event_choices or frame.event_leave_choice:
+            if frame.event_choices:
+                station, _, position = frame.event_choices[-1]
+                signature = tuple(text for _, text, _ in frame.event_choices)
+            else:
+                station, position = None, frame.event_leave_choice
+                signature = ("떠난다",)
             if self._korean_event_choice and self._korean_event_choice[0] == signature:
                 return
             if not auto.click_element_with_pos(position):
@@ -2286,6 +2751,18 @@ class DivergentUniverse:
             if level_up and auto.click_element_with_pos(level_up[1]):
                 log.info("가면 레벨업 알림 닫기")
                 return True
+            if first_clear := frame.find("first_clear_close"):
+                if auto.click_element_with_pos(first_clear[1]):
+                    log.info("첫 클리어 보상 팝업 닫기")
+                    return True
+            if frame.find("du_update_close"):
+                if auto.click_element(du.n150_area(30, 561, 24, 24), "crop", take_screenshot=False):
+                    log.info("차분화 우주 업데이트 안내 닫기")
+                    return True
+            if frame.find("score_reward_popup") and frame.find("score_reward_rules"):
+                if auto.click_element(du.n150_area(947, 260, 42, 41), "crop", take_screenshot=False):
+                    log.info("점수 보상 화면 닫기")
+                    return True
             found = frame.find("close_popup")
             return bool(found and auto.click_element_with_pos(found[1]))
         if auto.click_element(("点击空白处关闭", "点击领取今日补给"), 'text', None, crop=(816 / 1920, 778 / 1080, 284 / 1920, 298 / 1080), include=True):
@@ -2294,13 +2771,15 @@ class DivergentUniverse:
         return False
 
     def finish_korean_run(self):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             frame = self.korean_frame()
             if frame.find("lobby_start") or frame.find("mode_page"):
                 if self.result is True:
                     self.record_completed_run()
+                log.info("정산 후 차분화 우주 메인 화면 복귀 확인")
                 return self.result is True
+            self.check_click_close(frame)
             time.sleep(1)
         raise RuntimeError("정산 후 차분화 우주 화면으로 돌아오지 못했습니다.")
 
@@ -2311,6 +2790,8 @@ class DivergentUniverse:
             return False
         self.result = result[0] == "success" if result else None
         self.screenshot = auto.screenshot
+        if self.result is True:
+            log.info("차분화 우주 탐사 성공 정산 확인")
         if self.result is None:
             from module.automation.automation import screenshot_retry_timeout
             from utils.screenshot_util import save_error_screenshot

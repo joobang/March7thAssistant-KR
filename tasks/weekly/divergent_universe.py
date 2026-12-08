@@ -89,6 +89,16 @@ class DivergentUniverse:
             return None
 
     @staticmethod
+    def resolve_korean_stage_timer(started_at, monotonic_now, wall_now):
+        """Resume a recent stage timer, but grant a fresh search after a stopped run."""
+        if started_at is None:
+            return monotonic_now, 0.0, False
+        elapsed = max(0.0, wall_now - started_at)
+        if elapsed >= KOREAN_NAVIGATION_TIMEOUT:
+            return monotonic_now, elapsed, True
+        return monotonic_now - elapsed, elapsed, False
+
+    @staticmethod
     def load_korean_saved_stage():
         try:
             data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
@@ -825,12 +835,17 @@ class DivergentUniverse:
                         stage_key = f"{stage.current}/{stage.total}|{stage.plane}|{stage.station}"
                         wall_started_at = self.load_korean_stage_timer(stage_key)
                         now = time.monotonic()
-                        if wall_started_at is None:
-                            korean_stage_started_at = now
+                        korean_stage_started_at, elapsed, timer_expired = self.resolve_korean_stage_timer(
+                            wall_started_at, now, time.time(),
+                        )
+                        if wall_started_at is None or timer_expired:
                             self.save_korean_stage_timer(stage_key)
+                            if timer_expired:
+                                log.info(
+                                    f"이전 실행의 {stage.current}/{stage.total} 탐색 시간이 12분을 넘어 "
+                                    "저장 진도를 유지하고 새 탐색 시간으로 다시 시작합니다."
+                                )
                         else:
-                            elapsed = max(0.0, time.time() - wall_started_at)
-                            korean_stage_started_at = now - elapsed
                             log.info(
                                 f"이전 실행의 {stage.current}/{stage.total} 구역 체류 "
                                 f"{int(elapsed)}초를 이어받았습니다."

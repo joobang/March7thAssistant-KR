@@ -5471,6 +5471,26 @@ def test_korean_stage_stall_watchdog_excludes_combat(task):
     assert obj.korean_stage_stall_due(10.0, 10.0 + timeout, in_combat=False)
 
 
+def test_stopped_stage_timer_grants_a_fresh_search_window(task):
+    obj, _, _ = task
+    timeout = obj.resolve_korean_stage_timer.__globals__["KOREAN_NAVIGATION_TIMEOUT"]
+
+    start, elapsed, expired = obj.resolve_korean_stage_timer(
+        started_at=100.0, monotonic_now=500.0, wall_now=100.0 + timeout + 900,
+    )
+
+    assert start == 500.0
+    assert elapsed == timeout + 900
+    assert expired
+
+    start, elapsed, expired = obj.resolve_korean_stage_timer(
+        started_at=100.0, monotonic_now=500.0, wall_now=100.0 + 90,
+    )
+    assert start == 410.0
+    assert elapsed == 90
+    assert not expired
+
+
 def test_navigation_scan_watchdog_interrupts_stale_out_of_combat_stage(task, monkeypatch):
     obj, auto, _ = task
     timeout = obj.korean_stage_stall_due.__globals__["KOREAN_NAVIGATION_TIMEOUT"]

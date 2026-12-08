@@ -4146,6 +4146,11 @@ class DivergentUniverse:
             return False
         return True
 
+    @staticmethod
+    def uses_korean_battle_door_prompt(stage):
+        return bool(stage and (stage.station in ("battle", "elite")
+                              or (stage.station == "boss" and stage.current < stage.total)))
+
     def open_korean_door(self, frame, stage, *, door_candidate=None):
         if (stage and du.stage_route(stage.station) == "battle"
                 and stage.progress == getattr(self, "_korean_post_battle_door_rejected_progress", None)):
@@ -4167,7 +4172,7 @@ class DivergentUniverse:
         visual_prompt_used = False
         visual_prompt_threshold = (
             KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD
-            if stage and stage.station in ("battle", "elite") else 0.55
+            if self.uses_korean_battle_door_prompt(stage) else 0.55
         )
         if (not prompt and stage and candidate_near_center
                 and du.stage_route(stage.station) not in ("event", "forge")
@@ -4377,6 +4382,7 @@ class DivergentUniverse:
             return False
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         verify_door = False
+        battle_exit_approach = False
         if korean:
             frame = self.korean_frame()
             if self.close_korean_workbench_panel(frame):
@@ -4404,6 +4410,7 @@ class DivergentUniverse:
                         log.debug(f"HUD OCR 누락: 저장 중인 {current}/{total} {station} 구역을 출구 판정에 재사용합니다.")
                 except (ValueError, TypeError):
                     pass
+            battle_exit_approach = self.uses_korean_battle_door_prompt(stage)
             if (stage and stage.station == "forge"
                     and frame.world_event_prompt(interact_key)):
                 self._korean_door_locked = True
@@ -4429,10 +4436,9 @@ class DivergentUniverse:
                     self._korean_boundary_detours = 0
                 self._korean_boundary_preferred_side = door_side
                 log.info(f"최종 보스 출구 후보가 화면 {'왼쪽' if door_center < screen_center else '오른쪽'}에 있어 해당 쪽 우회를 우선합니다.")
-            # The Korean exit's F sprite scores around 0.55–0.60 at this
-            # game's letterboxed resolution. Requiring 0.75 misclassifies a
-            # visible exit prompt as absent and sends the player into the laser.
-            boundary_prompt_threshold = (0.50 if stage and du.stage_route(stage.station) == "battle" else 0.55)
+            boundary_prompt_threshold = (KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD if battle_exit_approach
+                                         else 0.50 if stage and du.stage_route(stage.station) == "battle"
+                                         else 0.55)
             boundary_target_x = None
             if initial_result:
                 left, right = initial_result
@@ -4601,7 +4607,7 @@ class DivergentUniverse:
                     if korean and not result:
                         result = self.detect_random_door()
                     if not result:
-                        if (korean and stage and stage.station == "boss"
+                        if (korean and stage and stage.station == "boss" and not battle_exit_approach
                                 and self.interact_prompt(interact_key, compact=True, threshold=0.45)):
                             log.info("보스 출구가 화면 중앙 접근 중 YOLO에서 사라졌지만 F 안내가 보여 문 추적을 계속합니다.")
                             break
@@ -4660,7 +4666,6 @@ class DivergentUniverse:
         previous_door_area = None
         centered_stalls = 0
         next_door_label_probe = 0.0
-        battle_exit_approach = korean and stage and stage.station in ("battle", "elite")
         prompt_threshold = (KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD if battle_exit_approach
                             else 0.45 if korean and stage and stage.station == "boss"
                             else 0.55 if korean else 0.90)
@@ -4684,7 +4689,7 @@ class DivergentUniverse:
                         if stage and du.stage_route(stage.station) == "walk":
                             if self.pass_korean_walk_exit(stage):
                                 return True
-                        if stage and stage.station == "boss":
+                        if stage and stage.station == "boss" and not battle_exit_approach:
                             # In the Korean final-boss room the exit prompt can
                             # be visible before the door sprite grows large
                             # enough for the generic proximity-area heuristic.
@@ -4766,7 +4771,7 @@ class DivergentUniverse:
                     if self.open_korean_door(frame, frame.stage(), door_candidate=result):
                         return True
                     next_door_label_probe = time.monotonic() + 1
-                    if (stage and stage.station == "boss" and abs(offset) <= tolerance
+                    if (stage and stage.station == "boss" and not battle_exit_approach and abs(offset) <= tolerance
                             and self.calculate_area(top_left, bottom_right) >= width * width * 0.10
                             and time.monotonic() >= getattr(self, "_korean_next_boss_exit_probe", 0)):
                         self._korean_next_boss_exit_probe = time.monotonic() + 10

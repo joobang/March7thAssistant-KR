@@ -1362,11 +1362,12 @@ def test_korean_battle_exit_prompt_remains_retryable_when_transition_is_delayed(
     ]
 
 
-def test_weak_battle_door_prompt_does_not_use_an_interaction_attempt(task):
+@pytest.mark.parametrize("station", ["battle", "elite", "boss"])
+def test_weak_battle_door_prompt_does_not_use_an_interaction_attempt(task, station):
     from PIL import Image
 
     obj, auto, _ = task
-    stage = du.Stage(3, 13, 1, "battle")
+    stage = du.Stage(4, 13, 1, station)
     frame = Mock()
     frame.find.return_value = None
     auto.screenshot = Image.new("RGB", (1024, 768))
@@ -1379,9 +1380,10 @@ def test_weak_battle_door_prompt_does_not_use_an_interaction_attempt(task):
     auto.press_key.assert_not_called()
 
 
-def test_korean_battle_exit_uses_a_bounded_forward_step_toward_centered_door(task, monkeypatch):
+@pytest.mark.parametrize("station", ["battle", "boss"])
+def test_korean_battle_exit_uses_a_bounded_forward_step_toward_centered_door(task, monkeypatch, station):
     obj, auto, _ = task
-    stage = du.Stage(3, 13, 1, "battle")
+    stage = du.Stage(4, 13, 1, station)
     door = ((462, 320), (562, 470))
     frame = Mock()
     frame.stage.return_value = stage

@@ -4856,6 +4856,32 @@ def test_sleeping_door_marker_ignores_single_z_and_hud_text(task):
     assert du.KoreanFrame(auto, capture=False).has_sleeping_door()
 
 
+def test_korean_boss_approaches_visible_enemy_before_attacking(task, monkeypatch):
+    obj, auto, _ = task
+    frame = Mock()
+    frame.stage.return_value = du.Stage(4, 13, 1, "boss")
+    frame.truncated_boss_progress.return_value = (4, 13)
+    frame.world_enemy.return_value = ("Lv78데이브레이크스", 0.5)
+    frame.world_event_progress.return_value = None
+    obj.korean_frame = Mock(return_value=frame)
+    cfg = obj.process_korean_battle_approach.__func__.__globals__["cfg"]
+    monkeypatch.setattr(cfg, "get_game_hotkey", lambda _name, default: default, raising=False)
+    monkeypatch.setattr(du, "korean_boundary_ahead", Mock(return_value=False))
+    monkeypatch.setattr(du, "korean_boss_view_sample", Mock(return_value=None))
+    monkeypatch.setattr(du, "korean_battle_controls",
+                        Mock(side_effect=[(False, None), (False, None), (True, True)]))
+    movement = Mock()
+    movement.attach_mock(auto.press_key, "move")
+    movement.attach_mock(auto.press_mouse, "attack")
+
+    obj.process_korean_battle_approach(
+        SimpleNamespace(_hWnd=1), Mock(return_value=True), station="boss", expected_progress=(4, 13),
+    )
+
+    assert movement.mock_calls == [call.move("w", 0.85), call.attack()]
+    assert obj.process_stage
+
+
 def test_korean_loop_resumes_an_already_open_combat_pause(task, monkeypatch):
     obj, auto, _ = task
     auto.find_element.return_value = True

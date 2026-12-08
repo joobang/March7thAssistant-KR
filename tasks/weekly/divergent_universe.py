@@ -2061,7 +2061,7 @@ class DivergentUniverse:
         if now >= getattr(self, "_korean_forge_next_exit_scan", 0):
             self._korean_forge_next_exit_scan = now + 25
             log.info("주조 구역에서 사건 카드보다 출구를 찾기 위해 360도 시야를 탐색합니다.")
-            if self.scan_korean_battle_exit():
+            if self.scan_korean_battle_exit(door_threshold=0.30):
                 log.info("주조 구역 360도 탐색에서 출구에 진입했습니다.")
                 return True
         self.approach_korean_forge(key)
@@ -3969,7 +3969,12 @@ class DivergentUniverse:
                     or after.find("mask_level_close", "close")):
                 return True
             observed = after.stage()
-            return bool(observed and observed.progress != stage.progress and self.has_stage_changed())
+            if not observed or observed.total != stage.total or observed.current <= stage.current:
+                return False
+            confirmed = self.korean_frame(areas=(du.KOREAN_STAGE_AREA,)).stage(
+                expected_progress=observed.progress,
+            )
+            return bool(confirmed and confirmed.progress == observed.progress)
         except KoreanNavigationStalled:
             return False
         finally:
@@ -4331,7 +4336,7 @@ class DivergentUniverse:
                             return False
         return False
 
-    def process_random_door(self, stable_mode=False, timeout=15, *, initial_result=None):
+    def process_random_door(self, stable_mode=False, timeout=None, *, initial_result=None):
         if self.stage_finish:
             return True
         korean = du.game_language(cfg) == "ko_KR"
@@ -4622,8 +4627,8 @@ class DivergentUniverse:
         # else:
         #     auto.press_key("w", 1.5)
 
-        if stable_mode:
-            timeout = 60
+        if timeout is None:
+            timeout = 60 if stable_mode else 15
 
         previous_door_area = None
         centered_stalls = 0

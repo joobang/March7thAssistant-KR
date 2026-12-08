@@ -3537,11 +3537,11 @@ class DivergentUniverse:
             if not attacked:
                 if not turn():
                     break
-                if station == "boss" and approach_steps == 0 and not boundary:
+                if station == "boss" and approach_steps == 0:
                     approach_steps += 1
                     before_approach = view
                     log.info("보스 이름표가 정면에 보여 공격 전에 짧게 전진합니다.")
-                    if auto.press_key("w", 0.85) is False:
+                    if auto.press_key("w", 0.55 if boundary else 0.85) is False:
                         break
                 log.info(f"{target_name} 이름표 확인. 공격 시도 ({name})")
                 auto.press_mouse()

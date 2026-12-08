@@ -4008,7 +4008,8 @@ def test_korean_battle_search_advances_and_attacks_after_clearing_laser(task, mo
     frame.stage.return_value = du.Stage(3, 13, 1, "shop")
     frame.world_enemy.return_value = None
     obj.korean_frame = Mock(return_value=frame)
-    obj.route_around_korean_boundary = Mock(side_effect=[True, False, False, False])
+    route_results = iter([True, False, False, False])
+    obj.route_around_korean_boundary = Mock(side_effect=lambda **_kwargs: next(route_results, False))
     monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
     monkeypatch.setattr(du, "korean_boundary_ahead", lambda _image, *, target_x=None: True)
     monkeypatch.setattr(
@@ -4024,7 +4025,7 @@ def test_korean_battle_search_advances_and_attacks_after_clearing_laser(task, mo
 
     obj.route_around_korean_boundary.assert_called()
     auto.press_key.assert_any_call("w", 1.25)
-    assert auto.press_mouse.call_count == 2
+    assert auto.press_mouse.call_count >= 2
     auto.press_key.assert_any_call("s", 0.9)
     auto.press_key.assert_any_call("w", 1.6)
 
@@ -4051,9 +4052,60 @@ def test_korean_battle_search_tries_w_after_both_laser_sides_fail(task, monkeypa
             station="battle", expected_station="shop",
         )
 
-    assert auto.press_key.call_args_list.count(call("w", 1.25)) == 2
-    assert auto.press_mouse.call_count == 0
-    assert obj.route_around_korean_boundary.call_count == 2
+    assert auto.press_key.call_args_list.count(call("w", 1.25)) >= 2
+    auto.press_key.assert_any_call("s", 1.8)
+    auto.press_key.assert_any_call("w", 2.0)
+    assert auto.press_mouse.call_count >= 1
+    assert obj.route_around_korean_boundary.call_count >= 4
+
+
+@pytest.mark.parametrize("route_succeeds", [False, True])
+def test_korean_battle_reverses_after_repeated_laser_view_clear(task, monkeypatch, route_succeeds):
+    import numpy as np
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1920, 1080))
+    obj.current_stage = "5/13|第二位面|battle"
+    obj.check_korean_navigation_watchdog = Mock()
+    frame = Mock()
+    frame.stage.return_value = du.Stage(5, 13, 2, "battle")
+    frame.world_enemy.return_value = None
+    frame.world_event_progress.return_value = (0, 3)
+    frame.world_interactable_target.return_value = None
+    frame.image = auto.screenshot
+    frame.resolution = (1920, 1080)
+    obj.korean_frame = Mock(return_value=frame)
+    obj.process_event_stage = Mock()
+    obj.route_around_korean_boundary_both_sides = Mock(return_value=route_succeeds)
+    module_globals = obj.process_korean_battle_approach.__func__.__globals__
+    module_globals["cfg"].game_title_name = "test"
+    module_globals["cfg"].get_game_hotkey = lambda _name, default: default
+    module_globals["Screenshot"].get_window.return_value = SimpleNamespace(_hWnd=1)
+    monkeypatch.setattr(module_globals["time"], "sleep", lambda _seconds: None)
+    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
+    monkeypatch.setattr(du, "korean_boss_view_sample", lambda _image: np.array([1, 2]))
+    # One full eight-view scan, a laser detection that triggers a failed side
+    # sweep, then a clear view. Repeat so the second apparent clear must back away.
+    calls = 0
+
+    def boundary(_image, *, target_x=None):
+        nonlocal calls
+        calls += 1
+        return True if route_succeeds else calls % 10 == 9
+
+    monkeypatch.setattr(du, "korean_boundary_ahead", boundary)
+    turn_camera = Mock(return_value=True)
+
+    with pytest.raises(Exception, match="이름표 또는 전투 진입"):
+        obj.process_korean_battle_approach(
+            SimpleNamespace(_hWnd=1), turn_camera, station="battle",
+            expected_station="battle", expected_progress=(5, 13),
+        )
+
+    assert call("s", 1.8) in auto.press_key.call_args_list
+    assert turn_camera.call_args_list.count(call(1, 1280)) >= 1
+    obj.process_event_stage.assert_not_called()
 
 
 def test_korean_battle_uses_original_approach_and_releases_movement(task):
@@ -4581,6 +4633,30 @@ def test_korean_navigation_recovery_stops_after_persisted_retry_limit(task, monk
 
     obj.reload_korean_stage.assert_not_called()
     obj.load_korean_retry_attempt.assert_called_once_with((6, 13), "battle")
+
+
+def test_korean_navigation_retries_pending_battle_past_persisted_limit(task, monkeypatch):
+    obj, _, _ = task
+    stage = "5/13|2|battle"
+    obj.current_stage = stage
+    obj._korean_navigation_stage_started_at = 1
+    frame = Mock()
+    frame.world_event_progress.return_value = (0, 3)
+    obj.korean_frame = Mock(return_value=frame)
+    obj.load_korean_retry_attempt = Mock(return_value=4)
+    obj.reload_korean_stage = Mock(return_value=True)
+    obj.save_korean_stage_timer = Mock()
+    obj.save_korean_retry_attempt = Mock()
+    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
+    monkeypatch.setattr(
+        obj.recover_korean_navigation.__func__.__globals__["time"],
+        "monotonic", lambda: 1000,
+    )
+
+    obj.recover_korean_navigation(set(), "미완료 전투 목표 정체")
+
+    obj.reload_korean_stage.assert_called_once_with()
+    obj.save_korean_retry_attempt.assert_called_once_with(stage, 5)
 
 
 def test_confirmed_boundary_blockage_allows_one_immediate_reload(task, monkeypatch):
@@ -5686,6 +5762,8 @@ def test_battle_with_incomplete_room_counter_keeps_searching_enemies(task, monke
     obj.process_event_stage.assert_not_called()
     auto.press_key.assert_called()
     assert any(call.args and call.args[0] in {"a", "d"} for call in auto.press_key.call_args_list)
+    auto.press_key.assert_any_call("s", 1.8)
+    auto.press_key.assert_any_call("w", 2.0)
 
 
 def test_battle_with_visible_enemy_does_not_switch_to_event_search(task, monkeypatch):

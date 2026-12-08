@@ -2858,17 +2858,33 @@ class DivergentUniverse:
         if attempts_by_stage is None:
             attempts_by_stage = self._korean_recovery_attempts = {}
         attempts = attempts_by_stage.get(stage, 0)
+        pending_battle_objective = False
         if stage:
             try:
                 progress, _plane, station = stage.split("|", 2)
                 expected_progress = tuple(map(int, progress.split("/", 1)))
+                station_id = du.legacy_station_id(station) or station
+                if du.stage_route(station_id) == "battle":
+                    objective_progress = frame.world_event_progress()
+                    pending_battle_objective = (
+                        isinstance(objective_progress, (tuple, list))
+                        and len(objective_progress) == 2
+                        and objective_progress[0] < objective_progress[1]
+                    )
                 attempts = max(
                     attempts,
                     self.load_korean_retry_attempt(expected_progress, station),
                 )
             except (ValueError, TypeError):
                 pass
-        if not stage or (attempts >= KOREAN_STAGE_MAX_RECOVERIES and not confirmed_blockage):
+        if pending_battle_objective and attempts >= KOREAN_STAGE_MAX_RECOVERIES:
+            log.info(
+                f"미완료 전투 목표 {objective_progress}가 남아 있어 저장 재진입 한도에 도달해도 "
+                "현재 진도를 보존하고 자동 재시도를 계속합니다."
+            )
+        if not stage or (
+                attempts >= KOREAN_STAGE_MAX_RECOVERIES
+                and not confirmed_blockage and not pending_battle_objective):
             raise RuntimeError(f"{reason} 현재 탐사 진도를 보존하고 중지합니다.")
         attempts_by_stage[stage] = attempts + 1
         recovered_stages.add(stage)
@@ -3060,6 +3076,7 @@ class DivergentUniverse:
         scans_since_move = 0
         recovery_moves = 0
         blocked_forward_probes = 0
+        boundary_escape_cycles = 0
         wall_escape_attempts = 0
         elite_pitch_adjusted = False
         elite_position_changed = False
@@ -3441,6 +3458,7 @@ class DivergentUniverse:
                             # escape in short, observed bursts instead of
                             # cycling A/D without ever pressing W.
                             blocked_forward_probes += 1
+                            boundary_escape_cycles += 1
                             log.info(
                                 f"양쪽 측면 우회 실패 후 W 전진 탈출을 확인합니다 "
                                 f"({blocked_forward_probes}/2)."
@@ -3458,9 +3476,51 @@ class DivergentUniverse:
                                 log.info("W 전진으로 레이저 경계가 시야에서 사라졌습니다. 목표 접근을 재개합니다.")
                                 if auto.press_mouse() is False:
                                     break
+                                # A laser disappearing from the camera is not
+                                # proof that the character left the wall. After
+                                # repeated failed side sweeps, back away and
+                                # reorient before trying another approach.
+                                if boundary_escape_cycles >= 2:
+                                    log.info(
+                                        "레이저 시야 이탈이 반복돼 벽에 붙은 것으로 판단합니다. "
+                                        "후진·재정렬·재접근으로 위치를 복구합니다."
+                                    )
+                                    if (auto.press_key("s", 1.8) is False
+                                            or not turn(1280)
+                                            or auto.press_key("w", 2.0) is False):
+                                        break
+                                    auto.press_mouse()
+                                    boundary_escape_cycles = 0
+                                    auto.take_screenshot()
+                                    combat, auto_state = du.korean_battle_controls(auto.screenshot)
+                                    if combat and auto_state is not None:
+                                        self.process_stage = True
+                                        log.info("후진·재정렬 뒤 적 전투 진입을 확인했습니다.")
+                                        return
                             elif blocked_forward_probes >= 2:
-                                log.info("W 전진 2회 뒤에도 레이저가 그대로라 같은 구역 입력 반복을 중단합니다.")
-                                break
+                                log.info(
+                                    "양쪽 측면과 W 전진이 모두 막혀 있어 정면으로 반복 돌진하지 않습니다. "
+                                    "후진·카메라 재정렬 뒤 다른 방향으로 재접근합니다."
+                                )
+                                if (auto.press_key("s", 1.8) is False
+                                        or not turn(1280)
+                                        or auto.press_key("w", 2.0) is False):
+                                    break
+                                auto.press_mouse()
+                                auto.take_screenshot()
+                                combat, auto_state = du.korean_battle_controls(auto.screenshot)
+                                if combat and auto_state is not None:
+                                    self.process_stage = True
+                                    log.info("양쪽 우회 실패 후 위치 복구 과정에서 전투 진입을 확인했습니다.")
+                                    return
+                                blocked_forward_probes = 0
+                                boundary_escape_cycles = 0
+                                wall_escape_attempts = 0
+                                detours += 1
+                                camera_steps = 0
+                                scans_since_move = 0
+                                time.sleep(0.25)
+                                continue
                             camera_steps = 0
                             scans_since_move = 0
                             detours += 1
@@ -3480,7 +3540,26 @@ class DivergentUniverse:
                             log.info("레이저 우회 후 W 접근과 기본 공격으로 전투 진입을 확인했습니다.")
                             return
                         log.info("레이저 바깥으로 나온 뒤 W 접근·기본 공격을 했지만 전투 화면이 없어 재탐색합니다.")
-                        if wall_escape_attempts < 2:
+                        boundary_escape_cycles += 1
+                        if boundary_escape_cycles >= 2:
+                            log.info(
+                                "우회 성공 판정 뒤에도 전투가 열리지 않아 경로가 막혔을 수 있습니다. "
+                                "후진·재정렬·재접근으로 위치를 복구합니다."
+                            )
+                            if (auto.press_key("s", 1.8) is False
+                                    or not turn(1280)
+                                    or auto.press_key("w", 2.0) is False):
+                                break
+                            auto.press_mouse()
+                            boundary_escape_cycles = 0
+                            wall_escape_attempts = 0
+                            auto.take_screenshot()
+                            combat, auto_state = du.korean_battle_controls(auto.screenshot)
+                            if combat and auto_state is not None:
+                                self.process_stage = True
+                                log.info("후진·재정렬 뒤 적 전투 진입을 확인했습니다.")
+                                return
+                        elif wall_escape_attempts < 2:
                             wall_escape_attempts += 1
                             log.info(
                                 f"전투 진입이 없어 벽/모서리 막힘을 풀기 위해 S 후진, "
@@ -3506,14 +3585,32 @@ class DivergentUniverse:
                         recovery_moves += 1
                         scans_since_move = 0
                         if station == "battle" and incomplete_boss_objective:
-                            side = getattr(self, "_korean_battle_search_side", "d")
-                            self._korean_battle_search_side = "a" if side == "d" else "d"
-                            log.info(
-                                f"미완료 전투 목표 {objective_progress}의 적이 안 보여 "
-                                f"벽/장벽에서 {side} 측면 이동 후 재탐색합니다 ({recovery_moves}/2)."
-                            )
-                            if not turn() or auto.press_key(side, 1.10) is False:
-                                break
+                            if recovery_moves >= 2:
+                                log.info(
+                                    f"미완료 전투 목표 {objective_progress}에서 두 번의 적 탐색에도 이름표가 없어 "
+                                    "후진·방향 재정렬 뒤 더 깊이 전진해 적을 찾습니다."
+                                )
+                                if (auto.press_key("s", 1.8) is False
+                                        or not turn(1280)
+                                        or auto.press_key("w", 2.0) is False):
+                                    break
+                                auto.press_mouse()
+                                auto.take_screenshot()
+                                combat, auto_state = du.korean_battle_controls(auto.screenshot)
+                                if combat and auto_state is not None:
+                                    self.process_stage = True
+                                    log.info("후진·재정렬·전진 탐색 뒤 적 전투 진입을 확인했습니다.")
+                                    return
+                                recovery_moves = 0
+                            else:
+                                side = getattr(self, "_korean_battle_search_side", "d")
+                                self._korean_battle_search_side = "a" if side == "d" else "d"
+                                log.info(
+                                    f"미완료 전투 목표 {objective_progress}의 적이 안 보여 "
+                                    f"벽/장벽에서 {side} 측면 이동 후 재탐색합니다 ({recovery_moves}/2)."
+                                )
+                                if not turn() or auto.press_key(side, 1.10) is False:
+                                    break
                             before_approach = None
                             camera_steps = 0
                             time.sleep(0.25)

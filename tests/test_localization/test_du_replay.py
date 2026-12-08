@@ -1291,7 +1291,9 @@ def test_post_battle_rejected_door_yields_to_battle_search(task):
         station_override="battle", expected_station="battle", expected_progress=stage.progress,
     )
     frame = Mock()
+    frame.find.return_value = None
     assert not obj.open_korean_door(frame, stage)
+    assert obj._korean_post_battle_door_rejected_progress is None
     auto.press_key.assert_not_called()
 
 
@@ -1351,13 +1353,30 @@ def test_korean_battle_exit_prompt_remains_retryable_when_transition_is_delayed(
     assert not obj._korean_door_locked
     assert getattr(obj, "_korean_visual_exit_rejected", None) != stage.progress
     assert obj.interact_prompt.call_args_list == [
-        call("f", compact=True, threshold=0.50),
-        call("f", compact=True, threshold=0.50),
-        call("f", compact=True, threshold=0.50),
+        call("f", compact=True, threshold=0.75),
+        call("f", compact=True, threshold=0.75),
+        call("f", compact=True, threshold=0.75),
     ]
     assert auto.press_key.call_args_list == [
         call("f"), call("w", 1.5), call("f"), call("w", 1.5), call("f"),
     ]
+
+
+def test_weak_battle_door_prompt_does_not_use_an_interaction_attempt(task):
+    from PIL import Image
+
+    obj, auto, _ = task
+    stage = du.Stage(3, 13, 1, "battle")
+    frame = Mock()
+    frame.find.return_value = None
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    obj.korean_player_model_false_door = Mock(return_value=False)
+    obj.interact_prompt = Mock(side_effect=lambda *_args, threshold, **_kwargs: 0.60 >= threshold)
+
+    assert not obj.open_korean_door(frame, stage, door_candidate=((450, 360), (560, 620)))
+    assert obj._korean_door_attempts == (None, 0)
+    assert not obj._korean_door_locked
+    auto.press_key.assert_not_called()
 
 
 def test_event_navigation_follows_a_door_candidate_even_with_a_red_boundary(task, monkeypatch):
@@ -4529,6 +4548,10 @@ def test_confirmed_boundary_blockage_allows_one_immediate_reload(task, monkeypat
 def test_exhausted_elite_search_reenters_immediately_within_limit(task, monkeypatch, previous_attempts):
     obj, _, _ = task
     obj.current_stage = "2/13|1|elite"
+    obj._korean_door_locked = True
+    obj._korean_door_probed_stage = ((2, 13), 0)
+    obj._korean_post_battle_door_rejected_progress = (2, 13)
+    obj._korean_post_battle_objective_retry_at = 1005
     obj._korean_navigation_stage_started_at = 900
     obj.korean_frame = Mock(return_value=Mock())
     obj.load_korean_retry_attempt = Mock(return_value=previous_attempts)
@@ -4548,6 +4571,10 @@ def test_exhausted_elite_search_reenters_immediately_within_limit(task, monkeypa
         obj.recover_korean_navigation(set(), error)
         obj.reload_korean_stage.assert_called_once_with()
         obj.save_korean_retry_attempt.assert_called_once_with("2/13|1|elite", 1)
+        assert not obj._korean_door_locked
+        assert obj._korean_door_probed_stage is None
+        assert obj._korean_post_battle_door_rejected_progress is None
+        assert obj._korean_post_battle_objective_retry_at == 0.0
 
 
 def test_korean_navigation_recovery_keeps_room_when_confirmation_only_closes_workbench(task, monkeypatch):

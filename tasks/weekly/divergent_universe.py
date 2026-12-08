@@ -47,6 +47,7 @@ KOREAN_NAVIGATION_TIMEOUT = 12 * 60
 KOREAN_STAGE_MAX_RECOVERIES = 4
 KOREAN_SELECTION_TIMEOUT = 3 * 60
 KOREAN_MAX_CONSECUTIVE_DEFEATS = 3
+KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD = 0.75
 KOREAN_STAGE_TIMER_FILE = Path(__file__).resolve().parents[2] / "userdata" / "logs" / "korean_stage_timer.json"
 
 
@@ -2862,6 +2863,10 @@ class DivergentUniverse:
         self.process_stage = resume_exit
         self.stage_finish = False
         self._korean_door_attempts = (None, 0)
+        self._korean_door_locked = False
+        self._korean_door_probed_stage = None
+        self._korean_post_battle_door_rejected_progress = None
+        self._korean_post_battle_objective_retry_at = 0.0
         self._korean_world_event = (0, 0.0)
         self._korean_verified_event_prompt = 0
         self._korean_boundary_detours = 0
@@ -4016,8 +4021,10 @@ class DivergentUniverse:
             now = time.monotonic()
             if now < getattr(self, "_korean_post_battle_objective_retry_at", 0.0):
                 return False
-            self._korean_post_battle_objective_retry_at = now + 12.0
-            log.info("같은 문 F 입력이 구역 전환을 만들지 않아 해당 후보를 제외하고 전투/목표 탐색을 재개합니다.")
+            self._korean_post_battle_door_rejected_progress = None
+            self._korean_door_attempts = (None, 0)
+            self._korean_door_locked = False
+            log.info("전환되지 않은 문은 잠시 보류하고 적을 한 번 더 탐색한 뒤 출구를 다시 확인합니다.")
             self.process_battle_stage(
                 station_override=stage.station, expected_station=stage.station,
                 expected_progress=stage.progress,
@@ -4036,7 +4043,7 @@ class DivergentUniverse:
             if observed and observed.progress != stage.progress and self.has_stage_changed():
                 return True
         self._korean_post_battle_door_rejected_progress = stage.progress
-        self._korean_post_battle_objective_retry_at = 0.0
+        self._korean_post_battle_objective_retry_at = time.monotonic() + 12.0
         return False
 
     def retry_korean_walk_exit(self, stage):
@@ -4159,7 +4166,8 @@ class DivergentUniverse:
             )
         visual_prompt_used = False
         visual_prompt_threshold = (
-            0.50 if stage and du.stage_route(stage.station) == "battle" else 0.55
+            KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD
+            if stage and stage.station in ("battle", "elite") else 0.55
         )
         if (not prompt and stage and candidate_near_center
                 and du.stage_route(stage.station) not in ("event", "forge")
@@ -4278,7 +4286,7 @@ class DivergentUniverse:
                         observed_stage = after.stage()
                         if observed_stage and observed_stage.progress != stage.progress and self.has_stage_changed():
                             return True
-                        if self.interact_prompt(key, compact=True, threshold=0.50):
+                        if self.interact_prompt(key, compact=True, threshold=visual_prompt_threshold):
                             if auto.press_key(key) is False:
                                 raise RuntimeError("전투 구역 출구 통과 후 F 재입력을 보내지 못했습니다.")
                             time.sleep(0.5)

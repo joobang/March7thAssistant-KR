@@ -1406,6 +1406,25 @@ def test_korean_battle_exit_uses_a_bounded_forward_step_toward_centered_door(tas
     obj.interact_prompt.assert_any_call("f", compact=True, threshold=0.75)
 
 
+def test_battle_door_probe_yields_when_a_live_enemy_is_visible(task, monkeypatch):
+    obj, auto, _ = task
+    obj.current_stage = "5/13|第二位面|battle"
+    frame = Mock()
+    frame.has_sleeping_door.return_value = False
+    frame.stage.return_value = du.Stage(5, 13, 2, "battle")
+    frame.world_enemy.return_value = ("Lv79명부무관", 0.50)
+    obj.korean_frame = Mock(return_value=frame)
+    obj.close_korean_workbench_panel = Mock(return_value=False)
+    obj.close_korean_character_reset_panel = Mock(return_value=False)
+    services = obj.process_random_door.__func__.__globals__
+    monkeypatch.setattr(services["cfg"], "game_language", lambda _cfg: "ko_KR", raising=False)
+    monkeypatch.setattr(services["cfg"], "get_game_hotkey", lambda _name, default: default, raising=False)
+
+    assert not obj.process_random_door(initial_result=((700, 500), (900, 900)))
+    assert obj._korean_enemy_seen_during_door_approach
+    auto.press_key.assert_not_called()
+
+
 def test_event_navigation_follows_a_door_candidate_even_with_a_red_boundary(task, monkeypatch):
     obj, auto, _ = task
     door = ((500, 900), (700, 1200))
@@ -5582,8 +5601,8 @@ def test_battle_with_incomplete_room_counter_falls_back_to_objective_search(task
     obj.check_korean_navigation_watchdog = Mock()
     frame = Mock()
     frame.stage.return_value = du.Stage(10, 13, 3, "battle")
-    # The left objective roster can be mistaken for a live world nameplate.
-    frame.world_enemy.return_value = ("유적마법사", 0.18)
+    # With no live world nameplate, the pending room objective can be searched.
+    frame.world_enemy.return_value = None
     frame.world_event_progress.side_effect = [(3, 4)] * 6
     frame.world_interactable_target.return_value = None
     frame.image = auto.screenshot
@@ -5607,6 +5626,41 @@ def test_battle_with_incomplete_room_counter_falls_back_to_objective_search(task
     obj.process_event_stage.assert_called_once()
     assert obj.process_event_stage.call_args.kwargs["objective_progress"] == (3, 4)
     assert obj.process_event_stage.call_args.kwargs["station_override"] == "battle"
+
+
+def test_battle_with_visible_enemy_does_not_switch_to_event_search(task, monkeypatch):
+    import numpy as np
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1920, 1080))
+    obj.current_stage = "5/13|第二位面|battle"
+    obj.check_korean_navigation_watchdog = Mock()
+    frame = Mock()
+    frame.stage.return_value = du.Stage(5, 13, 2, "battle")
+    frame.world_enemy.return_value = ("Lv79명부무관", 0.50)
+    frame.world_event_progress.return_value = (0, 3)
+    frame.world_interactable_target.return_value = None
+    frame.image = auto.screenshot
+    frame.resolution = (1920, 1080)
+    obj.korean_frame = Mock(return_value=frame)
+    obj.process_event_stage = Mock()
+    module_globals = obj.process_korean_battle_approach.__func__.__globals__
+    module_globals["cfg"].game_title_name = "test"
+    module_globals["cfg"].get_game_hotkey = lambda _name, default: default
+    monkeypatch.setattr(module_globals["time"], "sleep", lambda _seconds: None)
+    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
+    monkeypatch.setattr(du, "korean_boss_view_sample", lambda _image: np.array([1, 2]))
+    monkeypatch.setattr(du, "korean_boundary_ahead", lambda _image, *, target_x=None: False)
+
+    with pytest.raises(Exception, match="이름표 또는 전투 진입"):
+        obj.process_korean_battle_approach(
+            SimpleNamespace(_hWnd=1), Mock(return_value=True), station="battle",
+            expected_station="battle", expected_progress=(5, 13),
+        )
+
+    obj.process_event_stage.assert_not_called()
+    auto.press_mouse.assert_called()
 
 def test_boss_stage_override_selects_korean_navigation_even_without_current_stage(task, monkeypatch):
     obj, _, _ = task

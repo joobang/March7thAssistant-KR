@@ -2201,6 +2201,7 @@ class DivergentUniverse:
         self._korean_events_complete = False
         self._korean_boundary_detours = 0
         self._korean_boundary_preferred_side = "a"
+        self._korean_enemy_seen_during_door_approach = False
         incomplete_boss_objective = False
         if korean:
             station_text = self.current_stage.rsplit("|", 1)[-1] if self.current_stage else None
@@ -2259,6 +2260,9 @@ class DivergentUniverse:
         while event_count < 5:
             if korean:
                 self.check_korean_navigation_watchdog()
+                if getattr(self, "_korean_enemy_seen_during_door_approach", False):
+                    log.info("문 접근 중 적 이름표를 확인했습니다. 사건 탐색을 멈추고 전투 탐색으로 돌아갑니다.")
+                    return
                 if self.korean_frame().is_route_selection():
                     log.info("다음 행선지 선택 화면이 열려 사건 탐색을 반환합니다.")
                     return
@@ -3153,6 +3157,7 @@ class DivergentUniverse:
                 continue
 
             objective_progress = frame.world_event_progress() if station in ("boss", "battle") else None
+            enemy = frame.world_enemy()
             incomplete_boss_objective = (
                 isinstance(objective_progress, (tuple, list))
                 and len(objective_progress) == 2
@@ -3165,22 +3170,26 @@ class DivergentUniverse:
             combat_hud, auto_state = du.korean_battle_controls(frame.image)
             confirmed_combat = combat_hud and auto_state is not None
             if (station == "battle" and incomplete_boss_objective
-                    and battle_objective_scans >= 4 and not confirmed_combat):
+                    and battle_objective_scans >= 4 and not confirmed_combat and not enemy):
                 log.info(
-                    f"전투 UI 없이 목표 {objective_progress}가 반복되어 이름표 오검출로 보고 "
-                    "사건/목표 탐색기로 넘깁니다."
+                    f"전투 UI와 적 이름표가 {battle_objective_scans}회 확인되지 않았고 "
+                    f"목표 {objective_progress}가 남아 사건/목표를 찾습니다."
                 )
                 self.process_event_stage(
                     last_progress=time.monotonic(), objective_progress=objective_progress,
                     station_override=station,
                 )
+                if getattr(self, "_korean_enemy_seen_during_door_approach", False):
+                    self._korean_enemy_seen_during_door_approach = False
+                    battle_objective_scans = 0
+                    log.info("사건 탐색에서 확인된 적 이름표로 전투 탐색을 재개합니다.")
+                    continue
                 return
             if station == "boss" and incomplete_boss_objective:
                 self.korean_resurrection_attempt_state(
                     objective_progress,
                     stage_key=(expected_progress, expected_station),
                 )
-            enemy = frame.world_enemy()
             target = frame.world_interactable_target() if not enemy else None
             if incomplete_boss_objective and target == "부활장치":
                 attempts = getattr(self, "_korean_resurrection_attempts", {"interactions": 0, "approaches": 0})
@@ -4445,6 +4454,7 @@ class DivergentUniverse:
                     pass
             battle_exit_approach = self.uses_korean_battle_door_prompt(stage)
             if stage and du.stage_route(stage.station) == "battle" and isinstance(frame.world_enemy(), tuple):
+                self._korean_enemy_seen_during_door_approach = True
                 log.info("문에 접근하는 중 적 이름표를 확인해 구역 전투 탐색으로 돌아갑니다.")
                 return False
             if (stage and stage.station == "forge"

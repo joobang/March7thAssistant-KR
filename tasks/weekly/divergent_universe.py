@@ -670,6 +670,7 @@ class DivergentUniverse:
         korean_stage_started_at = None
         korean_combat_started_at = None
         recovered_stages = set()
+        expired_battle_exit_probes = set()
         seen_selection_titles = set()
         entry_confirmed = False
         checked_truncated_door = None
@@ -849,6 +850,12 @@ class DivergentUniverse:
                         korean_combat_started_at = None
                     if (not in_combat and self.korean_stage_stall_due(
                             korean_stage_started_at, now, in_combat=False)):
+                        if stage and stage.progress not in expired_battle_exit_probes:
+                            expired_battle_exit_probes.add(stage.progress)
+                            if self.try_korean_expired_battle_exit(frame, stage):
+                                korean_stage_started_at = last_progress = time.monotonic()
+                                self._korean_navigation_stage_started_at = korean_stage_started_at
+                                continue
                         if not self.current_stage and stage:
                             self.current_stage = (
                                 f"{stage.current}/{stage.total}|{stage.plane}|{stage.station}"
@@ -3942,6 +3949,31 @@ class DivergentUniverse:
     def detect_korean_world_enemy(self):
         frame = self.korean_frame(areas=(du.KOREAN_WORLD_ENEMY_AREA,))
         return frame.world_enemy()
+
+    def try_korean_expired_battle_exit(self, frame, stage):
+        """Give a visible battle exit one bounded attempt before reloading."""
+        if du.stage_route(stage.station) != "battle" or frame.world_enemy():
+            return False
+        door = self.detect_random_door(threshold=0.30)
+        if not door:
+            return False
+        log.info(f"정체된 {stage.current}/{stage.total}의 출구 문을 저장 복구 전에 한 번 확인합니다.")
+        started_at = self._korean_navigation_stage_started_at
+        self._korean_navigation_stage_started_at = time.monotonic()
+        try:
+            if not self.process_random_door(timeout=8, initial_result=door):
+                return False
+            after = self.korean_frame()
+            if (after.is_route_selection() or after.is_report()
+                    or after.find("mask_level_popup", "level_up")
+                    or after.find("mask_level_close", "close")):
+                return True
+            observed = after.stage()
+            return bool(observed and observed.progress != stage.progress and self.has_stage_changed())
+        except KoreanNavigationStalled:
+            return False
+        finally:
+            self._korean_navigation_stage_started_at = started_at
 
     def follow_korean_post_battle_exit(self, stage):
         """Clear visible world enemies before following the post-battle exit."""

@@ -169,6 +169,28 @@ def test_korean_repeat_obeys_stop_before_next_exploration(task, monkeypatch):
     run_korean.assert_called_once_with()
 
 
+@pytest.mark.parametrize("transition", [True, False])
+def test_expired_battle_exit_requires_observed_transition(task, transition):
+    obj, _, _ = task
+    stage = du.Stage(2, 13, 1, "elite")
+    frame = Mock()
+    frame.world_enemy.return_value = None
+    door = ((401, 200), (573, 446))
+    obj.detect_random_door = Mock(return_value=door)
+    obj.process_random_door = Mock(return_value=True)
+    after = Mock()
+    after.is_route_selection.return_value = transition
+    after.is_report.return_value = False
+    after.find.return_value = None
+    after.stage.return_value = stage
+    obj.korean_frame = Mock(return_value=after)
+    obj._korean_navigation_stage_started_at = 10.0
+
+    assert obj.try_korean_expired_battle_exit(frame, stage) is transition
+    assert obj._korean_navigation_stage_started_at == 10.0
+    obj.process_random_door.assert_called_once_with(timeout=8, initial_result=door)
+
+
 def set_ocr(auto, *rows):
     auto.ocr_result = [(r["box"], (r["text"], r["confidence"])) for r in rows]
 

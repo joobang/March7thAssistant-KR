@@ -39,6 +39,10 @@ class KoreanBoundaryBlocked(KoreanNavigationStalled):
     pass
 
 
+class KoreanSearchExhausted(KoreanNavigationStalled):
+    pass
+
+
 KOREAN_NAVIGATION_TIMEOUT = 12 * 60
 KOREAN_STAGE_MAX_RECOVERIES = 4
 KOREAN_SELECTION_TIMEOUT = 3 * 60
@@ -2763,7 +2767,8 @@ class DivergentUniverse:
         stage_started_at = getattr(self, "_korean_navigation_stage_started_at", None)
         elapsed = time.monotonic() - stage_started_at if stage_started_at is not None else None
         confirmed_blockage = isinstance(reason, KoreanBoundaryBlocked) and stage not in recovered_stages
-        if not confirmed_blockage and elapsed is not None and elapsed < KOREAN_NAVIGATION_TIMEOUT:
+        exhausted_search = isinstance(reason, KoreanSearchExhausted)
+        if not (confirmed_blockage or exhausted_search) and elapsed is not None and elapsed < KOREAN_NAVIGATION_TIMEOUT:
             remaining = int(KOREAN_NAVIGATION_TIMEOUT - elapsed)
             log.info(
                 f"구역 체류 {int(elapsed)}초/{KOREAN_NAVIGATION_TIMEOUT}초: "
@@ -3016,6 +3021,7 @@ class DivergentUniverse:
         progress = self.current_stage.split("|", 1)[0]
         expected_progress = expected_progress or (tuple(map(int, progress.split("/"))) if progress else None)
         expected_station = expected_station or station
+        elite_retry = self.load_korean_retry_attempt(expected_progress, station) if station == "elite" and expected_progress else 0
 
         def turn(delta=0):
             nonlocal focus_recovered
@@ -3323,12 +3329,13 @@ class DivergentUniverse:
                 continue
             if not enemy:
                 if (station == "elite" and not elite_position_changed
-                        and (camera_steps == 0 or blocked_steps > 0) and expected_progress
-                        and self.load_korean_retry_attempt(expected_progress, station) > 0):
+                        and (camera_steps == 0 or blocked_steps > 0) and elite_retry):
                     elite_position_changed = True
-                    if not turn() or auto.press_key("s", 1.6) is False or not turn(2560):
+                    side = "d" if elite_retry % 2 else "a"
+                    if (not turn() or auto.press_key("s", 1.6) is False
+                            or auto.press_key(side, 0.75) is False or not turn(2560)):
                         break
-                    log.info("정예 구역에서 막힌 진행 방향을 벗어나 반대쪽을 다시 확인합니다.")
+                    log.info(f"정예 구역 재입장 {elite_retry}회: {side} 방향으로 이동해 다른 위치에서 다시 탐색합니다.")
                     camera_steps = 0
                     scans_since_move = 0
                     before_approach = None
@@ -3532,8 +3539,12 @@ class DivergentUniverse:
 
         if station == "elite" and stage_verified and not saw_enemy and camera_steps >= camera_scan_limit:
             log.info("정예 적이 한 바퀴 탐색에도 보이지 않아 저장 복구 전에 출구를 확인합니다.")
+            cleared_before = getattr(self, "_korean_boundary_route_cleared_at", 0.0)
             if self.scan_korean_battle_exit(door_threshold=0.30):
                 return
+            if getattr(self, "_korean_boundary_route_cleared_at", 0.0) > cleared_before:
+                return
+            raise KoreanSearchExhausted("정예 적과 통과 가능한 출구를 모두 찾지 못했습니다.")
 
         if station == "boss" and incomplete_boss_objective:
             log.info(

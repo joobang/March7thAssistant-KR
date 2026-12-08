@@ -4525,6 +4525,31 @@ def test_confirmed_boundary_blockage_allows_one_immediate_reload(task, monkeypat
     obj.reload_korean_stage.assert_called_once_with()
 
 
+@pytest.mark.parametrize("previous_attempts", [0, 4])
+def test_exhausted_elite_search_reenters_immediately_within_limit(task, monkeypatch, previous_attempts):
+    obj, _, _ = task
+    obj.current_stage = "2/13|1|elite"
+    obj._korean_navigation_stage_started_at = 900
+    obj.korean_frame = Mock(return_value=Mock())
+    obj.load_korean_retry_attempt = Mock(return_value=previous_attempts)
+    obj.reload_korean_stage = Mock(return_value=True)
+    obj.save_korean_stage_timer = Mock()
+    obj.save_korean_retry_attempt = Mock()
+    recovery_globals = obj.recover_korean_navigation.__func__.__globals__
+    error = recovery_globals["KoreanSearchExhausted"]("search exhausted")
+    monkeypatch.setattr(recovery_globals["time"], "monotonic", lambda: 1000)
+    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, None))
+
+    if previous_attempts:
+        with pytest.raises(RuntimeError, match="현재 탐사 진도를 보존하고 중지합니다"):
+            obj.recover_korean_navigation(set(), error)
+        obj.reload_korean_stage.assert_not_called()
+    else:
+        obj.recover_korean_navigation(set(), error)
+        obj.reload_korean_stage.assert_called_once_with()
+        obj.save_korean_retry_attempt.assert_called_once_with("2/13|1|elite", 1)
+
+
 def test_korean_navigation_recovery_keeps_room_when_confirmation_only_closes_workbench(task, monkeypatch):
     obj, _, _ = task
     obj.current_stage = "4/13|1|boss"
@@ -5349,7 +5374,8 @@ def test_elite_approaches_visible_enemy_before_detouring_for_laser(task, monkeyp
     assert obj.process_stage
 
 
-def test_verified_elite_room_scans_for_exit_after_enemy_sweep(task, monkeypatch):
+@pytest.mark.parametrize("exit_found", [True, False])
+def test_verified_elite_room_scans_for_exit_after_enemy_sweep(task, monkeypatch, exit_found):
     obj, auto, _ = task
     obj.current_stage = "2/13|1|elite"
     obj.check_korean_navigation_watchdog = Mock()
@@ -5360,14 +5386,21 @@ def test_verified_elite_room_scans_for_exit_after_enemy_sweep(task, monkeypatch)
     frame.in_area.return_value = []
     frame.image = auto.screenshot
     obj.korean_frame = Mock(return_value=frame)
-    obj.scan_korean_battle_exit = Mock(return_value=True)
+    obj.scan_korean_battle_exit = Mock(return_value=exit_found)
     cfg = obj.process_korean_battle_approach.__func__.__globals__["cfg"]
     monkeypatch.setattr(cfg, "get_game_hotkey", lambda _name, default: default, raising=False)
     monkeypatch.setattr(du, "korean_battle_controls", Mock(return_value=(False, None)))
     monkeypatch.setattr(du, "korean_boss_view_sample", Mock(return_value=None))
     monkeypatch.setattr(du, "korean_boundary_ahead", Mock(return_value=False))
 
-    obj.process_korean_battle_approach(SimpleNamespace(_hWnd=1), Mock(return_value=True), station="elite")
+    window = SimpleNamespace(_hWnd=1)
+    turn_camera = Mock(return_value=True)
+    if exit_found:
+        obj.process_korean_battle_approach(window, turn_camera, station="elite")
+    else:
+        error = obj.process_korean_battle_approach.__func__.__globals__["KoreanSearchExhausted"]
+        with pytest.raises(error):
+            obj.process_korean_battle_approach(window, turn_camera, station="elite")
 
     obj.scan_korean_battle_exit.assert_called_once_with(door_threshold=0.30)
     auto.press_mouse.assert_not_called()

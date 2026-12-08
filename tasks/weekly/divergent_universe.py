@@ -4660,15 +4660,17 @@ class DivergentUniverse:
         previous_door_area = None
         centered_stalls = 0
         next_door_label_probe = 0.0
+        battle_exit_approach = korean and stage and stage.station in ("battle", "elite")
+        prompt_threshold = (KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD if battle_exit_approach
+                            else 0.45 if korean and stage and stage.station == "boss"
+                            else 0.55 if korean else 0.90)
         try:
             start_time = time.monotonic()
             # time.sleep(1)
             while time.monotonic() - start_time < timeout:
                 if korean:
                     self.check_korean_navigation_watchdog()
-                if self.interact_prompt(
-                        interact_key, compact=True,
-                        threshold=(0.45 if stage and stage.station == "boss" else 0.55) if korean else 0.9):
+                if self.interact_prompt(interact_key, compact=True, threshold=prompt_threshold):
                     if not stable_mode:
                         auto.press_key_up("w")
                     if korean:
@@ -4858,7 +4860,11 @@ class DivergentUniverse:
                             log.info("가까운 어디로나 문에 상호작용 안내가 없어 전진을 중단합니다.")
                             return False
                     if stable_mode:
-                        auto.press_key("w")
+                        if battle_exit_approach:
+                            if auto.press_key("w", 0.8) is False:
+                                return False
+                        else:
+                            auto.press_key("w")
         finally:
             if not stable_mode:
                 auto.press_key_up("w")

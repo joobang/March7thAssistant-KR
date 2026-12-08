@@ -1379,6 +1379,31 @@ def test_weak_battle_door_prompt_does_not_use_an_interaction_attempt(task):
     auto.press_key.assert_not_called()
 
 
+def test_korean_battle_exit_uses_a_bounded_forward_step_toward_centered_door(task, monkeypatch):
+    obj, auto, _ = task
+    stage = du.Stage(3, 13, 1, "battle")
+    door = ((462, 320), (562, 470))
+    frame = Mock()
+    frame.stage.return_value = stage
+    frame.find.return_value = None
+    obj.korean_frame = Mock(return_value=frame)
+    obj.open_korean_door = Mock(return_value=False)
+    obj.interact_prompt = Mock(return_value=False)
+    obj.detect_random_door = Mock(return_value=door)
+    obj.korean_player_model_false_door = Mock(return_value=False)
+    auto.press_key.return_value = False
+    services = obj.process_random_door.__func__.__globals__
+    monkeypatch.setattr(services["cfg"], "game_title_name", "test", raising=False)
+    monkeypatch.setattr(services["cfg"], "get_game_hotkey", lambda _name, default: default, raising=False)
+    monkeypatch.setattr(du, "korean_boundary_ahead", Mock(return_value=False))
+    monkeypatch.setattr(du, "korean_battle_controls", Mock(return_value=(False, None)))
+    services["Screenshot"].get_window_region.return_value = (0, 0, 1024, 768)
+
+    assert not obj.process_random_door(initial_result=door)
+    auto.press_key.assert_called_once_with("w", 0.8)
+    obj.interact_prompt.assert_any_call("f", compact=True, threshold=0.75)
+
+
 def test_event_navigation_follows_a_door_candidate_even_with_a_red_boundary(task, monkeypatch):
     obj, auto, _ = task
     door = ((500, 900), (700, 1200))

@@ -99,6 +99,20 @@ class DivergentUniverse:
         return monotonic_now - elapsed, elapsed, False
 
     @staticmethod
+    def korean_saved_battle_resume_action(stage, visible_enemy, sleeping_door, objective_progress):
+        """Choose combat search while a saved battle room still has objectives."""
+        if not stage or stage.station != "battle":
+            return None
+        incomplete_objective = (
+            isinstance(objective_progress, (tuple, list))
+            and len(objective_progress) == 2
+            and objective_progress[0] < objective_progress[1]
+        )
+        if visible_enemy or sleeping_door or incomplete_objective:
+            return "combat"
+        return "exit"
+
+    @staticmethod
     def load_korean_saved_stage():
         try:
             data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
@@ -860,11 +874,19 @@ class DivergentUniverse:
                         self.save_korean_stage_timer(stage_key)
                         korean_combat_started_at = None
                         self._korean_navigation_recovered_at = None
+                world_progress = frame.world_event_progress() if stage else None
+                incomplete_world_objective = (
+                    isinstance(world_progress, (tuple, list)) and len(world_progress) == 2
+                    and world_progress[0] < world_progress[1]
+                )
                 battle_room = stage and du.stage_route(stage.station) == "battle"
                 enemy = frame.world_enemy() if battle_room else None
                 visible_enemy = enemy if isinstance(enemy, tuple) else None
                 sleeping_door = stage and frame.has_sleeping_door() is True
-                if battle_room and (visible_enemy or sleeping_door):
+                saved_battle_action = self.korean_saved_battle_resume_action(
+                    stage, visible_enemy, sleeping_door, world_progress,
+                )
+                if battle_room and saved_battle_action == "combat":
                     now = time.monotonic()
                     stalled = self.korean_stage_stall_due(korean_stage_started_at, now, in_combat=False)
                     if now >= next_korean_battle_approach_at and (
@@ -882,6 +904,10 @@ class DivergentUniverse:
                         )
                         if visible_enemy:
                             log.info(f"적 이름표 {visible_enemy[0]} 확인. 출구 탐색과 저장 복구 전에 전투에 접근합니다.")
+                        elif incomplete_world_objective:
+                            log.info(
+                                f"미완료 전투 목표 {world_progress}가 남아 저장 구역의 적/전투 탐색을 재개합니다."
+                            )
                         else:
                             log.info("잠자는 문이 보여 출구 접근을 멈추고 적을 찾습니다.")
                         try:
@@ -937,14 +963,8 @@ class DivergentUniverse:
                 if resume and not stage and not self.current_stage and self.handle_korean_train_supply(frame):
                     time.sleep(0.75)
                     continue
-                world_progress = frame.world_event_progress() if stage else None
-                incomplete_world_objective = (
-                    isinstance(world_progress, (tuple, list)) and len(world_progress) == 2
-                    and world_progress[0] < world_progress[1]
-                )
-                if (resume and not self.current_stage and stage
-                        and du.stage_route(stage.station) == "battle"
-                        and stage.station == "battle" and not visible_enemy and not sleeping_door):
+                if (resume and not self.current_stage
+                        and saved_battle_action == "exit"):
                     # A failed run can be relaunched while the save is still inside a cleared battle room.
                     # With no combat UI or enemy label, search for the exit instead of re-entering combat.
                     self.process_stage = True
@@ -3052,7 +3072,11 @@ class DivergentUniverse:
         battle_objective_scans = 0
         logged_truncated_boss_stage = False
         logged_boss_hud_jitter = False
-        stage_verified = False
+        # The caller only enters this routine after the run loop has already
+        # confirmed the saved stage. Keep that evidence when this smaller OCR
+        # crop intermittently misses the HUD; otherwise the approach loop can
+        # burn all 72 passes without moving or scanning for enemies.
+        stage_verified = bool(expected_progress and expected_station == station)
         saw_enemy = False
         logged_stage_hud_dropout = False
         aim_offsets = iter((320, -640, 320))
@@ -3186,22 +3210,17 @@ class DivergentUniverse:
             confirmed_combat = combat_hud and auto_state is not None
             if (station == "battle" and incomplete_boss_objective
                     and battle_objective_scans >= 4 and not confirmed_combat and not enemy
-                    and camera_steps >= camera_scan_limit
-                    and frame.has_sleeping_door() is not True):
+                    and camera_steps >= camera_scan_limit):
+                # A battle-room counter such as 0/3 is the actual pending
+                # combat objective. Handing control to event/door discovery
+                # here repeatedly routes the player into a sleeping exit and
+                # breaks the enemy sweep. Keep using the bounded movement and
+                # obstacle recovery below until an enemy, combat UI, stage
+                # transition, or navigation watchdog provides new evidence.
                 log.info(
-                    f"전투 UI와 적 이름표가 {battle_objective_scans}회 확인되지 않았고 "
-                    f"목표 {objective_progress}가 남아 사건/목표를 찾습니다."
+                    f"전투 목표 {objective_progress}가 남아 있어 문/사건 탐색기로 넘기지 않고 "
+                    f"위치 복구 후 적 탐색을 계속합니다 ({battle_objective_scans}회 확인)."
                 )
-                self.process_event_stage(
-                    last_progress=time.monotonic(), objective_progress=objective_progress,
-                    station_override=station,
-                )
-                if getattr(self, "_korean_enemy_seen_during_door_approach", False):
-                    self._korean_enemy_seen_during_door_approach = False
-                    battle_objective_scans = 0
-                    log.info("사건 탐색에서 확인된 적 이름표로 전투 탐색을 재개합니다.")
-                    continue
-                return
             if station == "boss" and incomplete_boss_objective:
                 self.korean_resurrection_attempt_state(
                     objective_progress,
@@ -3486,6 +3505,19 @@ class DivergentUniverse:
                     elif recovery_moves < 2:
                         recovery_moves += 1
                         scans_since_move = 0
+                        if station == "battle" and incomplete_boss_objective:
+                            side = getattr(self, "_korean_battle_search_side", "d")
+                            self._korean_battle_search_side = "a" if side == "d" else "d"
+                            log.info(
+                                f"미완료 전투 목표 {objective_progress}의 적이 안 보여 "
+                                f"벽/장벽에서 {side} 측면 이동 후 재탐색합니다 ({recovery_moves}/2)."
+                            )
+                            if not turn() or auto.press_key(side, 1.10) is False:
+                                break
+                            before_approach = None
+                            camera_steps = 0
+                            time.sleep(0.25)
+                            continue
                         log.info(f"경계 표시가 없는 방향으로 짧게 이동 후 {target_name} 탐색 ({recovery_moves}/2)")
                         probe_duration = 0.65
                         if station == "elite":

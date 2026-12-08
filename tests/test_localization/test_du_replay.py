@@ -1134,6 +1134,21 @@ def test_resumed_room_can_open_completed_door_when_stage_header_ocr_fails(task):
     auto.press_key.assert_called_once_with("f")
 
 
+@pytest.mark.parametrize(("enemy", "sleeping_door", "progress", "expected"), [
+    (None, False, (0, 3), "combat"),
+    (None, False, (3, 3), "exit"),
+    (("Lv79명부무관", 0.5), False, (0, 3), "combat"),
+    (None, True, None, "combat"),
+])
+def test_saved_battle_resume_respects_pending_objectives(task, enemy, sleeping_door, progress, expected):
+    obj, _, _ = task
+    stage = du.Stage(5, 13, 2, "battle")
+
+    assert obj.korean_saved_battle_resume_action(
+        stage, enemy, sleeping_door, progress,
+    ) == expected
+
+
 def test_korean_rest_exit_ignores_four_of_five_hud_counter(task):
     obj, auto, _ = task
     obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
@@ -5633,7 +5648,7 @@ def test_korean_battle_navigation_keeps_scanning_after_verified_hud_dropout(task
     assert turn_camera.call_count >= 2
 
 
-def test_battle_with_incomplete_room_counter_falls_back_to_objective_search(task, monkeypatch):
+def test_battle_with_incomplete_room_counter_keeps_searching_enemies(task, monkeypatch):
     import numpy as np
     from PIL import Image
 
@@ -5642,7 +5657,9 @@ def test_battle_with_incomplete_room_counter_falls_back_to_objective_search(task
     obj.current_stage = "10/13|第三位面|battle"
     obj.check_korean_navigation_watchdog = Mock()
     frame = Mock()
-    frame.stage.return_value = du.Stage(10, 13, 3, "battle")
+    # The outer resume loop has confirmed this saved stage, but the smaller
+    # per-frame OCR crop can miss it while the camera is obstructed.
+    frame.stage.return_value = None
     # With no live world nameplate, the pending room objective can be searched.
     frame.world_enemy.return_value = None
     frame.world_event_progress.return_value = (3, 4)
@@ -5660,14 +5677,15 @@ def test_battle_with_incomplete_room_counter_falls_back_to_objective_search(task
     monkeypatch.setattr(du, "korean_boss_view_sample", lambda _image: np.array([1, 2]))
     monkeypatch.setattr(du, "korean_boundary_ahead", lambda _image, *, target_x=None: False)
 
-    obj.process_korean_battle_approach(
-        SimpleNamespace(_hWnd=1), Mock(return_value=True), station="battle",
-        expected_station="battle", expected_progress=(10, 13),
-    )
+    with pytest.raises(Exception, match="이름표 또는 전투 진입"):
+        obj.process_korean_battle_approach(
+            SimpleNamespace(_hWnd=1), Mock(return_value=True), station="battle",
+            expected_station="battle", expected_progress=(10, 13),
+        )
 
-    obj.process_event_stage.assert_called_once()
-    assert obj.process_event_stage.call_args.kwargs["objective_progress"] == (3, 4)
-    assert obj.process_event_stage.call_args.kwargs["station_override"] == "battle"
+    obj.process_event_stage.assert_not_called()
+    auto.press_key.assert_called()
+    assert any(call.args and call.args[0] in {"a", "d"} for call in auto.press_key.call_args_list)
 
 
 def test_battle_with_visible_enemy_does_not_switch_to_event_search(task, monkeypatch):

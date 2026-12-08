@@ -28,19 +28,20 @@ class Probe:
 
 
 STATIONS = (
-    Label("battle", "战斗", "전투"), Label("elite", "精英", "정예", ("정에",)),
-    Label("event", "事件", "사건"), Label("abnormal", "异常", "이상"),
+    Label("battle", "战斗", "전투"), Label("elite", "精英", "정예", ("정에", "점에", "점며", "점어")),
+    Label("event", "事件", "사건"), Label("abnormal", "异常", "이상", ("이상 현상",)),
     Label("reward", "奖励", "보상"), Label("wealth", "财富", "재물"),
     Label("adventure", "冒险", "모험"), Label("shop", "商店", "상점"),
     Label("forge", "铸造", "주조"), Label("blank", "空白", "공백"),
-    Label("encounter", "奇遇", "기연"), Label("boss", "首领", "보스", ("우두머리",)),
-    Label("rest", "休整", "휴식"), Label("conversion", "转化", "전환"),
+    Label("encounter", "奇遇", "기연"), Label("boss", "首领", "보스", ("우두머리", "보시")),
+    Label("rest", "休整", "휴식", ("정비",)), Label("conversion", "转化", "전환"),
 )
 STATION_BY_ID = {label.id: label.zh for label in STATIONS}
 STAGE_ROUTES = {
     "battle": ("boss", "battle", "elite", "conversion"),
     "walk": ("blank", "rest", "shop", "wealth"),
-    "event": ("event", "abnormal", "reward", "forge"),
+    "event": ("event", "abnormal", "reward"),
+    "forge": ("forge",),
 }
 
 
@@ -50,8 +51,10 @@ def stage_route(station):
 
 def legacy_station_id(text):
     # Keep the legacy branch order and substring fallback for Chinese OCR.
-    ids = (*STAGE_ROUTES["battle"], *STAGE_ROUTES["walk"], *STAGE_ROUTES["event"], "adventure")
-    return next((station for station in ids if STATION_BY_ID[station] in text), None)
+    ids = (*STAGE_ROUTES["battle"], *STAGE_ROUTES["walk"], *STAGE_ROUTES["event"], "forge", "adventure")
+    return next((station for station in ids
+                 if STATION_BY_ID[station] in text
+                 or next(label for label in STATIONS if label.id == station).candidate in text), None)
 
 
 PLANES = tuple(Label(f"plane_{i}", f"第{zh}位面", f"제{i}차원")
@@ -67,7 +70,7 @@ PROBES = {
         Label("participate", "前往参与", "참여하러 가기"),
     )),
     "mode": Probe(crop(39, 291, 672, 431), (
-        Label("normal", "常规演算", "일반 연산", ("3일반 연산", "0일반 연산", "--일반 연산")), Label("cycle", "周期演算", "주기 연산", ("-+주기 연산",)),
+        Label("normal", "常规演算", "일반 연산", ("3일반 연산", "0일반 연산", "--일반 연산", "++일반연산")), Label("cycle", "周期演算", "주기 연산", ("-+주기 연산",)),
     )),
     "title": Probe(crop(96, 63, 142, 34), (
         Label("mask", "欢愉假面", "환락의 가면"),
@@ -75,7 +78,8 @@ PROBES = {
         Label("workbench", "", "창조물 작업대"),
         Label("equation", "选择方程", "방정식을 선택하세요"),
         Label("blessing", "选择祝福", "일반 적 처치! 축복 1회 선택 가능",
-              ("보스 적 처치! 축복을 1회 선택할 수 있습니다", "정예 적 처치! 축복 1회 선택 가능")),
+              ("축복을 선택하세요", "보스 적 처치! 축복을 1회 선택할 수 있습니다", "정예 적 처치! 축복 1회 선택 가능",
+               "스킬 트리의 추가 축복 효과로 축복 1회 추가 선택 가능")),
         Label("curio", "选择奇物", "기물 선택"),
         Label("discard_curio", "丢弃奇物", "기물 버리기"),
         Label("destroy_curio", "奇物损毁", "기물 훼손"),
@@ -117,7 +121,16 @@ def n150_area(x, y, width, height):
     return x / 1024, y / 768, width / 1024, height / 768
 
 
-KOREAN_STAGE_AREA = n150_area(10, 4, 275, 34)
+KOREAN_STAGE_AREA = n150_area(0, 0, 360, 65)
+KOREAN_WORLD_EVENT_LABEL = n150_area(642, 398, 222, 54)
+KOREAN_WORLD_DOOR_LABEL = n150_area(330, 105, 390, 360)
+KOREAN_UNKNOWN_EVENT_MARKER = n150_area(300, 0, 724, 420)
+# The live Korean HUD shows the room counter (for example 2/3) on the bottom
+# row of the left panel. The previous crop landed on the upper objective rows,
+# so the door guard never read the actual progress and fell back to 5/5.
+KOREAN_WORLD_EVENT_PROGRESS = n150_area(20, 245, 125, 44)
+KOREAN_WORLD_ENEMY_AREA = n150_area(175, 4, 690, 500)
+KOREAN_WORLD_INTERACTABLE_AREA = n150_area(0, 185, 1024, 465)
 KOREAN_WEEKLY_SCORE_AREA = n150_area(70, 673, 190, 60)
 KOREAN_EVENT_PANEL = n150_area(620, 58, 404, 696)
 KOREAN_AREAS = {
@@ -148,7 +161,19 @@ PROBES.update({
     "mask_level_close": Probe(n150_area(345, 460, 335, 285), (
         Label("close", "", "빈 곳을 클릭해 닫기"),
     )),
-    "close_popup": Probe(n150_area(395, 590, 240, 158), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
+    "close_popup": Probe(n150_area(395, 590, 240, 158), (
+        Label("close", "", "빈 곳을 클릭해 닫기", ("빈곳올클릭해닫기",)),
+    )),
+    "first_clear_reward": Probe(n150_area(417, 72, 188, 54), (Label("reward", "", "첫 클리어 보상 획득"),)),
+    "first_clear_close": Probe(n150_area(411, 488, 200, 61), (Label("close", "", "빈 곳을 클릭해 닫기"),)),
+    "du_update_notice": Probe(n150_area(304, 255, 335, 36), (
+        Label("notice", "", "차분화 우주가 업데이트되었습니다!", ("소차분화우주가업데이트되었습니다!",)),
+    )),
+    "du_update_close": Probe(n150_area(418, 516, 200, 64), (
+        Label("close", "", "빈 곳을 클릭해 닫기", ("빈곳플클릭해닫기", "빈곳몰클릭해닫기")),
+    )),
+    "score_reward_popup": Probe(n150_area(32, 259, 113, 36), (Label("heading", "", "점수 보상"),)),
+    "score_reward_rules": Probe(n150_area(818, 258, 99, 40), (Label("rules", "", "규칙 설명"),)),
     "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
     "card_confirm": Probe(n150_area(795, 635, 170, 113), (Label("confirm", "", "확인"),)),
     "shop_card_upgrade": Probe(n150_area(18, 82, 385, 63), (
@@ -158,9 +183,18 @@ PROBES.update({
         Label("convert", "", "구역 1개를 지정해 공백 구역으로 변경한다 이후 우주 조각 150개를 획득한다",
               ("구역 1개를 지정해 [공백] 구역으로 변경한다. 이후 우주 조각 150개를 획득한다.",)),
     )),
-    "card_upgrade": Probe(n150_area(40, 82, 340, 41), (Label("upgrade", "", "구역 1개를 지정해 레벨+1"),)),
-    "world_door": Probe(n150_area(550, 374, 345, 134), (Label("open", "", "어디로나 문"),)),
-    "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨"),)),
+    "card_upgrade": Probe(n150_area(40, 82, 340, 41), (
+        Label("upgrade", "", "구역 1개를 지정해 레벨+1", (
+            "[전투] 구역 1개를 지정해 레벨+2", "전투 구역 1개를 지정해 레벨+2",
+            "전투 구역 1개물 지정해 레벨+2",
+            "[정예] 구역 1개를 지정해 레벨+1", "정예 구역 1개를 지정해 레벨+1",
+            "정에 구역 1개들 지정해 레벨+1",
+        )),
+    )),
+    # On the letterboxed 4:3 viewport, the exit sits near screen center and
+    # above the stairs. The old right/lower crop sampled the workbench instead.
+    "world_door": Probe(n150_area(330, 105, 390, 360), (Label("open", "", "어디로나 문"),)),
+    "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨", ("적합 레벨>",)),)),
     "report_content": Probe(n150_area(345, 235, 311, 65), (Label("report", "", "차분화 우주 구축 내용"),)),
     "du_header": Probe(n150_area(35, 33, 116, 33), (Label("header", "", "차분화 우주"),)),
     "event_confirm": Probe(KOREAN_EVENT_PANEL, (
@@ -172,6 +206,17 @@ PROBES.update({
     "disconnect": Probe(n150_area(340, 343, 360, 82), (
         Label("disconnected", "", "서버와 연결이 끊겼습니다. 다시 로그인해 주세요",
               ("서버와 연결이 끊겼습니다 다시 로그인해 주세요",)),
+    )),
+})
+PROBES.update({
+    "disconnect_confirm": Probe(n150_area(403, 430, 218, 58), (Label("confirm", "", "확인"),), True),
+    "game_session": Probe(n150_area(930, 140, 94, 92), (Label("signed_in", "", "로그아웃", ("로그아무", "로그아뭇")),)),
+    "game_start": Probe(n150_area(407, 602, 216, 69), (Label("start", "", "게임 시작"),)),
+    "game_connect": Probe(n150_area(414, 710, 198, 48), (Label("connect", "", "클릭하여 접속"),)),
+    # Saved-run continuation may first show the Express Supply claim overlay.
+    "train_supply": Probe(n150_area(350, 535, 330, 115), (
+        Label("claim", "", "클릭하여 오늘의 보급품 수령하기",
+              ("오늘의 보급품 수령하기",)),
     )),
 })
 DISCONNECT_PROBE = PROBES["disconnect"]
@@ -192,10 +237,9 @@ KOREAN_AREAS.update({
     "settlement_result": n150_area(135, 230, 240, 144),
 })
 
-# Screen-local matches for the PC layout. A success label still requires an
-# explicit verified override until a Korean success report is captured.
+# Screen-local matches for the Korean PC layout.
 VERIFIED_KOREAN = {
-    "title": {"mask", "equation", "blessing", "curio", "wish", "next_station", "event", "station_card",
+    "title": {"mask", "equation", "blessing", "curio", "discard_curio", "wish", "next_station", "event", "station_card",
               "shop", "workbench"},
     "stage": {"plane_1", "plane_2", "plane_3", "battle", "elite", "wealth", "event", "forge", "shop",
               "boss", "reward", "rest", "abnormal", "blank"},
@@ -204,16 +248,28 @@ VERIFIED_KOREAN = {
     "continue_run": {"continue"},
     "mask_action": {"choose_mask"},
     "settlement_action": {"return_main"},
-    "settlement_result": {"interrupted"},
+    "settlement_result": {"success", "interrupted"},
+    "disconnect_confirm": {"confirm"},
+    "discard_confirm": {"discard"},
+    "game_session": {"signed_in"},
+    "game_start": {"start"},
+    "game_connect": {"connect"},
     "du_header": {"header"},
     "world_door": {"open"},
     "report_heading": {"report"},
     "report_content": {"report"},
+    "first_clear_reward": {"reward"},
+    "first_clear_close": {"close"},
+    "du_update_notice": {"notice"},
+    "du_update_close": {"close"},
+    "score_reward_popup": {"heading"},
+    "score_reward_rules": {"rules"},
     **{group: {label.id for label in PROBES[group].labels} for group in (
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
         "mask_deck", "mask_effect", "mask_confirm", "entry_warning", "entry_confirm", "close_popup", "wish_confirm", "card_confirm", "card_to_blank", "card_upgrade", "event_confirm", "loot", "disconnect",
         "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm", "shop_card_upgrade",
         "mask_level_popup", "mask_level_close",
+        "train_supply",
     )},
     **{f"station_{index}": {"battle", "elite", "event", "reward", "wealth", "shop", "forge", "boss", "rest", "abnormal", "blank"}
        for index in range(1, 4)},
@@ -221,6 +277,11 @@ VERIFIED_KOREAN = {
 
 # Short tokens only become actionable alongside an independently recognized screen.
 KOREAN_GUARDS = {
+    "first_clear_close": ("first_clear_reward", "reward"),
+    "du_update_close": ("du_update_notice", "notice"),
+    "disconnect_confirm": ("disconnect", "disconnected"),
+    "game_start": ("game_session", "signed_in"),
+    "game_connect": ("game_session", "signed_in"),
     "mask_level_close": ("mask_level_popup", "level_up"),
     "mask_confirm": ("mask_deck", "deck"),
     "entry_confirm": ("entry_warning", "no_points"),
@@ -231,6 +292,7 @@ KOREAN_GUARDS = {
     "wish_confirm": ("title", "wish"),
     "station_confirm": ("title", "next_station"),
     "card_confirm": ("title", "station_card"),
+    "discard_confirm": ("title", "discard_curio"),
     "event_confirm": ("title", "event"),
 }
 
@@ -239,7 +301,7 @@ MIN_CONFIDENCE = 0.80
 GENERIC_KOREAN = {"확인", "선택", "취소", "닫기", "나가기", "계속", "버리기", "돌아가기"}
 PROGRESS = r"[（(]\s*(\d+)\s*/\s*(13|17|20)\s*[)）]"
 ZH_STAGE = re.compile(PROGRESS + r"\s*第\s*([一二三])\s*位面(?:\s*[-—－]\s*(.+))?")
-KO_STAGE = re.compile(r"(?:1?(?:\[|\())?([0-9]{1,2})/(113|13|17|20)[\])]?((?:제[123]차원))[-—－]?(.+)")
+KO_STAGE = re.compile(r"(?:1?(?:\[|\())?([0-9]{1,2})/(113|13|17|20)[\])/]?((?:제[123]차원))[-—－]?(.+)")
 
 
 def compact(text):
@@ -292,12 +354,180 @@ def area_in_viewport(area, viewport):
 
 
 def korean_viewport(screenshot):
-    # The N150 sample has a 1024×768 viewport centered in its 1024×1280 client.
-    if screenshot.size == (1024, 1280):
-        strips = (screenshot.crop((256, y, 768, y + 4)).convert("L") for y in (128, 1152))
-        if all(strip.getextrema()[1] <= 8 for strip in strips):
-            return 0, 256 / 1280, 1, 768 / 1280
+    # Portrait desktop windows letterbox the 4:3 game viewport vertically.
+    # Window chrome can shift that viewport away from the mathematical center,
+    # so locate the actual non-black band rather than sampling assumed edges.
+    width, height = screenshot.size
+    if height > width * 1.2:
+        import numpy as np
+
+        center = np.asarray(
+            screenshot.crop((width // 4, 0, width * 3 // 4, height)).convert("L"),
+            dtype=np.uint8,
+        )
+        # The game viewport can begin with a dark sky. A higher threshold finds
+        # the first bright HUD row instead and crops the stage header away.
+        active_rows = np.flatnonzero(center.mean(axis=1) > 2)
+        if active_rows.size:
+            top, bottom = int(active_rows[0]), int(active_rows[-1]) + 1
+            viewport_height = bottom - top
+            if (top >= 4 and height - bottom >= 4
+                    and 0.60 * width <= viewport_height <= 0.90 * width):
+                return 0, top / height, 1, viewport_height / height
+        else:
+            # Blank replay/test frames carry no pixels from which to infer the
+            # offset; retain the known 4:3 fallback for those frames.
+            viewport_height = round(width * 3 / 4)
+            top = (height - viewport_height) // 2
+            return 0, top / height, 1, viewport_height / height
     return 0, 0, 1, 1
+
+
+def korean_question_marker(screenshot, viewport=None):
+    """Locate a large, bright yellow circular question marker in a Korean DU room."""
+    if screenshot is None or not hasattr(screenshot, "crop"):
+        return None
+    import cv2
+    import numpy as np
+
+    viewport = viewport or korean_viewport(screenshot)
+    left, top, width, height = area_in_viewport((0, 0, 1, 1), viewport)
+    image_width, image_height = screenshot.size
+    x0, y0 = round(left * image_width), round(top * image_height)
+    x1, y1 = round((left + width) * image_width), round((top + height) * image_height)
+    frame = np.asarray(screenshot.crop((x0, y0, x1, y1)).convert("RGB"))
+    red, green, blue = frame[:, :, 0], frame[:, :, 1], frame[:, :, 2]
+    yellow = ((red > 200) & (green > 150) & (blue < 180)).astype("uint8")
+    _, _, components, _ = cv2.connectedComponentsWithStats(yellow)
+    view_width, view_height = x1 - x0, y1 - y0
+    candidates = []
+    for bx, by, bw, bh, area in components[1:]:
+        ratio = bw / max(1, bh)
+        # The orb may be far away, partly hidden by a prop, or clipped by the
+        # camera. Its yellow face remains a compact near-round component.
+        if (0.045 * view_width <= bw <= 0.60 * view_width
+                and 0.065 * view_height <= bh <= 0.90 * view_height
+                and 0.55 <= ratio <= 1.55
+                and area >= 0.0015 * view_width * view_height):
+            candidates.append((int(area), ((x0 + int(bx), y0 + int(by)),
+                                           (x0 + int(bx + bw), y0 + int(by + bh)))))
+        # The orb can be so close that the camera clips most of its left or
+        # right edge. Allow a tall edge-clipped yellow mass, while requiring a
+        # large area and dimensions that exclude ordinary HUD decorations.
+        elif ((bx <= 1 or bx + bw >= view_width - 1)
+              and 0.18 * view_width <= bw <= 0.48 * view_width
+              and 0.55 * view_height <= bh <= 0.98 * view_height
+              and 0.20 <= ratio <= 0.65
+              and area >= 0.04 * view_width * view_height):
+            candidates.append((int(area), ((x0 + int(bx), y0 + int(by)),
+                                           (x0 + int(bx + bw), y0 + int(by + bh)))))
+    candidates.sort(reverse=True)
+    if not candidates or (len(candidates) > 1 and candidates[0][0] < 1.4 * candidates[1][0]):
+        return None
+    return candidates[0][1]
+
+
+def korean_roaring_coffin_center(image):
+    """Locate the elite's gold arm blades and red claws below its fixed nameplate."""
+    from PIL import Image
+
+    if not isinstance(image, Image.Image):
+        return None
+    import cv2
+    import numpy as np
+
+    width, height = image.size
+    x, y, w, h = area_in_viewport((0.12, 0.18, 0.86, 0.55), korean_viewport(image))
+    cropped = image.crop((round(x * width), round(y * height),
+                          round((x + w) * width), round((y + h) * height)))
+    rgb = np.asarray(cropped.convert("RGB"))
+    hue, saturation, value = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV).transpose(2, 0, 1)
+    gold = (hue >= 16) & (hue <= 34) & (saturation >= 77) & (value >= 145)
+    claws = ((hue <= 8) | (hue >= 165)) & (saturation >= 100) & (value >= 113)
+    rows, columns = gold.shape
+    if not rows or not columns:
+        return None
+
+    _, _, boxes, centers = cv2.connectedComponentsWithStats(gold.astype(np.uint8), 8)
+    blades = []
+    for (_, _, bw, bh, area), (cx, cy) in zip(boxes[1:], centers[1:]):
+        if not (area >= rows * columns * 0.00016 and bh >= rows * 0.025
+                and bh >= bw * 0.95 and bh < rows * 0.43):
+            continue
+        left = max(0, round(cx - columns * 0.065))
+        right = min(columns, round(cx + columns * 0.065))
+        top = min(rows, round(cy + bh * 0.30))
+        bottom = min(rows, round(cy + bh * 2.8))
+        if np.count_nonzero(claws[top:bottom, left:right]) >= max(12, area * 0.10):
+            blades.append((cx, cy, bh, area))
+
+    matches = []
+    for i, (lx, ly, lh, la) in enumerate(blades):
+        for rx, ry, rh, ra in blades[i + 1:]:
+            if (columns * 0.065 <= abs(rx - lx) <= columns * 0.33
+                    and abs(ry - ly) <= max(lh, rh) * 0.70
+                    and min(lh, rh) >= max(lh, rh) * 0.48):
+                matches.append((min(la, ra), (lx + rx) / (2 * columns)))
+    viewport_left, _, viewport_width, _ = korean_viewport(image)
+    if not matches:
+        edge_candidates = []
+        for blade_x, _, _, area in blades:
+            relative_x = (x + blade_x / columns * w - viewport_left) / viewport_width
+            if relative_x <= 0.25 or relative_x >= 0.75:
+                edge_candidates.append((area, relative_x))
+        if not edge_candidates:
+            return None
+        return max(edge_candidates)[1]
+    center = max(matches)[1]
+    return (x + center * w - viewport_left) / viewport_width
+
+
+def korean_boss_target_marker(screenshot, viewport=None):
+    """Locate the red skull direction marker used for a distant boss objective."""
+    if screenshot is None or not hasattr(screenshot, "crop"):
+        return None
+    import cv2
+    import numpy as np
+
+    viewport = viewport or korean_viewport(screenshot)
+    left, top, width, height = area_in_viewport((0, 0, 1, 1), viewport)
+    image_width, image_height = screenshot.size
+    x0, y0 = round(left * image_width), round(top * image_height)
+    x1, y1 = round((left + width) * image_width), round((top + height) * image_height)
+    rgb = np.asarray(screenshot.crop((x0, y0, x1, y1)).convert("RGB"))
+    red, green, blue = rgb.transpose(2, 0, 1).astype(np.int16)
+    mask = ((red >= 160) & (red - green >= 70) & (red - blue >= 70)).astype(np.uint8)
+    height_px, width_px = mask.shape
+    # A real target arrow can touch the horizontal laser boundary. Remove the
+    # broad laser rows before connected-component analysis so the arrow above
+    # it remains detectable instead of being merged into a panoramic bar.
+    red_band_rows = np.flatnonzero(mask.sum(axis=1) >= max(60, int(0.12 * width_px)))
+    marker_mask = mask.copy()
+    if red_band_rows.size:
+        marker_mask[red_band_rows, :] = 0
+    count, _, stats, centers = cv2.connectedComponentsWithStats(marker_mask, 8)
+    candidates = []
+    for index in range(1, count):
+        x, y, box_width, box_height, area = map(int, stats[index])
+        center_x, center_y = centers[index]
+        # Large wall murals can contain isolated skull-like red flecks that
+        # individually fit the marker dimensions. A real direction marker is
+        # sparse; reject components embedded in a dense patch of red scenery.
+        pad_x, pad_y = max(48, width_px // 12), max(64, height_px // 12)
+        patch = marker_mask[max(0, int(center_y) - pad_y):min(height_px, int(center_y) + pad_y + 1),
+                            max(0, int(center_x) - pad_x):min(width_px, int(center_x) + pad_x + 1)]
+        if patch.size and float(patch.mean()) > 0.35:
+            continue
+        if (area >= 160 and 20 <= box_width <= 90 and 22 <= box_height <= 110
+                and 0.45 <= box_width / box_height <= 1.50
+                # Live 4/13 captures place the objective skull beside the
+                # character around mid-screen; the prior top-only band missed it.
+                and 0.20 * height_px <= center_y <= 0.85 * height_px
+                ):
+            candidates.append((area, center_x / width_px))
+    if not candidates:
+        return None
+    return max(candidates)[1]
 
 
 def rows_in_area(rows, resolution, area):
@@ -316,6 +546,68 @@ def _battle_template(path):
     from utils.image_utils import ImageUtils
 
     return ImageUtils.read_image("./assets/images/" + path, cv2.IMREAD_GRAYSCALE)
+
+
+def korean_reward_card_sample(image):
+    from PIL import Image
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return None
+    width, height = image.size
+    viewport = korean_viewport(image)
+    x, y, w, h = area_in_viewport(n150_area(190, 247, 636, 138), viewport)
+    cards = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
+    return np.asarray(cards.convert("L").resize((64, 24)), dtype=np.int16)
+
+
+def korean_boss_view_sample(image):
+    from PIL import Image
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return None
+    width, height = image.size
+    viewport = korean_viewport(image)
+    boxes = (n150_area(253, 115, 160, 405), n150_area(625, 115, 226, 405))
+    samples = []
+    for box in boxes:
+        x, y, w, h = area_in_viewport(box, viewport)
+        region = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
+        samples.append(np.asarray(region.convert("L").resize((32, 48)), dtype=np.int16))
+    return np.concatenate(samples, axis=1)
+
+
+def korean_boundary_ahead(image, *, target_x=None):
+    from PIL import Image
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return False
+    # A laser counts as ahead only when it crosses the narrow lane to the
+    # tracked exit. Side beams beside an open gap must not trigger endless
+    # sidestepping.
+    viewport = korean_viewport(image)
+    width, height = image.size
+    center = 512
+    if target_x is not None:
+        center = round((target_x / width - viewport[0]) / viewport[2] * 1024)
+    center = min(992, max(32, center))
+    x, y, w, h = area_in_viewport(n150_area(center - 32, 180, 64, 310), viewport)
+    crop = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
+    red, green, blue = np.asarray(crop.convert("RGB"), dtype=np.int16).transpose(2, 0, 1)
+    warning = (red >= 160) & (red - green >= 70) & (red - blue >= 70)
+    # A laser is a thin horizontal row. Broad bands of saturated color
+    # (store windows, walls and door sprites) should not trigger a detour.
+    rows = warning.mean(axis=1) >= 0.20
+    edges = np.flatnonzero(np.diff(np.r_[False, rows, False]))
+    max_height = max(3, round(crop.height * 0.08))
+    for start, end in zip(edges[::2], edges[1::2]):
+        if end - start <= max_height:
+            band = warning[max(0, start - max_height):min(crop.height, end + max_height)]
+            if float(band.mean()) < 0.16:
+                return True
+    return False
 
 
 def korean_battle_controls(image):
@@ -347,6 +639,7 @@ def korean_battle_controls(image):
                 best = score, point, scaled.shape, scale
         return best
 
+
     unit = height * viewport[3] / 768
     split = int(gray.shape[1] * 0.58)
     pause_score, (pause_x, pause_y), _, scale = match(
@@ -363,15 +656,20 @@ def korean_battle_controls(image):
         return True, None
     colors = strip[top + gy:top + gy + gh, left + gx:left + gx + gw]
     hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
-    bright = hsv[:, :, 2] >= 155
+    value = hsv[:, :, 2]
+    bright = value >= 155
+    if np.count_nonzero(bright) < gh * gw * 0.12 and score >= 0.75:
+        # In dark arenas even the disabled glyph can be below the fixed cutoff.
+        bright = value >= max(75, np.percentile(value, 85))
     if np.count_nonzero(bright) < gh * gw * 0.12:
         return True, None
     hues = hsv[bright]
     gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
     neutral = np.mean(hues[:, 1] < 45)
+    blue = np.mean((hues[:, 0] >= 95) & (hues[:, 0] <= 115) & (hues[:, 1] >= 65))
     if gold >= 0.32:
         return True, True
-    if neutral >= 0.80:
+    if neutral >= 0.80 or (score >= 0.75 and gold < 0.10 and blue >= 0.78):
         return True, False
     return True, None
 
@@ -421,6 +719,15 @@ class KoreanFrame:
         if guard and not guarded:
             return None
         status, hits = korean_match(group, probe, rows, self.registry, only=only, guarded=guarded)
+        if status == "missing" and group == "title" and only in (None, "blessing"):
+            # The full-width skill-tree prompt can extend beyond the title probe.
+            headings = [box for box, (text, confidence) in self.in_area(n150_area(17, 39, 220, 78))
+                        if compact(text) == "축복선택" and confidence >= MIN_CONFIDENCE]
+            if any(re.search(r"(?:정예적처치|일반적처치|적처치)[!！]?축복\d+회선택가능", compact(text))
+                   and score >= MIN_CONFIDENCE for _box, (text, score) in self.rows):
+                return "blessing", None
+            if len(headings) == 1:
+                return "blessing", self.auto.calculate_text_position(headings[0], relative=False)
         if status == "matched":
             hit = hits[0]
             if only is None or hit["id"] == only:
@@ -506,12 +813,21 @@ class KoreanFrame:
 
     @cached_property
     def station_card_replacement_kind(self):
-        deck_labels = {compact(text) for _, (text, score) in self.in_area(n150_area(0, 10, 260, 285))
+        deck_labels = {compact(text) for _, (text, score) in self.in_area(n150_area(0, 10, 260, 525))
                        if score >= MIN_CONFIDENCE}
         if not {"카드더미", "버린카드더미"} <= deck_labels:
             return None
         if self.find("card_to_blank", "convert"):
             return "공백"
+        for _, (text, score) in self.in_area(n150_area(0, 12, 725, 118)):
+            token = compact(text)
+            if (score >= MIN_CONFIDENCE and "공백" in token
+                    and "구역으로변경한다" in token
+                    and ("우주조각150개" in token or "축복2개를획득한다" in token)):
+                return "공백"
+            if (score >= MIN_CONFIDENCE and "구역" in token and "지정" in token
+                    and ("비콘" in token or "비곤" in token) and "부여" in token):
+                return "비콘 배정"
         expected = "구역1개를지정하고같은레벨의랜덤구역으로변경한다"
         for _, (text, score) in self.in_area(n150_area(0, 12, 725, 118)):
             token = compact(text).replace(",", "").replace(".", "")
@@ -544,7 +860,7 @@ class KoreanFrame:
         return self.auto.calculate_text_position(box, relative=False)
 
     def has_selected_station_card(self):
-        names = {compact(label.candidate) for label in STATIONS}
+        names = {compact(name) for label in STATIONS for name in (label.candidate, *label.variants)}
         return any(compact(text) in names and score >= MIN_CONFIDENCE
                    for _, (text, score) in self.in_area(n150_area(725, 20, 255, 140)))
 
@@ -557,14 +873,85 @@ class KoreanFrame:
                 if compact(text) == "상점" and confidence >= MIN_CONFIDENCE]
 
     def mask_confirmation(self):
-        if self.find("mask_effect", "effect"):
-            return self.find("mask_confirm", "confirm")
+        effect = self.find("mask_effect", "effect")
+        if not effect:
+            effect = any(
+                "가면효과" in compact(text) and score >= 0.30
+                for _, (text, score) in self.in_area(n150_area(550, 180, 430, 380))
+            )
+        if not effect:
+            return None
+        confirmation = self.find("mask_confirm", "confirm")
+        if confirmation:
+            return confirmation
+        # The live modal's Korean OCR confidence drops under memory pressure.
+        # The effect panel plus the button's fixed region uniquely identify it.
+        buttons = [box for box, (text, score) in self.in_area(n150_area(735, 545, 280, 220))
+                   if compact(text) == "확인" and score >= 0.30]
+        if len(buttons) == 1:
+            return "confirm", self.auto.calculate_text_position(buttons[0], relative=False)
         return None
+
+    def world_enemy(self):
+        width, height = self.resolution
+        rows = []
+        for box, (text, confidence) in self.in_area(KOREAN_WORLD_ENEMY_AREA):
+            if confidence >= MIN_CONFIDENCE:
+                xs, ys = zip(*box)
+                label = compact(text).strip("'\"‘’“”[]「」『』")
+                label = re.sub(r"(?<=[가-힣])[:·`]+(?=[가-힣])", "", label)
+                if label in {"T등대", "1등대", "1듬대", "듬대"}:
+                    label = "등대"
+                if label in {"창조물작업대", "부활장치"}:
+                    # These are F-interactable objects. Treating their floating
+                    # labels as enemy nameplates causes repeated basic attacks.
+                    continue
+                rows.append((label, min(xs), max(xs), sum(ys) / len(ys)))
+
+        level = r"l[vwy]?[.]?\d{1,3}"
+        def outside_objective_hud(left, right, y):
+            center_x = (left + right) / (2 * width)
+            center_y = y / height
+            # The shop's objective panel occupies the upper-left corner and
+            # contains enemy names such as "유적 마법사". Those labels are not
+            # overhead world nameplates and must not start battle navigation.
+            return not (center_x < 0.26 and center_y < 0.40)
+
+        hits = [(text, (left + right) / (2 * width)) for text, left, right, y in rows
+                if outside_objective_hud(left, right, y)
+                and re.fullmatch(level + r"[_:.-]?[가-힣]{2,}", text, re.IGNORECASE)]
+        has_level = any(re.fullmatch(level, text, re.IGNORECASE) for text, *_ in rows)
+        if not hits and not has_level:
+            # The enemy-name OCR can survive when the small Lv prefix does not.
+            # Only accept a single long Hangul label in the top enemy area;
+            # nameplates can appear left of screen center when the camera turns.
+            unlabeled = [
+                (text, (left + right) / (2 * width))
+                for text, left, right, y in rows
+                if outside_objective_hud(left, right, y)
+                if re.fullmatch(r"[가-힣]{4,}", text)
+            ]
+            if len(unlabeled) == 1:
+                hits = unlabeled
+        if not hits:
+            for value, left, right, y in rows:
+                if (not outside_objective_hud(left, right, y)
+                        or not re.fullmatch(level, value, re.IGNORECASE)):
+                    continue
+                hits.extend(
+                    (value + name, (left + name_right) / (2 * width))
+                    for name, name_left, name_right, name_y in rows
+                    if re.fullmatch(r"(?:[가-힣]{3,}|등대)", name)
+                    and outside_objective_hud(name_left, name_right, name_y)
+                    and -0.005 * width <= name_left - right <= 0.045 * width
+                    and abs(name_y - y) <= 0.022 * height
+                )
+        return hits[0] if len(hits) == 1 else None
 
     def world_event_prompt(self, key):
         labels = []
         for _, (text, confidence) in self.in_area(n150_area(500, 333, 463, 180)):
-            token = compact(text).strip("•·:").lower()
+            token = compact(text).strip("•·:|!lI").lower()
             if confidence < MIN_CONFIDENCE:
                 continue
             if token == "사건":
@@ -572,6 +959,94 @@ class KoreanFrame:
             elif re.fullmatch(re.escape(key.lower()) + r"[→➜▷▸▶:>]*사건", token):
                 labels.append("key")
         return labels[0] if len(labels) == 1 else None
+
+    def leave_confirmation_buttons(self):
+        text = "".join(compact(label) for _, (label, confidence) in self.rows
+                      if confidence >= 0.35)
+        if "정말나가시겠습니까" not in text:
+            return {}
+        buttons = {}
+        for box, (label, confidence) in self.rows:
+            if confidence < 0.35:
+                continue
+            token = compact(label)
+            if token.endswith("취소"):
+                buttons["cancel"] = self.auto.calculate_text_position(box, relative=False)
+            elif token.endswith("확인"):
+                buttons["confirm"] = self.auto.calculate_text_position(box, relative=False)
+        return buttons
+
+    def world_interactable_target(self):
+        # OCR can see both the objective device and a nearby workbench in the
+        # same frame. Returning None for multiple matches made the objective
+        # interaction branch silently skip the resurrection device.
+        labels = {
+            compact(text).replace(" ", "")
+            for box, (text, confidence) in self.world_interactable_rows()
+            if confidence >= MIN_CONFIDENCE
+        }
+        if any(any(part in label for part in ("부활장치", "부활장", "활장치", "활장"))
+               for label in labels):
+            return "부활장치"
+        if "창조물작업대" in labels:
+            return "창조물작업대"
+        return None
+
+    def world_interactable_rows(self):
+        """Return world labels while excluding the top-left objective list."""
+        viewport_x, viewport_y, viewport_w, viewport_h = self.viewport
+        width, height = self.resolution
+        for box, result in self.in_area(KOREAN_WORLD_INTERACTABLE_AREA):
+            text, confidence = result
+            label = compact(text).replace(" ", "")
+            left_clipped_resurrection = label.startswith(("활장치", "활장"))
+            xs = [point[0] for point in box]
+            ys = [point[1] for point in box]
+            center_x = (sum(xs) / len(xs)) / width
+            center_y = (sum(ys) / len(ys)) / height
+            relative_x = (center_x - viewport_x) / viewport_w
+            relative_y = (center_y - viewport_y) / viewport_h
+            if relative_x < 0.28 and relative_y < 0.38 and not left_clipped_resurrection:
+                continue
+            yield box, result
+
+    def world_interactable_target_position(self):
+        """Return the prioritized interactable and its screen-space center."""
+        candidates = {}
+        for box, (text, confidence) in self.world_interactable_rows():
+            label = compact(text).replace(" ", "")
+            resurrection_label = any(
+                part in label for part in ("부활장치", "부활장", "활장치", "활장")
+            )
+            if confidence < MIN_CONFIDENCE or (not resurrection_label and label != "창조물작업대"):
+                continue
+            xs = [point[0] for point in box]
+            target = "부활장치" if resurrection_label else label
+            candidates.setdefault(target, sum(xs) / len(xs))
+        for label in ("부활장치", "창조물작업대"):
+            if label in candidates:
+                return label, candidates[label]
+        return None
+
+    def unknown_event_marker(self):
+        return bool(self.unknown_event_boxes())
+
+    def unknown_event_boxes(self):
+        """Return OCR boxes for the floating ??? label above an unknown event card."""
+        return [box for box, (text, confidence) in self.rows
+                if compact(text) == "???" and confidence >= 0.50]
+
+    def unknown_forge_marker(self):
+        return self.unknown_event_marker()
+
+    def world_event_progress(self):
+        for _, (text, confidence) in self.in_area(KOREAN_WORLD_EVENT_PROGRESS):
+            if confidence < 0.35:
+                continue
+            match = re.search(r"([0-5])\s*[/／|]\s*([1-5])", compact(text))
+            if match and int(match.group(1)) <= int(match.group(2)):
+                return int(match.group(1)), int(match.group(2))
+        return None
 
     def event_progress_text(self):
         rows = self.in_area(KOREAN_EVENT_PANEL)
@@ -583,6 +1058,14 @@ class KoreanFrame:
     def has_event_options_header(self):
         return any(compact(text) == "축복및방정식보기" and score >= MIN_CONFIDENCE
                    for _, (text, score) in self.in_area(n150_area(620, 15, 404, 100)))
+
+    @cached_property
+    def event_leave_choice(self):
+        if not self.has_event_options_header:
+            return None
+        choices = [box for box, (text, score) in self.in_area(n150_area(700, 215, 290, 455))
+                   if score >= MIN_CONFIDENCE and re.fullmatch(r"[+✦✧★☆※*#]+떠난다", compact(text))]
+        return self.auto.calculate_text_position(choices[0], relative=False) if len(choices) == 1 else None
 
     def event_choice_confirmation(self):
         if not self.has_event_options_header:
@@ -606,13 +1089,15 @@ class KoreanFrame:
         width, height = self.resolution
         choices = []
         for index, (heading, title) in enumerate(rows[:-1]):
-            if len(title) < 7 or title.startswith(("[", "【")):
+            marked = title.startswith(("+", "✦", "✧", "★", "☆", "※", "*"))
+            if (len(title) < 7 and not marked) or title.startswith(("[", "【")):
                 continue
             x, y = heading[0]
             description = []
             for box, text in rows[index + 1:]:
                 bx, by = box[0]
-                if by - y > height * 0.10 or text.startswith(("+", "✦", "✧", "★", "☆", "※", "*")):
+                marked_short_title = text.startswith(("+", "✦", "✧", "★", "☆", "※", "*")) and len(text) < 7
+                if by - y > height * 0.10 or marked_short_title:
                     break
                 if abs(bx - x) <= width * 0.045:
                     description.append((by, text))
@@ -623,16 +1108,22 @@ class KoreanFrame:
             station = stations.get(reward[1]) if reward and "획득" in effect else None
             # The star identifies an option even when its effect is not a
             # station reward. The description disambiguates identical stations.
-            marked = title.startswith(("+", "✦", "✧", "★", "☆", "※", "*"))
+            marked = marked or title in {
+                "무기를재주조한다", "무기를단련한다", "무기를정밀단조한다",
+            }
             if marked or station:
                 position = self.auto.calculate_text_position(heading, relative=False)
                 choices.append((station, title + "|" + effect, position))
         if len(choices) == 1 and choices[0][0] is None:
-            return []
+            _, description, _ = choices[0]
+            explicit_reward = re.search(r"(?:축복|방정식|기물|우주조각).{0,16}(?:획득|얻는다)", description)
+            if (not explicit_reward
+                    and not re.fullmatch(r"[+✦✧★☆※*]옆에있는거울을줍는다\|기물획득(?:계시|기도)의석경", description)):
+                return []
         return choices
 
     def is_event(self):
-        if self.event_choices:
+        if self.event_choices or self.event_leave_choice:
             return True
         header = self.find("du_header")
         if header and self.find("title", "event"):
@@ -692,10 +1183,99 @@ class KoreanFrame:
             if match and score >= MIN_CONFIDENCE:
                 value = match[1]
                 hits.append(int(value) if value.isdecimal() else levels[value])
-        return hits == [wanted]
+        if hits:
+            return hits == [wanted]
+        if not hasattr(self.image, "crop") or not self.find("launch", "start"):
+            return False
+        if not any("난이도" in compact(text) and score >= MIN_CONFIDENCE
+                   for _, (text, score) in self.in_area(area)):
+            return False
 
-    def stage(self):
-        status, hits = korean_stage(self.in_area(KOREAN_STAGE_AREA), self.registry)
+        # The active difficulty button has a white fill when OCR drops the numeral.
+        from PIL import ImageStat
+
+        width, height = self.resolution
+        selected = []
+        for level in range(1, 6):
+            x, y, w, h = area_in_viewport(n150_area(56, 103 + (level - 1) * 58, 24, 24), self.viewport)
+            sample = self.image.crop((int(x * width), int(y * height),
+                                      int((x + w) * width), int((y + h) * height))).convert("RGB")
+            channels = ImageStat.Stat(sample).median
+            # Unselected buttons can be bright where the colored artwork shows through.
+            if min(channels) >= 190 and max(channels) - min(channels) <= 30:
+                selected.append(level)
+        return selected == [wanted]
+
+    def truncated_boss_progress(self):
+        hits = []
+        stage_rows = self.in_area(KOREAN_STAGE_AREA)
+        for _, (text, confidence) in stage_rows:
+            token = compact(text).lstrip("•·\x60:*+")
+            match = KO_STAGE.fullmatch(token)
+            if match and match[4].rstrip(":") in {"보", "보스"}:
+                if confidence < MIN_CONFIDENCE:
+                    continue
+                current = int(match[1])
+                total = 13 if match[2] == "113" else int(match[2])
+            else:
+                # The portrait HUD can make OCR merge the slash: 9/13 becomes
+                # "913". Recover both one- and two-digit current stages.
+                compact_match = re.fullmatch(
+                    r"(\d{1,2})(13|17|20)제[123]차원[-—－]?(?:보스?)", token,
+                )
+                if not compact_match:
+                    continue
+                current, total = int(compact_match[1]), int(compact_match[2])
+            if 1 <= current <= total:
+                hits.append((current, total))
+        if not hits:
+            # Full-screen OCR may place the tiny HUD header just outside the
+            # estimated letterboxed viewport. The compact boss header is
+            # distinctive enough to recover from any OCR region.
+            for _, (text, _) in self.rows:
+                token = compact(text).lstrip("•·\x60:*+")
+                compact_match = re.fullmatch(
+                    r"(\d{1,2})(13|17|20)제[123]차원[-—－]?(?:보스?)", token,
+                )
+                if compact_match:
+                    current, total = int(compact_match[1]), int(compact_match[2])
+                    if 1 <= current <= total:
+                        hits.append((current, total))
+        return hits[0] if len(hits) == 1 else None
+
+    def stage(self, *, expected_progress=None):
+        status, hits = korean_stage(self.in_area(KOREAN_STAGE_AREA), self.registry, expected_progress=expected_progress)
+        if status == "matched":
+            return hits[0][2]
+
+        # The task captures the centered game viewport as 4:3 even when the
+        # actual client window is portrait. Full-frame OCR can still miss this
+        # tiny HUD label, so always retry just the stage crop enlarged.
+        from PIL import Image, ImageOps
+
+        # Include a little surrounding context and boost the low-contrast HUD
+        # before enlarging; the counter is easily segmented from the plane name.
+        crop_area = n150_area(0, 0, 500, 100)
+        left, top, width, height = area_in_viewport(crop_area, self.viewport)
+        x0, y0 = int(left * self.resolution[0]), int(top * self.resolution[1])
+        x1, y1 = int((left + width) * self.resolution[0]), int((top + height) * self.resolution[1])
+        source = self.auto.screenshot
+        if not hasattr(source, "crop"):
+            return None
+        previous_rows = getattr(self.auto, "ocr_result", None)
+        try:
+            raw_header = source.crop((x0, y0, x1, y1))
+            header = ImageOps.autocontrast(raw_header.convert("L"))
+            self.auto.screenshot = header.resize(
+                ((x1 - x0) * 4, (y1 - y0) * 4), Image.Resampling.LANCZOS,
+            )
+            self.auto.perform_ocr()
+            status, hits = korean_stage(self.auto.ocr_result or (), self.registry,
+                                        expected_progress=expected_progress)
+        finally:
+            self.auto.screenshot = source
+            if previous_rows is not None:
+                self.auto.ocr_result = previous_rows
         return hits[0][2] if status == "matched" else None
 
     def score(self):
@@ -807,16 +1387,57 @@ def weekly_score_hits(rows):
     return (hits[0]["status"] if hits else "missing"), hits
 
 
-def korean_stage(rows, registry):
+def korean_stage(rows, registry, *, expected_progress=None):
     hits = []
     for index, (_, (text, confidence)) in enumerate(rows):
-        match = KO_STAGE.fullmatch(compact(text).lstrip("•·\x60:"))
+        token = compact(text).lstrip("•·\x60:*+")
+        forge_noise = re.match(r"^[\[(]?(11413|101113|101713|011113|11113|01113)[\])]?(?=제[123]차원[-—－]?주조)", token)
+        if forge_noise:
+            token = f"11/13" + token[forge_noise.end():]
+        if expected_progress:
+            known_current, known_total = expected_progress
+            known_prefixes = (f"1{known_current}1{known_total}", f"{known_current}{known_total}")
+            if known_current >= 10:
+                known_prefixes += (f"1{known_current}/{known_total}", f"1{known_current}{known_total}")
+            if (known_current, known_total) == (11, 13):
+                known_prefixes += ("11413", "101713", "101113", "011113", "11113", "01113")
+            for prefix in known_prefixes:
+                compact_hud = re.match(rf"^[\[(]?{prefix}[\])]?(?=제)", token)
+                if compact_hud:
+                    if prefix in ("11413", "101713", "101113", "011113", "11113", "01113") and not re.match(r"제[123]차원[-—－]?주조", token[compact_hud.end():]):
+                        continue
+                    token = f"{known_current}/{known_total}" + token[compact_hud.end():]
+                    break
+        separator = re.match(r"^[\[(]?([1-9])1(13|17|20)[\])]?(?=제)", token)
+        if separator and (separator[1] != "1" or token[separator.end():].startswith("제1차원")):
+            token = f"{separator[1]}/{separator[2]}" + token[separator.end():]
+        else:
+            # The forge HUD can omit the slash on its two-digit stage (11/13 -> 1113),
+            # or OCR can mistake that slash for a 7 (11/13 -> 11713).
+            compact_hud = re.match(r"^[\[(]?(\d{1,2})7?(13|17|20)[\])]?(?=제)", token)
+            if compact_hud:
+                current, total = int(compact_hud[1]), int(compact_hud[2])
+                suffix = token[compact_hud.end():]
+                if (10 <= current <= total
+                        and re.match(r"제[123]차원[-—－]?주조", suffix)):
+                    token = f"{current}/{total}" + token[compact_hud.end():]
+        match = KO_STAGE.fullmatch(token)
+        if not match:
+            embedded = [candidate for candidate in KO_STAGE.finditer(token)
+                        if not token[candidate.end():]]
+            if len(embedded) == 1:
+                match = embedded[0]
         if not match:
             continue
         current, total, plane_text, station_text = match.groups()
-        current, total = int(current), 13 if total == "113" else int(total)
-        if not 1 <= current <= total:
-            continue
+        total = 13 if total == "113" else int(total)
+        current_number = int(current)
+        if not 1 <= current_number <= total:
+            if not (current.startswith("1") and len(current) == 2
+                    and (int(current[1]), total) == expected_progress):
+                continue
+            current_number = int(current[1])
+        current = current_number
         for plane_index, plane in enumerate(PLANES, 1):
             expected_plane, plane_verified = korean_label("stage", plane, registry)
             if compact(plane_text) != expected_plane:

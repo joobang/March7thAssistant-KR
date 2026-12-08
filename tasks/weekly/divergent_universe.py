@@ -1,4 +1,5 @@
 from utils.game_options import game_option_enabled
+from utils.pause import pause_ctl
 from module.screen import screen
 from module.automation import auto
 from module.config import cfg
@@ -17,9 +18,32 @@ import numpy as np
 import time
 import os
 import re
+import json
+from pathlib import Path
 from tasks.power.power import Power
 from tasks.weekly.weekly_reward import claim_weekly_reward
 from tools.localization import du_recognition as du
+
+
+class KoreanDisconnect(RuntimeError):
+    pass
+
+
+class KoreanNavigationStalled(RuntimeError):
+    def __init__(self, message, *, resume_exit=False):
+        super().__init__(message)
+        self.resume_exit = resume_exit
+
+
+class KoreanBoundaryBlocked(KoreanNavigationStalled):
+    pass
+
+
+KOREAN_NAVIGATION_TIMEOUT = 12 * 60
+KOREAN_STAGE_MAX_RECOVERIES = 4
+KOREAN_SELECTION_TIMEOUT = 3 * 60
+KOREAN_MAX_CONSECUTIVE_DEFEATS = 3
+KOREAN_STAGE_TIMER_FILE = Path(__file__).resolve().parents[2] / "userdata" / "logs" / "korean_stage_timer.json"
 
 
 class DivergentUniverse:
@@ -33,13 +57,109 @@ class DivergentUniverse:
         self.stage_finish: bool = False  # 是否完成当前阶段
         self.unsupported_area: bool = False  # 是否遇到暂不支持区域
         self._korean_selection = None
+        self._korean_reward_before_confirm = None
         self._korean_route_pending = None
         self._korean_door_attempts = (None, 0)
+        self._korean_post_battle_door_rejected_progress = None
+        self._korean_post_battle_objective_retry_at = 0.0
         self._korean_auto_request = None
         self._korean_event_choice = None
+        self._korean_discard_selected = False
         self._korean_world_event = (0, 0.0)
         self._korean_event_progress = None
+        self._korean_unknown_stage_door_attempts = 0
         self._korean_card_replacement_confirm = None
+        self._korean_navigation_leave_pending = False
+        self._korean_settlement_returned = False
+
+    @staticmethod
+    def load_korean_stage_timer(stage_key):
+        try:
+            data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+            started_at = (data.get("started_at")
+                          if DivergentUniverse.same_korean_stage_key(data.get("stage"), stage_key)
+                          else None)
+            return float(started_at) if started_at is not None else None
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+
+    @staticmethod
+    def load_korean_saved_stage():
+        try:
+            data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+            match = re.fullmatch(r"(\d+)/(13|17|20)\|([123])\|([^|]+)", data.get("stage", ""))
+            started_at = float(data.get("started_at"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None, None
+        if not match or started_at <= 0:
+            return None, None
+        current, total, plane = map(int, match.groups()[:3])
+        station_text = match.group(4)
+        station = station_text if station_text in du.STATION_BY_ID else du.legacy_station_id(station_text)
+        if station not in du.STATION_BY_ID or not 1 <= current <= total:
+            return None, None
+        return du.Stage(current, total, plane, station), started_at
+
+    @staticmethod
+    def korean_station_key(station):
+        return du.legacy_station_id(station) or (
+            station if station in du.STATION_BY_ID else station
+        )
+
+    @staticmethod
+    def same_korean_stage_key(first, second):
+        try:
+            first_progress, _first_plane, first_station = first.split("|", 2)
+            second_progress, _second_plane, second_station = second.split("|", 2)
+            return (first_progress == second_progress
+                    and DivergentUniverse.korean_station_key(first_station)
+                    == DivergentUniverse.korean_station_key(second_station))
+        except (AttributeError, ValueError):
+            return False
+
+    @staticmethod
+    def save_korean_stage_timer(stage_key, started_at=None):
+        try:
+            KOREAN_STAGE_TIMER_FILE.parent.mkdir(parents=True, exist_ok=True)
+            retry_attempt = 0
+            try:
+                previous = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+                if DivergentUniverse.same_korean_stage_key(previous.get("stage"), stage_key):
+                    retry_attempt = max(0, int(previous.get("retry_attempt", 0)))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                pass
+            KOREAN_STAGE_TIMER_FILE.write_text(json.dumps({
+                "stage": stage_key,
+                "started_at": getattr(time, "time", time.monotonic)() if started_at is None else started_at,
+                "retry_attempt": retry_attempt,
+            }), encoding="utf-8")
+        except OSError as error:
+            log.warning(f"구역 체류 타이머를 저장하지 못했습니다: {error}")
+
+    @staticmethod
+    def load_korean_retry_attempt(expected_progress, station):
+        try:
+            data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+            progress, _plane, saved_station = data.get("stage", "").split("|", 2)
+            if progress != f"{expected_progress[0]}/{expected_progress[1]}":
+                return 0
+            expected_station = DivergentUniverse.korean_station_key(station)
+            if DivergentUniverse.korean_station_key(saved_station) != expected_station:
+                return 0
+            return max(0, int(data.get("retry_attempt", 0)))
+        except (OSError, ValueError, TypeError, IndexError, json.JSONDecodeError):
+            return 0
+
+    @staticmethod
+    def save_korean_retry_attempt(stage_key, retry_attempt):
+        try:
+            data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+            if not DivergentUniverse.same_korean_stage_key(data.get("stage"), stage_key):
+                return
+            data["retry_attempt"] = max(0, int(retry_attempt))
+            KOREAN_STAGE_TIMER_FILE.write_text(json.dumps(data), encoding="utf-8")
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            log.warning(f"저장 지점 재시도 경로 번호를 저장하지 못했습니다: {error}")
 
     @staticmethod
     def _get_count_config(cycle: Literal["daily", "weekly"]):
@@ -143,6 +263,28 @@ class DivergentUniverse:
             return self.loop()
         return False
 
+    @classmethod
+    def repeat_korean(cls):
+        completed = 0
+        defeats = 0
+        while True:
+            pause_ctl.checkpoint()
+            # Each exploration owns its own navigation and selection state.
+            universe = cls()
+            if universe.run_korean():
+                completed += 1
+                defeats = 0
+                log.info(f"차분화 우주 반복 실행: 탐사 {completed}회 정산 완료")
+                continue
+            if not universe._korean_settlement_returned or universe.result is not False:
+                log.error("정산 결과와 복귀 화면을 확인하지 못해 다음 탐사를 시작하지 않습니다.")
+                return False
+            defeats += 1
+            if defeats >= KOREAN_MAX_CONSECUTIVE_DEFEATS:
+                log.error(f"차분화 우주 탐사가 연속 {defeats}회 실패해 반복 실행을 종료합니다.")
+                return False
+            log.warning(f"탐사 실패 정산 및 복귀 확인 ({defeats}회 연속). 새 탐사를 시작합니다.")
+
     def run_korean(self, universe_type=None, *, resume=False):
         from module.automation.automation import capture_viewport, screenshot_retry_timeout
         from utils.screenshot_util import save_error_screenshot
@@ -157,7 +299,67 @@ class DivergentUniverse:
                 viewport = du.korean_viewport(auto.screenshot)
                 with capture_viewport(viewport):
                     log.info("차분화 우주 원본 이동 경로 사용")
-                    return self.loop() if resume else self.run(universe_type)
+                    if not resume:
+                        for attempt in range(3):
+                            startup_frame = self.korean_frame(capture=attempt > 0)
+                            if self.cancel_korean_leave_confirmation(startup_frame):
+                                time.sleep(0.5)
+                                startup_frame = self.korean_frame()
+                            if (startup_frame.find("title", "workbench")
+                                    and self.has_korean_saved_stage_timer()):
+                                saved_stage, _started_at = self.load_korean_saved_stage()
+                                resume = True
+                                log.info(
+                                    "창조물 작업대 화면과 저장된 탐사 진행을 확인해 "
+                                    f"{saved_stage.current}/{saved_stage.total} 구역 복구로 이어갑니다."
+                                    if saved_stage else
+                                    "창조물 작업대 화면과 저장된 탐사 진행을 확인해 복구로 이어갑니다."
+                                )
+                                break
+                            if self.close_korean_character_reset_panel(startup_frame):
+                                time.sleep(0.5)
+                                startup_frame = self.korean_frame()
+                            if startup_frame.is_report() and self.check_korean_settlement(startup_frame):
+                                log.info("시작 시 이미 표시된 차분화 우주 정산 화면을 처리합니다.")
+                                return self.finish_korean_run()
+                            if startup_frame.is_route_selection():
+                                resume = True
+                                log.info("저장된 행선지 카드 선택 화면을 확인해 입장 절차를 건너뛰고 이어갑니다.")
+                                break
+                            if self.has_korean_saved_run_progress(startup_frame):
+                                resume = True
+                                log.info(f"진행 중인 저장 탐사를 감지해 새 입장 절차를 건너뛰고 이어갑니다 ({attempt + 1}회 캡처).")
+                                break
+                            if (startup_frame.find("title", "wish")
+                                    and self.has_korean_saved_stage_timer()):
+                                resume = True
+                                log.info("저장된 탐사 타이머와 기적 선택 화면을 확인해 선택을 처리하며 이어갑니다.")
+                                break
+                            has_resume_option = bool(
+                                startup_frame.find("continue_run") or startup_frame.find("end_previous")
+                            )
+                            if ((startup_frame.find("lobby_start") or
+                                 (startup_frame.find("mode_page") and has_resume_option))
+                                    and self.has_korean_saved_stage_timer()):
+                                resume = True
+                                log.info("차분화 우주 로비와 유효한 구역 저장 타이머를 확인해 저장 탐사 이어하기로 시작합니다.")
+                                break
+                            if attempt < 2:
+                                time.sleep(0.4)
+                    if resume:
+                        areas = tuple(du.PROBES[key].area for key in ("disconnect", "game_session", "game_start", "game_connect"))
+                        frame = du.KoreanFrame(auto, capture=False, areas=areas)
+                        if frame.find("disconnect") or frame.find("game_start") or frame.find("game_connect"):
+                            self.reconnect_korean_stage()
+                    for reconnects in range(3):
+                        try:
+                            return self.loop(resume=True) if resume else self.run(universe_type)
+                        except KoreanDisconnect:
+                            if reconnects == 2 or (not resume and not self.current_stage):
+                                raise
+                            save_error_screenshot(log)
+                            self.reconnect_korean_stage()
+                            resume = True
         except RuntimeError as error:
             log.error(f"차분화 우주 중지. {error}")
             self.screenshot = auto.screenshot
@@ -166,11 +368,66 @@ class DivergentUniverse:
             return False
 
     @staticmethod
-    def korean_frame(*, capture=True):
-        frame = du.KoreanFrame(auto, capture=capture)
+    def korean_frame(*, capture=True, areas=()):
+        frame = du.KoreanFrame(auto, capture=capture, areas=areas)
         if frame.find("disconnect"):
-            raise RuntimeError("서버 연결이 끊겼습니다. 게임에 다시 로그인한 뒤 탐사를 이어가세요.")
+            raise KoreanDisconnect("서버 연결이 끊겼습니다. 게임에 다시 로그인한 뒤 탐사를 이어가세요.")
         return frame
+
+    def reconnect_korean_stage(self):
+        progress = self.current_stage.split("|", 1)[0]
+        expected = tuple(map(int, progress.split("/"))) if progress else None
+        log.info(f"{progress or '저장된'} 탐사 재접속을 시도합니다.")
+        deadline = time.monotonic() + 90
+        attempts = {"disconnect_confirm": 0, "game_start": 0, "game_connect": 0, "continue_run": 0}
+        while time.monotonic() < deadline:
+            frame = du.KoreanFrame(auto)
+            if frame.find("disconnect"):
+                action = "disconnect_confirm"
+            elif frame.find("game_session"):
+                action = "game_start" if frame.find("game_start") else "game_connect"
+            elif frame.find("mode_page"):
+                action = "continue_run"
+            else:
+                action = None
+                stage = frame.stage()
+                if not stage and self.current_stage:
+                    progress_text = self.current_stage.split("|", 1)[0]
+                    try:
+                        expected_progress = tuple(map(int, progress_text.split("/")))
+                    except ValueError:
+                        expected_progress = None
+                    if expected_progress:
+                        stage = frame.stage(expected_progress=expected_progress)
+                if stage:
+                    if expected and (stage.total != expected[1] or not expected[0] <= stage.current <= expected[0] + 1):
+                        raise RuntimeError(f"재접속 후 다른 탐사 구역을 인식했습니다 ({stage.current}/{stage.total}).")
+                    log.info(f"서버 재접속 확인. 탐사 {stage.current}/{stage.total} 재개")
+                    return
+                if frame.is_route_selection():
+                    log.info("재접속된 저장 탐사에서 다음 행선지 선택 화면을 확인했습니다.")
+                    return
+                for name in ("game_start", "game_connect"):
+                    probe = du.PROBES[name]
+                    status, _ = du.korean_match(name, probe, frame.in_area(probe.area), frame.registry)
+                    if status == "matched":
+                        # Full-frame OCR can miss the small account-menu label.
+                        frame = du.KoreanFrame(auto, capture=False, areas=(du.PROBES["game_session"].area, probe.area))
+                        action = name if frame.find("game_session") else None
+                        break
+            if action and attempts[action] < 2:
+                button = frame.find(action)
+                if button:
+                    if not auto.click_element_with_pos(button[1]):
+                        raise RuntimeError(f"재접속 화면의 버튼을 누르지 못했습니다 ({action}).")
+                    attempts[action] += 1
+                    if action in ("game_start", "game_connect", "continue_run"):
+                        deadline = max(deadline, time.monotonic() + 120)
+                    log.info(f"재접속 화면 입력 {action} ({attempts[action]}/2)")
+                    time.sleep(3)
+                    continue
+            time.sleep(1)
+        raise RuntimeError("제한 시간 안에 탐사 재접속을 확인하지 못했습니다. 다시 로그인한 뒤 탐사를 이어가세요.")
 
     def wait_korean(self, group, action=None, timeout=20):
         deadline = time.monotonic() + timeout
@@ -180,6 +437,51 @@ class DivergentUniverse:
                 return frame
             time.sleep(1)
         return None
+
+    @staticmethod
+    def handle_korean_train_supply(frame):
+        if not (claim := frame.find("train_supply", "claim")):
+            return False
+        if not auto.click_element_with_pos(claim[1]):
+            raise RuntimeError("탐사 재개 전 열차 보급품 수령 화면을 닫지 못했습니다.")
+        log.info("탐사 재개를 막던 열차 보급품 수령 화면을 처리했습니다.")
+        return True
+
+    def continue_korean_saved_run(self, frame):
+        if frame.find("world_entry") and not (frame.find("lobby_start") or frame.find("mode_page")):
+            key = cfg.get_game_hotkey("hotkey_interact", "f")
+            if auto.press_key(key) is False:
+                raise RuntimeError("차분화 우주 입구의 상호작용 키를 보내지 못했습니다.")
+            log.info("차분화 우주 입구에서 상호작용했습니다. 느린 화면 전환을 기다립니다.")
+            frame = self.wait_korean("lobby_start", timeout=60)
+            if not frame:
+                frame = self.wait_korean("mode_page", timeout=60)
+        if not frame:
+            raise RuntimeError("저장된 탐사를 이어갈 차분화 우주 메인 화면을 찾지 못했습니다.")
+        if lobby := frame.find("lobby_start"):
+            if not auto.click_element_with_pos(lobby[1]):
+                raise RuntimeError("차분화 우주 게임 시작 버튼을 클릭하지 못했습니다.")
+            frame = self.wait_korean("mode_page", timeout=90)
+        if not frame or not frame.find("mode_page") or not (saved := frame.find("continue_run", "continue")):
+            raise RuntimeError("모드 선택 화면에 이어갈 탐사 진도가 표시되지 않았습니다.")
+        if not auto.click_element_with_pos(saved[1]):
+            raise RuntimeError("진도 계속하기 버튼을 클릭하지 못했습니다.")
+        log.info("저장된 차분화 우주 탐사에서 '진도 계속하기' 선택")
+        deadline = time.monotonic() + 180
+        supply_claimed = False
+        while time.monotonic() < deadline:
+            restored = self.korean_frame()
+            stage = self.read_korean_stage(restored)
+            if not stage:
+                stage = (self.restore_saved_final_boss_stage(restored)
+                         or self.restore_saved_boss_stage(restored, log_recovery=False))
+            if stage:
+                log.info(f"저장된 탐사 {stage.current}/{stage.total} 재개 확인")
+                return stage
+            if not supply_claimed and self.handle_korean_train_supply(restored):
+                supply_claimed = True
+            time.sleep(0.75)
+        raise RuntimeError("진도 계속하기 후 저장된 구역을 확인하지 못했습니다.")
 
     def start_korean_war(self, mode):
         level = int(cfg.weekly_divergent_level)
@@ -219,6 +521,8 @@ class DivergentUniverse:
             frame = self.wait_korean("launch")
         if frame is None:
             raise RuntimeError("연산 입장 화면을 확인하지 못했습니다.")
+        if not frame.find("launch"):
+            raise RuntimeError("현재 화면이 연산 입장 화면이 아니어서 난이도를 입력하지 않았습니다.")
         # The five difficulty buttons share the same vertical rail as the PC UI.
         if not auto.click_element(du.n150_area(51, 99 + (level - 1) * 58, 34, 32), "crop",
                                   take_screenshot=False):
@@ -343,7 +647,7 @@ class DivergentUniverse:
                         auto.press_key("esc")
             time.sleep(1.0)
 
-    def loop(self) -> bool:
+    def loop(self, *, resume=False) -> bool:
         """
         差分宇宙任务主循环
         """
@@ -357,35 +661,85 @@ class DivergentUniverse:
         self.unsupported_area = False  # 重置暂不支持区域标志
 
         start_time = time.monotonic()
-        timeout = 60 * 120  # 120分钟超时
+        timeout = 60 * 60  # Keep a single run bounded to one hour.
         korean = du.game_language(cfg) == "ko_KR"
         last_stage = ""
+        last_stage_progress = None
         last_progress = start_time
+        korean_stage_progress = None
+        korean_stage_started_at = None
+        korean_combat_started_at = None
+        recovered_stages = set()
         seen_selection_titles = set()
         entry_confirmed = False
+        checked_truncated_door = None
+        next_truncated_boss_exit_scan = 0.0
+        next_saved_event_exit_scan = 0.0
+        next_walk_objective_check = 0.0
+        next_korean_battle_approach_at = 0.0
+        self._korean_event_door_retry_at = 0.0
+        next_stage_header_probe = 0.0
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_progress = None
+        self._korean_unknown_stage_door_attempts = 0
         self._korean_card_replacement_confirm = None
+        self._n150_last_confirm = None
+        self._korean_post_battle_progress = None
         while True:
             if korean:
                 if time.monotonic() - start_time > timeout:
-                    raise RuntimeError("탐사 실행 시간 120분을 초과했습니다.")
+                    raise RuntimeError("탐사 실행 시간 60분을 초과했습니다.")
                 if self.current_stage != last_stage:
                     last_stage = self.current_stage
-                    last_progress = time.monotonic()
                     seen_selection_titles.clear()
+                capture_started = time.monotonic()
                 auto.take_screenshot()
+                capture_finished = time.monotonic()
+                frame = self.korean_frame(capture=False)
+                if (self.close_korean_workbench_panel(frame)
+                        or self.close_korean_character_reset_panel(frame)):
+                    time.sleep(0.5)
+                    continue
+                if frame.mask_confirmation():
+                    self.process_korean_title("mask", frame)
+                    time.sleep(0.35)
+                    continue
+                if korean and self.resume_korean_battle_pause():
+                    self.process_stage = True
+                    last_progress = time.monotonic()
+                    time.sleep(0.6)
+                    continue
                 combat, auto_enabled = du.korean_battle_controls(auto.screenshot)
                 if combat:
-                    self.check_korean_stage_deadline(last_progress)
+                    # A cleared 13/13 room can retain the battle HUD controls.
+                    # Read the stage and enemy marker once before treating it
+                    # as live combat, otherwise the exit-only recovery is never
+                    # reached after a process restart.
+                    if self.is_cleared_final_boss_screen(frame):
+                        stage = self.read_korean_stage(frame) or self.restore_saved_final_boss_stage(frame)
+                        self.current_stage = f"{stage.current}/{stage.total}|第三位面|首领"
+                        combat = False
+                        log.info("최종 보스 13/13 HUD는 남아 있지만 적 표식이 없어 전투 오인식을 풀고 출구 탐색을 재개합니다.")
+                if combat:
+                    # Combat time does not count toward a stalled-zone timeout.
+                    last_progress = time.monotonic()
                     self.process_stage = True
+                    match = re.match(r"^(\d+)/(\d+)\|", self.current_stage)
+                    if match:
+                        self._korean_post_battle_progress = tuple(map(int, match.groups()))
                     self.check_korean_auto_battle(auto_enabled)
                     time.sleep(0.6)
                     continue
-                frame = self.korean_frame(capture=False)
+                if not getattr(self, "_korean_boss_hud_logged", False):
+                    header_rows = [text for _box, (text, confidence) in getattr(frame, "rows", ())
+                                   if confidence >= 0.20]
+                    log.info(f"재개 화면 OCR 진단: stage={frame.stage()}, "
+                             f"truncated_boss={frame.truncated_boss_progress()}, rows={header_rows}")
+                    self._korean_boss_hud_logged = True
+                ocr_ms = (time.monotonic() - capture_finished) * 1000
                 if not self.current_stage and not entry_confirmed:
                     confirmation = frame.find("entry_confirm", "confirm")
                     if confirmation:
@@ -397,8 +751,144 @@ class DivergentUniverse:
                         continue
                 if self.check_korean_settlement(frame):
                     return self.finish_korean_run()
+                if resume and not self.current_stage and (
+                        frame.leave_confirmation_buttons() or frame.find("title", "workbench")):
+                    saved_stage, saved_started_at = self.load_korean_saved_stage()
+                    if (saved_stage and saved_started_at
+                            and time.time() - saved_started_at >= KOREAN_NAVIGATION_TIMEOUT
+                            and not combat):
+                        self.current_stage = (
+                            f"{saved_stage.current}/{saved_stage.total}|{saved_stage.plane}|{saved_stage.station}"
+                        )
+                        elapsed = time.time() - saved_started_at
+                        self._korean_navigation_stage_started_at = time.monotonic() - elapsed
+                        log.info(
+                            f"저장된 {saved_stage.current}/{saved_stage.total} 구역이 비전투 상태로 "
+                            f"{int(elapsed)}초 경과해 나가기 후 저장 진도로 재시도합니다."
+                        )
+                        self.recover_korean_navigation(
+                            recovered_stages,
+                            "저장된 구역에서 비전투 상태로 12분 이상 정체되었습니다.",
+                            resume_exit=True, stage=saved_stage,
+                        )
+                        last_progress = time.monotonic()
+                        continue
+                if resume and not self.current_stage and (
+                        frame.find("first_clear_reward") or frame.find("du_update_notice")
+                        or (frame.find("score_reward_popup") and frame.find("score_reward_rules"))):
+                    return self.finish_korean_run()
 
-                stage = frame.stage()
+                stage = self.read_korean_stage(frame)
+                saved_final_boss = self.restore_saved_final_boss_stage(frame)
+                if not stage and not saved_final_boss and resume and not self.current_stage:
+                    stage = self.restore_saved_boss_stage(frame)
+                if (not stage and not saved_final_boss
+                        and time.monotonic() >= next_stage_header_probe):
+                    next_stage_header_probe = time.monotonic() + 5
+                    header_frame = self.korean_frame(capture=False, areas=(du.KOREAN_STAGE_AREA,))
+                    saved_final_boss = self.restore_saved_final_boss_stage(header_frame)
+                    saved_boss_stage = (
+                        self.restore_saved_boss_stage(header_frame)
+                        if resume and not self.current_stage else None
+                    )
+                    stage = saved_boss_stage or header_frame.stage() or stage
+                if saved_final_boss:
+                    stage = saved_final_boss
+                    self.current_stage = "13/13|第三位面|首领"
+                    if not getattr(self, "_korean_saved_boss_restored", False):
+                        log.info("잘린 HUD에서 13/13 최종 보스 진행을 복원해 출구 전용 탐색을 시작합니다.")
+                        self._korean_saved_boss_restored = True
+                elif not stage and not self.current_stage:
+                    stage = self.restore_saved_final_boss_stage(frame)
+                    if stage:
+                        self.current_stage = f"{stage.current}/{stage.total}|第三位面|首领"
+                        log.info("OCR에서 저장된 13/13 보스 HUD를 복원해 출구 전용 탐색을 시작합니다.")
+                if stage:
+                    observed_progress = (stage.current, stage.total)
+                    if observed_progress != last_stage_progress:
+                        last_stage_progress = observed_progress
+                        last_progress = time.monotonic()
+                        self._korean_navigation_stage_started_at = last_progress
+                        self._korean_event_door_retry_at = 0.0
+                    if (korean_stage_progress is None
+                            or (observed_progress[1] == korean_stage_progress[1]
+                                and observed_progress[0] == korean_stage_progress[0] + 1)):
+                        korean_stage_progress = observed_progress
+                        stage_key = f"{stage.current}/{stage.total}|{stage.plane}|{stage.station}"
+                        wall_started_at = self.load_korean_stage_timer(stage_key)
+                        now = time.monotonic()
+                        if wall_started_at is None:
+                            korean_stage_started_at = now
+                            self.save_korean_stage_timer(stage_key)
+                        else:
+                            elapsed = max(0.0, time.time() - wall_started_at)
+                            korean_stage_started_at = now - elapsed
+                            log.info(
+                                f"이전 실행의 {stage.current}/{stage.total} 구역 체류 "
+                                f"{int(elapsed)}초를 이어받았습니다."
+                            )
+                        self._korean_navigation_stage_started_at = korean_stage_started_at
+                        korean_combat_started_at = None
+                    recovered_at = getattr(self, "_korean_navigation_recovered_at", None)
+                    if recovered_at is not None:
+                        korean_stage_started_at = recovered_at
+                        self._korean_navigation_stage_started_at = recovered_at
+                        stage_key = f"{stage.current}/{stage.total}|{stage.plane}|{stage.station}"
+                        self.save_korean_stage_timer(stage_key)
+                        korean_combat_started_at = None
+                        self._korean_navigation_recovered_at = None
+                if korean_stage_started_at is not None:
+                    now = time.monotonic()
+                    in_combat, _ = du.korean_battle_controls(frame)
+                    if in_combat:
+                        if korean_combat_started_at is None:
+                            korean_combat_started_at = now
+                    elif korean_combat_started_at is not None:
+                        korean_stage_started_at += now - korean_combat_started_at
+                        self._korean_navigation_stage_started_at = korean_stage_started_at
+                        korean_combat_started_at = None
+                    if (not in_combat and self.korean_stage_stall_due(
+                            korean_stage_started_at, now, in_combat=False)):
+                        if not self.current_stage and stage:
+                            self.current_stage = (
+                                f"{stage.current}/{stage.total}|{stage.plane}|{stage.station}"
+                            )
+                        self.recover_korean_navigation(
+                            recovered_stages,
+                            "전투를 제외하고 같은 구역에 12분 머물러 저장 지점에서 재시도합니다.",
+                            resume_exit=True,
+                        )
+                        korean_stage_started_at = time.monotonic()
+                        last_progress = korean_stage_started_at
+                        continue
+                if resume and not stage and not self.current_stage and self.handle_korean_train_supply(frame):
+                    time.sleep(0.75)
+                    continue
+                world_progress = frame.world_event_progress() if stage else None
+                incomplete_world_objective = (
+                    isinstance(world_progress, (tuple, list)) and len(world_progress) == 2
+                    and world_progress[0] < world_progress[1]
+                )
+                if (resume and not self.current_stage and stage
+                        and du.stage_route(stage.station) == "battle"
+                        and stage.station != "elite" and not frame.world_enemy()):
+                    # A failed run can be relaunched while the save is still inside a cleared battle room.
+                    # With no combat UI or enemy label, search for the exit instead of re-entering combat.
+                    self.process_stage = True
+                    log.info("저장된 전투 구역에서 전투 UI와 적 이름표가 없어 출구 탐색부터 재개합니다.")
+                elif (resume and not self.current_stage and stage and incomplete_world_objective):
+                    log.info(f"저장 구역의 HUD 수치 {world_progress}는 출구 잠금 근거가 아니므로 열린 문을 먼저 확인합니다.")
+                if resume and not stage and not self.current_stage and (
+                        frame.find("mode_page") or frame.find("lobby_start") or frame.find("world_entry")):
+                    self.continue_korean_saved_run(frame)
+                    continue
+                if (self.current_stage
+                        and time.monotonic() - last_progress >= KOREAN_NAVIGATION_TIMEOUT):
+                    self.recover_korean_navigation(
+                        recovered_stages, "12분 동안 같은 구역의 진도를 확인하지 못했습니다.",
+                    )
+                    last_progress = time.monotonic()
+                    continue
                 if self.check_click_close(frame):
                     if "close_popup" not in seen_selection_titles:
                         seen_selection_titles.add("close_popup")
@@ -406,27 +896,297 @@ class DivergentUniverse:
                     self.check_korean_stage_deadline(last_progress)
                     time.sleep(0.35)
                     continue
-                if self.check_title(frame):
-                    title = self._korean_selection[0]
-                    if title not in seen_selection_titles:
+                if resume and not self.current_stage and frame.find("title", "blessing"):
+                    saved_stage, _ = self.load_korean_saved_stage()
+                    if saved_stage and du.stage_route(saved_stage.station) == "battle":
+                        self.process_stage = True
+                previous_confirm = self._n150_last_confirm
+                previous_selection = self._korean_selection
+                is_selection = self.check_title(frame)
+                # Some handled overlays (for example, a stray leave dialog)
+                # are not selection screens and therefore have no selection tuple.
+                if is_selection and self._korean_selection is None:
+                    if stage:
+                        log.warning(
+                            f"선택 화면 OCR 오인식이 {stage.current}/{stage.total} 구역 진행을 막아 "
+                            "구역 탐색을 계속합니다."
+                        )
+                        is_selection = False
+                    else:
+                        self.check_korean_stage_deadline(last_progress)
+                        time.sleep(0.35)
+                        continue
+                title = self._korean_selection[0] if is_selection else None
+                if title in {"station_card", "next_station", "equation"}:
+                    log.debug(f"N150 {title} 캡처={(capture_finished - capture_started) * 1000:.0f}ms OCR·판정={ocr_ms:.0f}ms")
+                if previous_confirm and title != previous_confirm[0] and (is_selection or stage):
+                    log.debug(f"N150 {previous_confirm[0]} 확인 클릭→새 화면 감지={(capture_finished - previous_confirm[1]) * 1000:.0f}ms")
+                    if self._n150_last_confirm == previous_confirm:
+                        self._n150_last_confirm = None
+                if is_selection:
+                    if (title == "event" and stage and stage.station == "forge"):
+                        self.recover_korean_navigation(
+                            recovered_stages,
+                            "주조 구역에서 출구 대신 사건 화면이 열려 저장 진행으로 재시도합니다.",
+                            resume_exit=True,
+                        )
+                        last_progress = time.monotonic()
+                        continue
+                    if title not in seen_selection_titles or self._korean_selection != previous_selection:
                         seen_selection_titles.add(title)
                         last_progress = time.monotonic()
                     self.check_korean_stage_deadline(last_progress)
                     time.sleep(0.35)
                     continue
                 self.check_korean_stage_deadline(last_progress)
-                if self.open_korean_world_event(frame, stage):
-                    time.sleep(0.35)
-                    continue
                 if stage:
                     self._korean_card_replacement_confirm = None
                     self._korean_event_progress = None
                     self._korean_auto_request = None
                     self._korean_route_pending = None
+                    stage_name = du.STATION_BY_ID[stage.station]
+                    stage_key = f"{stage.current}/{stage.total}|第{'一二三'[stage.plane - 1]}位面|{stage_name}"
+                    if (stage.station == "elite" and self.current_stage == stage_key
+                            and incomplete_world_objective):
+                        combat, _ = du.korean_battle_controls(frame)
+                        if not combat:
+                            if time.monotonic() >= next_korean_battle_approach_at:
+                                next_korean_battle_approach_at = time.monotonic() + 90
+                                log.info(
+                                    f"정예 구역 목표 {world_progress}가 남아 있어 출구보다 전투 접근을 우선합니다."
+                                )
+                                try:
+                                    self.process_battle_stage(
+                                        station_override=stage.station, expected_station=stage.station,
+                                        expected_progress=stage.progress,
+                                    )
+                                except KoreanNavigationStalled as error:
+                                    self.recover_korean_navigation(
+                                        recovered_stages, error, resume_exit=error.resume_exit,
+                                        stage=stage,
+                                    )
+                                    last_progress = time.monotonic()
+                            time.sleep(0.5)
+                            continue
+                    if (stage.station == "elite" and self.current_stage == stage_key
+                            and time.monotonic() >= next_korean_battle_approach_at):
+                        enemy = frame.world_enemy()
+                        combat, _ = du.korean_battle_controls(frame)
+                        if enemy and not combat:
+                            next_korean_battle_approach_at = time.monotonic() + 90
+                            log.info(
+                                f"정예 적 이름표 {enemy[0]}가 보여 출구 입력보다 전투 접근을 우선합니다."
+                            )
+                            try:
+                                self.process_battle_stage(
+                                    station_override=stage.station, expected_station=stage.station,
+                                    expected_progress=stage.progress,
+                                )
+                            except KoreanNavigationStalled as error:
+                                self.recover_korean_navigation(
+                                    recovered_stages, error, resume_exit=error.resume_exit,
+                                    stage=stage,
+                                )
+                                last_progress = time.monotonic()
+                            continue
+                try:
                     if self.open_korean_door(frame, stage):
                         time.sleep(2)
                         continue
-                    self.check_stage(stage)
+                    if stage and self.follow_korean_post_battle_exit(stage):
+                        time.sleep(0.5)
+                        continue
+                except KoreanNavigationStalled as error:
+                    self.recover_korean_navigation(
+                        recovered_stages, error, resume_exit=error.resume_exit, stage=stage,
+                    )
+                    last_progress = time.monotonic()
+                    continue
+                if stage and du.stage_route(stage.station) == "walk":
+                    try:
+                        if self.retry_korean_walk_exit(stage):
+                            time.sleep(2)
+                            continue
+                    except KoreanNavigationStalled as error:
+                        self.recover_korean_navigation(
+                            recovered_stages, error, resume_exit=True,
+                        )
+                        last_progress = time.monotonic()
+                        continue
+                    if time.monotonic() >= next_walk_objective_check:
+                        next_walk_objective_check = time.monotonic() + 20
+                        try:
+                            if self.process_korean_walk_objective(stage, frame, last_progress):
+                                continue
+                        except KoreanNavigationStalled as error:
+                            self.recover_korean_navigation(
+                                recovered_stages, error, stage=stage,
+                            )
+                            last_progress = time.monotonic()
+                            continue
+                if (stage and stage.progress == (13, 13)
+                        and stage.station == "boss"):
+                    # The room HUD counter can describe optional map/shop
+                    # tasks; it cannot establish that the exit is locked.
+                    if self.process_korean_final_boss_enemy(stage, frame):
+                        time.sleep(0.5)
+                        continue
+                    if time.monotonic() >= next_truncated_boss_exit_scan:
+                        next_truncated_boss_exit_scan = time.monotonic() + 20
+                        door_candidate = self.detect_korean_final_boss_exit()
+                        if door_candidate:
+                            log.info("최종 보스 13/13: 사건 표식을 건너뛰고 출구 문 후보만 추적합니다.")
+                            try:
+                                self.process_random_door(initial_result=door_candidate)
+                            except KoreanNavigationStalled as error:
+                                self.recover_korean_navigation(
+                                    recovered_stages, error, resume_exit=True,
+                                )
+                                last_progress = time.monotonic()
+                                continue
+                        else:
+                            log.info("최종 보스 13/13: 사건 탐색 없이 전방위 출구 스캔을 진행합니다.")
+                            try:
+                                self.scan_korean_battle_exit(door_threshold=0.30)
+                            except KoreanNavigationStalled as error:
+                                self.recover_korean_navigation(
+                                    recovered_stages, error, resume_exit=True,
+                                )
+                                last_progress = time.monotonic()
+                                continue
+                    time.sleep(0.5)
+                    continue
+                if stage and du.stage_route(stage.station) in ("event", "forge"):
+                    # Complete required reward-room events/combat before
+                    # following the locked glowing door.
+                    event_room = du.stage_route(stage.station) == "event"
+                    event_progress = frame.world_event_progress() if event_room else None
+                    needs_event = (
+                        self.korean_reward_event_pending(event_progress)
+                        if event_room and stage.station == "reward"
+                        else bool(event_progress and event_progress[0] < event_progress[1])
+                    )
+                    if event_room and stage.station == "reward" and not needs_event:
+                        door_candidate = self.detect_random_door(threshold=0.01)
+                        if door_candidate:
+                            log.info("필요 사건 진도 완료: 잠금이 풀린 분홍 출구 문을 추적합니다.")
+                            try:
+                                if self.process_random_door(initial_result=door_candidate):
+                                    time.sleep(2)
+                            except KoreanNavigationStalled as error:
+                                self.recover_korean_navigation(recovered_stages, error, resume_exit=True)
+                                last_progress = time.monotonic()
+                                continue
+                        if time.monotonic() >= next_saved_event_exit_scan:
+                            next_saved_event_exit_scan = time.monotonic() + 20
+                            log.info("보상 구역 출구가 현재 시야에 없어 전방위 카메라 탐색을 합니다.")
+                            try:
+                                if self.scan_korean_battle_exit():
+                                    time.sleep(2)
+                            except KoreanNavigationStalled as error:
+                                self.recover_korean_navigation(recovered_stages, error, resume_exit=True)
+                                last_progress = time.monotonic()
+                        continue
+                    if event_room and stage.station == "reward" and needs_event:
+                        log.debug(f"보상 구역 잠금 해제를 위해 사건/전투를 먼저 진행합니다: {event_progress}")
+                    door_candidate = (
+                        self.detect_random_door(threshold=0.01)
+                        if event_room and (stage.progress == (5, 13) or (
+                            not needs_event and time.monotonic() >= self._korean_event_door_retry_at
+                        ))
+                        else None
+                    )
+                    if door_candidate:
+                        log.info("사건 구역에서 사건 탐색보다 출구 문 후보를 먼저 추적합니다.")
+                        try:
+                            door_completed = self.process_random_door(initial_result=door_candidate)
+                        except KoreanNavigationStalled as error:
+                            self.recover_korean_navigation(recovered_stages, error)
+                            last_progress = time.monotonic()
+                            continue
+                        if door_completed:
+                            time.sleep(2)
+                            continue
+                        if stage.progress == (5, 13):
+                            continue
+                        self._korean_event_door_retry_at = time.monotonic() + 60
+                        frame = self.korean_frame()
+                    if (stage.progress == (5, 13)
+                            and time.monotonic() >= next_saved_event_exit_scan):
+                        # This saved 5/13 room has a usable exit even though
+                        # the HUD still shows 2/3. Search all views for that
+                        # exit and do not divert back to event markers.
+                        next_saved_event_exit_scan = time.monotonic() + 20
+                        log.info("저장 진행 5/13: 사건 표식 처리를 건너뛰고 출구를 전방위 탐색합니다.")
+                        try:
+                            if self.scan_korean_battle_exit():
+                                time.sleep(2)
+                        except KoreanNavigationStalled as error:
+                            self.recover_korean_navigation(recovered_stages, error)
+                            last_progress = time.monotonic()
+                        continue
+                    if stage.progress == (5, 13):
+                        time.sleep(0.5)
+                        continue
+                try:
+                    event_opened = (False if stage and du.stage_route(stage.station) == "forge"
+                                    else self.open_korean_world_event(frame, stage))
+                except KoreanNavigationStalled as error:
+                    self.recover_korean_navigation(recovered_stages, error)
+                    last_progress = time.monotonic()
+                    continue
+                if event_opened:
+                    time.sleep(0.35)
+                    continue
+                if self.should_probe_truncated_boss_exit(stage, self.process_stage, self.current_stage):
+                    progress = frame.truncated_boss_progress()
+                    now = time.monotonic()
+                    if (progress and (progress != checked_truncated_door
+                                      or now >= next_truncated_boss_exit_scan)):
+                        checked_truncated_door = progress
+                        next_truncated_boss_exit_scan = now + 20
+                        log.info(f"구역명이 잘렸지만 {progress[0]}/{progress[1]} 확인. 출구 탐색")
+                        try:
+                            door_found = self.scan_korean_battle_exit()
+                        except KoreanNavigationStalled as error:
+                            self.recover_korean_navigation(recovered_stages, error, resume_exit=self.process_stage)
+                            last_progress = time.monotonic()
+                            continue
+                        if door_found:
+                            continue
+                if stage:
+                    stage_name = du.STATION_BY_ID[stage.station]
+                    stage_key = f"{stage.current}/{stage.total}|第{'一二三'[stage.plane - 1]}位面|{stage_name}"
+                    if (stage.station in {"battle", "elite"}
+                            and self.current_stage == stage_key
+                            and time.monotonic() >= next_korean_battle_approach_at):
+                        combat, _ = du.korean_battle_controls(frame)
+                        if not combat and not frame.world_enemy():
+                            next_korean_battle_approach_at = time.monotonic() + 90
+                            log.info(
+                                f"{stage.current}/{stage.total} 전투 구역에서 적/전투 UI가 보이지 않아 "
+                                "90초 간격으로 적 탐색을 다시 시작합니다."
+                            )
+                            try:
+                                self.process_battle_stage(
+                                    station_override=stage.station, expected_station=stage.station,
+                                    expected_progress=stage.progress,
+                                )
+                            except KoreanNavigationStalled as error:
+                                self.recover_korean_navigation(
+                                    recovered_stages, error, resume_exit=error.resume_exit,
+                                    stage=stage,
+                                )
+                                last_progress = time.monotonic()
+                            continue
+                    entering_stage = self.current_stage != stage_key
+                    try:
+                        self.check_stage(stage, last_progress=last_progress)
+                    except KoreanNavigationStalled as error:
+                        self.recover_korean_navigation(recovered_stages, error, resume_exit=error.resume_exit)
+                        last_progress = time.monotonic()
+                    if entering_stage and self.current_stage == stage_key and stage.station in {"battle", "elite"}:
+                        next_korean_battle_approach_at = time.monotonic() + 90
                     time.sleep(1)
                     continue
                 time.sleep(0.6)
@@ -464,10 +1224,207 @@ class DivergentUniverse:
 
     @staticmethod
     def check_korean_stage_deadline(last_progress):
-        if time.monotonic() - last_progress > 360:
-            raise RuntimeError("6분 동안 구역 진행을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
+        if time.monotonic() - last_progress >= KOREAN_NAVIGATION_TIMEOUT:
+            raise RuntimeError("12분 동안 구역 진행을 확인하지 못했습니다. 현재 화면에서 탐사를 이어갈 수 있습니다.")
 
-    def check_stage(self, stage=None):
+    @staticmethod
+    def korean_stage_stall_due(stage_started_at, now, *, in_combat):
+        return (stage_started_at is not None and not in_combat
+                and now - stage_started_at >= KOREAN_NAVIGATION_TIMEOUT)
+
+    def check_korean_navigation_watchdog(self):
+        """Interrupt long synchronous navigation scans before the 15-minute limit."""
+        stage_started_at = getattr(self, "_korean_navigation_stage_started_at", None)
+        if stage_started_at is None:
+            return
+        now = time.monotonic()
+        combat, _ = du.korean_battle_controls(auto.screenshot)
+        elapsed = now - stage_started_at
+        log.debug(f"구역 watchdog: {elapsed:.0f}/{KOREAN_NAVIGATION_TIMEOUT}초, 전투={combat}")
+        if self.korean_stage_stall_due(stage_started_at, now, in_combat=combat):
+            raise KoreanNavigationStalled(
+                "전투를 제외하고 같은 구역에 12분 머물러 저장 지점에서 재시도합니다.",
+                resume_exit=True,
+            )
+
+    @staticmethod
+    def has_korean_saved_run_progress(frame):
+        return bool(frame.stage() or frame.truncated_boss_progress())
+
+    @staticmethod
+    def has_korean_saved_stage_timer():
+        try:
+            data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+            stage = data.get("stage", "")
+            started_at = float(data.get("started_at"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return False
+        return bool(started_at > 0 and re.fullmatch(
+            r"\d+/(?:13|17|20)\|[123]\|[a-z_\u4e00-\u9fff]+", stage,
+        ))
+
+    def read_korean_stage(self, frame):
+        known_progress = getattr(self, "_korean_validated_progress", None)
+
+        def valid_progress(candidate):
+            if candidate and not (1 <= candidate.current <= candidate.total):
+                return False
+            if candidate and known_progress:
+                current, total = known_progress
+                return (candidate.total == total
+                        and candidate.current in (current, current + 1))
+            return bool(candidate)
+
+        stage = frame.stage()
+        if stage and not valid_progress(stage):
+            log.debug(
+                f"구역 진행 OCR이 저장 진행과 맞지 않아 무시: {stage.current}/{stage.total}"
+            )
+            stage = None
+        if stage:
+            self._korean_validated_progress = stage.current, stage.total
+            return stage
+        expected_progress = known_progress
+        if expected_progress is None and self.current_stage:
+            try:
+                expected_progress = tuple(map(int, self.current_stage.split("|", 1)[0].split("/")))
+            except ValueError:
+                return None
+        if expected_progress is None:
+            return None
+        stage = frame.stage(expected_progress=expected_progress)
+        if stage and not valid_progress(stage):
+            log.debug(
+                f"저장 진행 기준 OCR도 진행 순서와 맞지 않아 무시: {stage.current}/{stage.total}"
+            )
+            return None
+        if stage:
+            self._korean_validated_progress = stage.current, stage.total
+        return stage
+
+    @staticmethod
+    def restore_saved_final_boss_stage(frame):
+        """Recover a resumed 13/13 boss when Korean OCR truncates its header."""
+        if frame.truncated_boss_progress() == (13, 13):
+            return du.Stage(13, 13, 3, "boss")
+        for _box, (text, _confidence) in getattr(frame, "rows", ()):
+            token = du.compact(text).lstrip("•·`:*+")
+            if re.search(r"(?:13/13|1313).*보스", token):
+                return du.Stage(13, 13, 3, "boss")
+        return None
+
+    @staticmethod
+    def restore_saved_boss_stage(frame, *, log_recovery=True):
+        """Recover a resumed boss stage from its persisted identity and partial HUD."""
+        try:
+            data = json.loads(KOREAN_STAGE_TIMER_FILE.read_text(encoding="utf-8"))
+            match = re.fullmatch(r"(\d+)/(13|17|20)\|([123])\|boss", data.get("stage", ""))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
+        if not match:
+            return None
+        current, total, plane = map(int, match.groups())
+        if not 1 <= current <= total:
+            return None
+        expected = current, total
+        if frame.truncated_boss_progress() == expected:
+            self_progress = expected
+        else:
+            self_progress = None
+            progress_prefixes = (
+                f"{current}/{total}", f"{current}{total}", f"{current}7{total}",
+                f"{current}[{total}", f"{current}({total}",
+                f"{current}{current}{total}" if current < 10 else "",
+            )
+            expected_plane_prefix = f"제{plane}차"
+            try:
+                rows = iter(getattr(frame, "rows", ()))
+            except TypeError:
+                rows = iter(())
+            for _box, (text, confidence) in rows:
+                if confidence < 0.20:
+                    continue
+                token = du.compact(text).lstrip("•·`:*+[(")
+                if any(prefix and token.startswith(prefix + expected_plane_prefix)
+                       for prefix in progress_prefixes):
+                    self_progress = expected
+                    break
+                # A live 4/13 header is intermittently read as 14/13. Since
+                # that counter is impossible for this run, trust the persisted
+                # stage identity when the rest of the boss header agrees.
+                impossible_counter_prefix = f"{current + 10}/{total}{expected_plane_prefix}"
+                if (current < 10 and current + 10 > total
+                        and token.startswith(impossible_counter_prefix)):
+                    self_progress = expected
+                    break
+                # Live OCR often returns only ``4/13제`` and drops the plane
+                # numeral and boss suffix. During a persisted boss run this
+                # partial header still verifies the saved room; requiring the
+                # complete plane text silently skipped movement and objective
+                # handling in the approach loop.
+                if any(prefix and token.startswith(prefix + "제")
+                       for prefix in progress_prefixes):
+                    self_progress = expected
+                    break
+        if self_progress != expected:
+            return None
+        stage = du.Stage(current, total, plane, "boss")
+        if log_recovery:
+            log.info(
+                f"저장된 보스 구역 {current}/{total} 진행과 잘린 HUD를 대조해 구역 인식을 복구했습니다."
+            )
+        return stage
+
+    def is_cleared_final_boss_screen(self, frame):
+        stage = self.restore_saved_final_boss_stage(frame) or self.read_korean_stage(frame)
+        enemy = frame.world_enemy() if stage and stage.station == "boss" else None
+        if not getattr(self, "_korean_boss_hud_logged", False):
+            header_rows = [text for _box, (text, confidence) in getattr(frame, "rows", ())
+                           if confidence >= 0.35 and ("보스" in text or "13/13" in text or "1313" in text)]
+            log.info(f"최종 보스 HUD 진단: stage={stage}, progress={frame.truncated_boss_progress()}, "
+                     f"world_target={enemy}, header_ocr={header_rows}")
+            self._korean_boss_hud_logged = True
+        # The persistent boss roster is on the left side of this room and can
+        # resemble an enemy nameplate. Live world nameplates are nearer the
+        # center of the viewport; ignore a left-side roster hit.
+        return bool(stage and stage.progress == (13, 13) and stage.station == "boss"
+                    and (not enemy or enemy[1] < 0.45))
+
+    @staticmethod
+    def korean_reward_event_pending(progress):
+        """Treat missing or incomplete reward-room progress as a locked door."""
+        if not isinstance(progress, (tuple, list)) or len(progress) != 2:
+            return True
+        current, total = progress
+        if current < 0 or total < 0:
+            return True
+        return current < total
+
+    @staticmethod
+    def korean_event_escape_routes(*, defer_forward, retry=0):
+        if defer_forward:
+            # Alternate the saved-room retry route. Re-entering a locked boss
+            # plaza at the same spawn with the same D/S, A/S, A/W sequence can
+            # otherwise repeat forever without sampling the opposite exit.
+            route_sets = (
+                ((("d", 2.0), ("s", 1.2)), (("a", 2.2), ("s", 1.5)), (("a", 2.2), ("w", 1.4))),
+                ((("a", 2.2), ("s", 1.5)), (("d", 2.0), ("s", 1.2)), (("d", 2.2), ("w", 1.6))),
+                ((("d", 2.2), ("w", 1.6)), (("a", 2.2), ("w", 1.6)), (("s", 1.8), ("w", 1.8))),
+            )
+            return route_sets[retry % len(route_sets)]
+        return (
+            (("d", 2.0), ("w", 1.4)),
+            (("s", 1.8), ("a", 2.2), ("w", 1.4)),
+            (("s", 2.0), ("d", 2.6), ("w", 1.8)),
+        )
+
+    @staticmethod
+    def should_probe_truncated_boss_exit(stage, process_stage, current_stage):
+        # A fresh automation process may open directly into a saved run, so it
+        # has no current_stage even when the partial HUD header is readable.
+        return not stage and (process_stage or not current_stage)
+
+    def check_stage(self, stage=None, *, last_progress=None):
         if du.game_language(cfg) == "ko_KR":
             stage = stage or self.korean_frame().stage()
             if not stage:
@@ -503,9 +1460,21 @@ class DivergentUniverse:
             log.hr(f"当前阶段 {current}/{total}，第{plane}位面，区域：{station}", 2)
             if route == "battle":
                 if du.game_language(cfg) == "ko_KR" and resume_after_battle:
+                    # A resumed, already-cleared battle room did not pass
+                    # through the live-combat branch that normally records
+                    # this marker. Keep following its exit on later frames.
+                    self._korean_post_battle_progress = (int(current), int(total))
                     self.process_battle_stage_finish()
                 else:
-                    self.process_battle_stage()
+                    if (du.game_language(cfg) == "ko_KR" and station_id == "boss"
+                            and self.check_korean_boss_exit_candidate()):
+                        return
+                    self.process_battle_stage(
+                        station_override=station_id, expected_station=station_id,
+                        expected_progress=(int(current), int(total)),
+                    )
+            elif route == "walk" and resume_after_battle and du.game_language(cfg) == "ko_KR":
+                self.process_battle_stage_finish()
             elif route == "walk":
                 auto.press_mouse()
                 time.sleep(2)
@@ -517,7 +1486,9 @@ class DivergentUniverse:
                 auto.press_key("w", 2)
                 self.process_battle_stage_finish()
             elif route == "event":
-                self.process_event_stage()
+                self.process_event_stage(last_progress=last_progress)
+            elif route == "forge":
+                self.search_korean_forge_exit(cfg.get_game_hotkey("hotkey_interact", "f"))
             else:
                 if du.game_language(cfg) == "ko_KR":
                     raise RuntimeError(f"자동 이동을 지원하지 않는 구역입니다 ({station_id}).")
@@ -553,6 +1524,8 @@ class DivergentUniverse:
             # 避免区域相同 反复重进
             self.current_stage = ""  # 重置当前关卡阶段
 
+        elif route == "forge" and du.game_language(cfg) == "ko_KR":
+            self.search_korean_forge_exit(cfg.get_game_hotkey("hotkey_interact", "f"))
         elif self.process_stage and route in ("battle", "event"):
             self.process_battle_stage_finish()
 
@@ -569,11 +1542,12 @@ class DivergentUniverse:
             max_retries=max_retries, retry_delay=0.5,
         )
 
-    def interact_prompt(self, key, *, compact=False):
+    def interact_prompt(self, key, *, compact=False, threshold=0.90):
         if du.game_language(cfg) == "ko_KR" and key == "f":
             return auto.find_element(
-                "./assets/images/screen/divergent_universe/ko_interact_f.png", "image", 0.90,
-                crop=du.n150_area(550, 370, 85, 100), scale_range=(0.8, 1.45),
+                "./assets/images/screen/divergent_universe/ko_interact_f.png", "image", threshold,
+                crop=du.area_in_viewport(du.n150_area(550, 370, 85, 100), du.korean_viewport(auto.screenshot)),
+                scale_range=(0.8, 1.45), take_screenshot=False,
             )
         return find_interact_prompt(auto, key, compact=compact)
 
@@ -636,13 +1610,288 @@ class DivergentUniverse:
 
             return current, total, plane, station
 
+    def find_korean_viewport_element(self, target, find_type, threshold=None, *, capture=False, **kwargs):
+        """Run detection inside the centered 4:3 game image in a portrait client."""
+        from PIL import Image
+
+        if capture:
+            auto.take_screenshot()
+        original_image = auto.screenshot
+        original_pos = auto.screenshot_pos
+        viewport = du.korean_viewport(original_image)
+        if viewport == (0, 0, 1, 1):
+            return auto.find_element(target, find_type, threshold, take_screenshot=False, **kwargs)
+        width, height = original_image.size
+        top = round(viewport[1] * height)
+        bottom = round((viewport[1] + viewport[3]) * height)
+        try:
+            auto.screenshot = original_image.crop((0, top, width, bottom))
+            if original_pos:
+                auto.screenshot_pos = (original_pos[0], original_pos[1] + top,
+                                       width, bottom - top)
+            return auto.find_element(target, find_type, threshold, take_screenshot=False, **kwargs)
+        finally:
+            auto.screenshot = original_image
+            auto.screenshot_pos = original_pos
+
     def detect_events(self):
         """使用YOLO检测所有事件目标。"""
-        return auto.find_element(
-            target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "event"},
-            find_type="yolo_with_multiple_targets",
-            threshold=0.2
+        self._korean_question_marker_active = False
+        self._korean_question_marker_navigation = False
+        self._korean_last_door_candidate = None
+        # A color-only marker that rejected F and never opened an event is a
+        # room decoration. Keep it ignored across save/re-enter retries for
+        # this same stage, otherwise every recovery walks back to it again.
+        self._korean_ignored_question_marker = (
+            getattr(self, "_korean_ignored_question_marker_stage", None)
+            == self.current_stage
         )
+        target = {"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"]}
+        korean = du.game_language(cfg) == "ko_KR"
+        if korean:
+            # Event searches can issue many movements without returning to the main loop.
+            # Capture each time so detection never reuses the frame from the previous heading.
+            auto.take_screenshot()
+        detector = self.find_korean_viewport_element if korean else auto.find_element
+        station_text = self.current_stage.rsplit("|", 1)[-1] if self.current_stage else None
+        current_station = (
+            station_text if station_text in du.STATION_BY_ID
+            else du.legacy_station_id(station_text) if station_text else None
+        )
+        # Boss rooms resolve their own enemy and resurrection-device objectives.
+        # Searching generic question marks here repeatedly walks to workbenches
+        # and other decorations while the boss target remains untouched.
+        scan_question_targets = du.stage_route(current_station) == "event"
+        if korean and scan_question_targets:
+            frame = self.korean_frame(
+                capture=False,
+                areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_EVENT_LABEL,
+                       du.KOREAN_UNKNOWN_EVENT_MARKER),
+            )
+            marker_boxes = frame.unknown_event_boxes()
+            if marker_boxes:
+                self._korean_question_marker_navigation = True
+                marker = marker_boxes[0]
+                view = du.korean_viewport(auto.screenshot)
+                self._korean_question_marker_area_ratio = self.calculate_area(marker[0], marker[2]) / max(
+                    1, auto.screenshot.size[0] * auto.screenshot.size[1] * view[2] * view[3],
+                )
+                self._korean_last_door_candidate = None
+                targets = [auto.calculate_text_position(box, relative=False) for box in marker_boxes]
+                log.info(f"OCR로 ??? 사건 표식을 발견해 접근 목표로 등록합니다: {targets}")
+                return targets
+            marker = None
+            if not getattr(self, "_korean_ignored_question_marker", False):
+                marker = du.korean_question_marker(auto.screenshot, du.korean_viewport(auto.screenshot))
+            if marker:
+                self._korean_question_marker_navigation = True
+                view = du.korean_viewport(auto.screenshot)
+                self._korean_question_marker_area_ratio = self.calculate_area(*marker) / max(
+                    1, auto.screenshot.size[0] * auto.screenshot.size[1] * view[2] * view[3],
+                )
+                screenshot_pos = getattr(auto, "screenshot_pos", None)
+                scale = auto.screenshot_scale_factor or 1
+                offset_x, offset_y = (screenshot_pos[:2]
+                                      if isinstance(screenshot_pos, (tuple, list)) else (0, 0))
+                marker = (
+                    (round(marker[0][0] / scale) + offset_x, round(marker[0][1] / scale) + offset_y),
+                    (round(marker[1][0] / scale) + offset_x, round(marker[1][1] / scale) + offset_y),
+                )
+                key = cfg.get_game_hotkey("hotkey_interact", "f")
+                if frame.world_event_prompt(key):
+                    self._korean_question_marker_active = True
+                    self._korean_last_door_candidate = None
+                    log.info(f"상호작용 문구가 함께 보이는 물음표 표식을 사건 후보로 확인합니다: {marker}")
+                    return [marker]
+                self._korean_last_door_candidate = None
+                log.info("물음표 표식을 접근 목표로 등록합니다. 가까이에서 상호작용 안내가 확인되기 전에는 F를 누르지 않습니다.")
+                return [marker]
+        events = detector({**target, "target_class": "event"}, "yolo_with_multiple_targets", 0.2)
+        if not korean:
+            return events
+
+        width, height = (size / auto.screenshot_scale_factor for size in auto.screenshot.size)
+        viewport = du.korean_viewport(auto.screenshot)
+        view_left, view_top, view_width, view_height = du.area_in_viewport((0, 0, 1, 1), viewport)
+        view_width *= width
+        screenshot_pos = getattr(auto, "screenshot_pos", None)
+        screenshot_origin_y = screenshot_pos[1] if isinstance(screenshot_pos, (tuple, list)) else 0
+        view_top = screenshot_origin_y + view_top * height
+        view_height *= height
+        view_bottom = view_top + view_height
+
+        def card_box(box):
+            left, top = box[0]
+            right, bottom = box[1]
+            box_width, box_height = right - left, bottom - top
+            # A card clipped to only a few pixels at the viewport edge is not
+            # a stable navigation target. The previous width/height ratio
+            # admitted a 12px-wide sliver, then camera alignment lost it and
+            # restarted the same search loop indefinitely.
+            edge_sliver = (
+                box_width <= 0.02 * view_width
+                and (left <= view_left + 0.01 * view_width
+                     or right >= view_left + 0.99 * view_width)
+            )
+            if edge_sliver:
+                return False
+            return (0.035 * view_height <= box_height <= 0.75 * view_height
+                    and 0.12 * box_height <= box_width <= 0.90 * box_height
+                    and box_width <= 0.38 * view_width
+                    and bottom < view_top + 0.82 * view_height)
+
+        cards = [event for event in events or () if card_box(event)]
+        if cards:
+            viewport = du.korean_viewport(auto.screenshot)
+            viewport_area = auto.screenshot.size[0] * auto.screenshot.size[1] * viewport[2] * viewport[3]
+            self._korean_event_card_area_ratio = max(
+                (self.calculate_area(*card) for card in cards), default=0,
+            ) / max(1, viewport_area)
+            log.debug(f"사건 카드 검출 좌표 {cards}")
+            return cards
+        if events:
+            log.debug(f"카드 형태와 맞지 않는 검출 무시 {events}")
+
+        # Side views often lower event confidence, and the door itself can be out of frame.
+        # Recheck at a bounded lower threshold; use door proximity only when a door was seen.
+        door = detector({**target, "target_class": "door"}, "yolo", 0.30)
+        if door:
+            self._korean_last_door_candidate = door
+        weak_events = detector({**target, "target_class": "event"}, "yolo_with_multiple_targets", 0.12)
+        if door:
+            door_x = (door[0][0] + door[1][0]) / 2
+            door_y = (door[0][1] + door[1][1]) / 2
+            cards = [event for event in weak_events or () if card_box(event)
+                     and 0.025 * width <= abs((event[0][0] + event[1][0]) / 2 - door_x) <= 0.30 * width
+                     and abs((event[0][1] + event[1][1]) / 2 - door_y) <= 0.16 * height]
+        else:
+            cards = [event for event in weak_events or () if card_box(event)]
+        if cards:
+            viewport = du.korean_viewport(auto.screenshot)
+            viewport_area = auto.screenshot.size[0] * auto.screenshot.size[1] * viewport[2] * viewport[3]
+            self._korean_event_card_area_ratio = max(
+                (self.calculate_area(*card) for card in cards), default=0,
+            ) / max(1, viewport_area)
+            self._korean_last_door_candidate = None
+            log.info(f"출구 주변에서 측면 사건 카드 위치 재확인 {cards}")
+            return cards
+
+        return []
+
+    def follow_korean_door_candidate(self):
+        """Consume a door detected during event search before the camera moves away."""
+        candidate = getattr(self, "_korean_last_door_candidate", None)
+        self._korean_last_door_candidate = None
+        if not candidate or time.monotonic() < getattr(self, "_korean_event_door_retry_at", 0.0):
+            return False, False
+        station_text = self.current_stage.rsplit("|", 1)[-1] if self.current_stage else None
+        current_station = (
+            station_text if station_text in du.STATION_BY_ID
+            else du.legacy_station_id(station_text) if station_text else None
+        )
+        if current_station == "boss":
+            frame = self.korean_frame(
+                capture=False, areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_EVENT_PROGRESS),
+            )
+            progress = frame.world_event_progress()
+            pending = (isinstance(progress, (tuple, list)) and len(progress) == 2
+                       and progress[0] < progress[1])
+            if pending:
+                progress_key = tuple(progress)
+                if progress_key != getattr(self, "_korean_boss_exit_objective_progress", None):
+                    self._korean_boss_exit_objective_progress = progress_key
+                    self._korean_door_locked = False
+                    self._korean_event_door_retry_at = 0.0
+                if getattr(self, "_korean_door_locked", False):
+                    log.info(f"이미 잠금 확인된 출구와 목표 진도 {progress}가 그대로라 같은 문 후보를 건너뜁니다.")
+                    return False, False
+                log.info(f"보스 구역 사건/전투 진도 {progress}: 출구 후보가 열려 있는지 먼저 확인합니다.")
+        log.info(f"사건 탐색 중 감지된 문 목표를 즉시 추적합니다: {candidate}")
+        completed = self.process_random_door(initial_result=candidate)
+        if getattr(self, "_korean_door_locked", False):
+            # The same blocked exit can remain in view while a room objective
+            # is pending. Give event/objective search one camera sweep before
+            # retrying that already-confirmed locked candidate.
+            self._korean_event_door_retry_at = time.monotonic() + 20.0
+            log.info("잠긴 출구를 이동 목표에서 제외하고 남은 사건을 찾습니다.")
+            return False, False
+        return True, completed
+
+    def current_korean_objective_progress(self, fallback=None):
+        """Prefer the live room counter over a potentially stale caller snapshot."""
+        frame = self.korean_frame(capture=False, areas=(du.KOREAN_WORLD_EVENT_PROGRESS,))
+        progress = frame.world_event_progress()
+        if isinstance(progress, (tuple, list)) and len(progress) == 2:
+            return tuple(progress)
+        return fallback
+
+    def route_around_korean_boundary(self, *, preferred_side=None):
+        """Move laterally until a red laser boundary leaves the forward view."""
+        if not du.korean_boundary_ahead(auto.screenshot):
+            return True
+        attempts = getattr(self, "_korean_boundary_detours", 0)
+        # A red boundary that survives several short detours is not a useful
+        # pathfinding signal. Bound the total time spent on this obstacle so
+        # stage-level recovery can ESC, leave, and resume the saved run.
+        if attempts >= 4:
+            raise KoreanNavigationStalled("붉은 레이저 경계의 양쪽 우회로를 확인하지 못했습니다.")
+        if preferred_side in ("a", "d"):
+            self._korean_boundary_preferred_side = preferred_side
+        preferred = getattr(self, "_korean_boundary_preferred_side", "a")
+        # Recovery owns side changes. Do not invert the chosen side again
+        # based on attempt parity, or every retry can cancel the recovery flip.
+        side = preferred
+        self._korean_boundary_detours = attempts + 1
+        max_steps = 16
+        log.info(f"붉은 레이저 경계가 전방을 막아 {side} 방향으로 끝을 찾습니다 ({attempts + 1}/4, 최대 {max_steps}걸음).")
+        clear_frames = 0
+        for step in range(max_steps):
+            self.check_korean_navigation_watchdog()
+            if auto.press_key(side, 0.45) is False:
+                raise RuntimeError("레이저 경계를 우회하는 옆 이동을 보내지 못했습니다.")
+            auto.take_screenshot()
+            if du.korean_boundary_ahead(auto.screenshot):
+                clear_frames = 0
+                continue
+            clear_frames += 1
+            if clear_frames < 2:
+                continue
+            if auto.press_key("w", 2.5) is False:
+                raise RuntimeError("경계 바깥으로 나온 뒤 전진 입력을 보내지 못했습니다.")
+            auto.take_screenshot()
+            if du.korean_boundary_ahead(auto.screenshot):
+                clear_frames = 0
+                log.info(f"{side} 방향 이동 뒤 전진 경로에서 레이저를 다시 확인해 우회를 계속합니다 ({step + 1}/{max_steps}).")
+                continue
+            time.sleep(0.12)
+            auto.take_screenshot()
+            if du.korean_boundary_ahead(auto.screenshot):
+                clear_frames = 0
+                log.info(f"{side} 방향 전진 뒤 재확인에서 레이저가 다시 보여 우회를 계속합니다 ({step + 1}/{max_steps}).")
+                continue
+            self._korean_boundary_detours = 0
+            self._korean_boundary_preferred_side = side
+            self._korean_boundary_route_cleared_at = time.monotonic()
+            log.info(f"{side} 방향으로 이동한 뒤 전진 경로에서도 레이저가 사라진 것을 확인했습니다 ({step + 1}/{max_steps}).")
+            return True
+        log.info(f"{side} 방향 {max_steps}걸음 뒤에도 레이저 경계가 보여 반대편을 확인합니다.")
+        return False
+
+    def route_around_korean_boundary_both_sides(self, *, preferred_side=None):
+        preferred = preferred_side or getattr(self, "_korean_boundary_preferred_side", "a")
+        if self.route_around_korean_boundary(preferred_side=preferred):
+            return True
+        other = "d" if preferred == "a" else "a"
+        log.info(f"{preferred.upper()} 우회가 막혀 반대쪽 {other.upper()} 통로도 확인합니다.")
+        return self.route_around_korean_boundary(preferred_side=other)
+
+    @staticmethod
+    def korean_camera_alignment_delta(offset):
+        """Use a visible screen offset to make a bounded, useful camera correction."""
+        if not offset:
+            return 0
+        amount = min(100, max(16, abs(int(offset)) // 4))
+        return amount if offset > 0 else -amount
 
     def find_closest_event(self, events, screen_center_x):
         """从事件列表中找到距离屏幕中心最近的事件。"""
@@ -667,11 +1916,25 @@ class DivergentUniverse:
     def open_korean_world_event(self, frame, stage):
         key = cfg.get_game_hotkey("hotkey_interact", "f")
         prompt = frame.world_event_prompt(key)
+        if stage is None and self.current_stage:
+            progress_text = self.current_stage.split("|", 1)[0]
+            try:
+                expected_progress = tuple(map(int, progress_text.split("/")))
+            except ValueError:
+                expected_progress = None
+            if expected_progress:
+                stage = frame.stage(expected_progress=expected_progress)
+        current_station = du.legacy_station_id(self.current_stage.rsplit("|", 1)[-1]) if self.current_stage else None
+        current_route = du.stage_route(stage.station) if stage else (du.stage_route(current_station) if current_station else None)
+        verified_nearby = time.monotonic() - getattr(self, "_korean_verified_event_prompt", 0) <= 2.0
+        if not prompt and verified_nearby:
+            prompt = "key"
         if not prompt:
             return False
+        self._korean_verified_event_prompt = 0
         # A distinct prompt in a verified event station is sufficient. If the
         # stage line is missing, require the interaction key beside the label.
-        if prompt != "key" and (not stage or du.stage_route(stage.station) != "event"):
+        if prompt != "key" and current_route not in ("event", "forge"):
             crop = du.n150_area(495, 333, 164, 180)
             if key.lower() == "f":
                 key_visible = auto.find_element(
@@ -687,18 +1950,201 @@ class DivergentUniverse:
         if attempts and now - last_pressed < 1.5:
             return True
         if attempts >= 2:
-            raise RuntimeError("사건 안내가 그대로입니다. 상호작용 키를 두 번 눌렀지만 사건이 열리지 않았습니다.")
+            raise KoreanNavigationStalled("사건 안내가 그대로입니다. 상호작용 키를 두 번 눌렀지만 사건이 열리지 않았습니다.")
         if auto.press_key(key) is False:
             raise RuntimeError("사건 상호작용 키를 보내지 못했습니다.")
         self._korean_world_event = attempts + 1, now
         log.info(f"사건 안내 확인. 상호작용 키 입력 ({attempts + 1}/2)")
         return True
 
-    def process_event_stage(self):
-        korean = du.game_language(cfg) == "ko_KR"
-        stable_mode = get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
+    def nearby_korean_event(self, key, *, known_event_target=False):
+        # OCR starts to the right of the prompt icon, which can be read as part of "사건".
+        # Require a clear F match in general; for a close, visually confirmed
+        # question marker in an event room, the icon can be dimmer than OCR's
+        # usual threshold and the target plus stage provide independent guards.
+        current_station = du.legacy_station_id(self.current_stage.rsplit("|", 1)[-1]) if self.current_stage else None
+        current_route = du.stage_route(current_station) if current_station else None
+        forge_target = current_station == "forge"
+        event_route = current_route == "event"
+        objective_route = event_route or (
+            current_station == "boss"
+            and getattr(self, "_korean_boss_objective_incomplete", False)
+        )
+        # Event rooms can show a dim F icon before YOLO locks onto the card;
+        # the Korean world-event OCR label still gates interaction when the target is unknown.
+        close_question_marker = False
+        if (known_event_target and objective_route
+                and getattr(self, "_korean_question_marker_navigation", False)
+                and hasattr(auto.screenshot, "size")):
+            marker = du.korean_question_marker(auto.screenshot, du.korean_viewport(auto.screenshot))
+            if marker:
+                image_width, image_height = auto.screenshot.size
+                viewport = du.korean_viewport(auto.screenshot)
+                marker_area = self.calculate_area(*marker)
+                viewport_area = image_width * image_height * viewport[2] * viewport[3]
+                close_question_marker = marker_area >= 0.04 * viewport_area
+            else:
+                close_question_marker = getattr(self, "_korean_question_marker_area_ratio", 0) >= 0.04
+        # Boss rooms contain optional objective/event cards too. The stage HUD
+        # remains "boss" while those cards are active, so event_route alone
+        # incorrectly kept the dim F prompt at the distant-target threshold.
+        close_event_card = (known_event_target and current_route in ("event", "battle")
+                            and getattr(self, "_korean_event_card_area_ratio", 0) >= 0.025)
+        threshold = 0.55 if forge_target or close_question_marker or close_event_card else 0.75
+        if not self.interact_prompt(key, compact=True, threshold=threshold):
+            return None
+        areas = (du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_EVENT_LABEL)
+        if forge_target or objective_route:
+            areas += (du.KOREAN_UNKNOWN_EVENT_MARKER,)
+        frame = self.korean_frame(areas=areas)
+        if frame.world_event_prompt(key):
+            self._korean_verified_event_prompt = time.monotonic()
+            return frame
+        try:
+            interactable_rows = list(frame.world_interactable_rows())
+        except TypeError:
+            interactable_rows = []
+        visible_workbench = any(
+            "창조물작업대" in du.compact(text).replace(" ", "")
+            for _, (text, confidence) in interactable_rows
+            if confidence >= du.MIN_CONFIDENCE
+        )
+        if visible_workbench:
+            log.info("F 안내가 창조물 작업대에서 나온 것을 확인해 사건 목표로 상호작용하지 않습니다.")
+            return None
+        frame_stage = frame.stage()
+        frame_route = du.stage_route(frame_stage.station) if frame_stage else None
+        if (known_event_target and frame_route in ("event", "forge")) or (
+                close_question_marker and frame_route == "battle") or (
+                close_event_card and frame_route == "battle") or (
+                (forge_target or objective_route) and frame.unknown_event_marker()):
+            if objective_route and frame.unknown_event_marker():
+                self._korean_question_marker_active = True
+            if (known_event_target and not frame.world_event_prompt(key)
+                    and (close_question_marker or close_event_card)):
+                self._korean_weak_target_prompt = True
+            self._korean_verified_event_prompt = time.monotonic()
+            return frame
+        return None
+
+    def approach_korean_forge(self, key):
+        """Approach the forge exit without scanning or interacting with events."""
+        for _ in range(3):
+            door_candidate = self.detect_random_door(threshold=0.01)
+            if door_candidate:
+                self.process_random_door(initial_result=door_candidate)
+                return [], None
+            if du.korean_boundary_ahead(auto.screenshot):
+                self.route_around_korean_boundary()
+                continue
+            if auto.press_key("w", 0.35) is False:
+                raise RuntimeError("주조 구역 접근 이동을 보내지 못했습니다.")
+
+        door_candidate = self.detect_random_door(threshold=0.01)
+        if door_candidate:
+            self.process_random_door(initial_result=door_candidate)
+            return [], None
+        if du.korean_boundary_ahead(auto.screenshot):
+            self.route_around_korean_boundary()
+        return [], None
+
+    def search_korean_forge_exit(self, key):
+        """Sweep forge-room exits periodically without searching for event targets."""
+        now = time.monotonic()
+        if now >= getattr(self, "_korean_forge_next_exit_scan", 0):
+            self._korean_forge_next_exit_scan = now + 25
+            log.info("주조 구역에서 사건 카드보다 출구를 찾기 위해 360도 시야를 탐색합니다.")
+            if self.scan_korean_battle_exit():
+                log.info("주조 구역 360도 탐색에서 출구에 진입했습니다.")
+                return True
+        self.approach_korean_forge(key)
+        return False
+
+    def scan_korean_forge_target_side(self, key):
+        """Check the opposite camera view for the question marker without guessing an F press."""
         window = Screenshot.get_window(cfg.game_title_name)
-        win_x, _, width, _ = Screenshot.get_window_region(window)
+        turn_camera = getattr(auto.input_handler, "turn_camera", None)
+        if not window or not turn_camera or not turn_camera(window._hWnd, 640):
+            return [], None
+        frame = self.korean_frame(areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_EVENT_LABEL,
+                                         du.KOREAN_UNKNOWN_EVENT_MARKER))
+        if not frame.unknown_forge_marker():
+            return [], None
+        nearby = self.nearby_korean_event(key)
+        return ([], nearby) if nearby else ([], None)
+
+    def approach_korean_event_target(self, *, visual_marker=False):
+        """Walk toward a confirmed event prompt and sidestep when the target stops growing."""
+        if visual_marker and du.korean_boundary_ahead(auto.screenshot):
+            self.route_around_korean_boundary()
+            return
+        if auto.press_key("w", 0.65) is False:
+            raise RuntimeError("사건 목표 접근 이동을 보내지 못했습니다.")
+        self._korean_event_low_prompt_steps += 1
+
+        target = {"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"],
+                  "target_class": "event"}
+        if visual_marker:
+            auto.take_screenshot()
+            fresh_events = None
+        else:
+            fresh_events = self.find_korean_viewport_element(target, "yolo", 0.12, capture=True)
+        # Single-target YOLO returns one ((x1, y1), (x2, y2)) box; multi-target
+        # detection returns a list of boxes. Normalize both shapes before sizing.
+        if (isinstance(fresh_events, (tuple, list)) and len(fresh_events) == 2
+                and all(isinstance(point, (tuple, list)) and len(point) == 2
+                        and all(isinstance(coord, (int, float)) for coord in point)
+                        for point in fresh_events)):
+            fresh_events = [fresh_events]
+        current_area = max((self.calculate_area(*box) for box in fresh_events or ()), default=None)
+        if current_area is None:
+            marker = du.korean_question_marker(auto.screenshot, du.korean_viewport(auto.screenshot))
+            if marker:
+                current_area = self.calculate_area(*marker)
+            elif visual_marker or getattr(self, "_korean_question_marker_navigation", False):
+                viewport = du.korean_viewport(auto.screenshot)
+                width, height = auto.screenshot.size
+                current_area = (getattr(self, "_korean_question_marker_area_ratio", 0)
+                                * width * height * viewport[2] * viewport[3]) or None
+        previous_area = getattr(self, "_korean_event_approach_area", None)
+        if current_area is not None:
+            stalled = previous_area is not None and current_area < previous_area * 1.05
+            self._korean_event_approach_stalls = getattr(self, "_korean_event_approach_stalls", 0) + 1 if stalled else 0
+            self._korean_event_approach_area = current_area
+        elif previous_area is not None:
+            self._korean_event_approach_stalls = getattr(self, "_korean_event_approach_stalls", 0) + 1
+
+        if getattr(self, "_korean_event_approach_stalls", 0) >= 2:
+            detours = getattr(self, "_korean_event_approach_detours", 0)
+            side = "a" if detours % 2 == 0 else "d"
+            if visual_marker:
+                if current_area and current_area >= 0.07 * auto.screenshot.width * auto.screenshot.height:
+                    if not getattr(self, "_korean_marker_obstacle_checked", False):
+                        auto.press_mouse()
+                        self._korean_marker_obstacle_checked = True
+                        log.info("가까운 표식 앞에 부술 수 있는 장애물이 있는지 한 번 확인합니다.")
+                        time.sleep(0.35)
+                # Backing up first repeatedly returned to the same wall. Move
+                # around it, then advance; the next frame reacquires the marker.
+                moved = auto.press_key(side, 1.15) is not False and auto.press_key("w", 0.85) is not False
+            else:
+                moved = auto.press_key(side, 0.55) is not False and auto.press_key("w", 0.75) is not False
+            if not moved:
+                raise RuntimeError("사건 앞 장애물을 돌아 이동하지 못했습니다.")
+            self._korean_event_approach_detours = detours + 1
+            self._korean_event_approach_stalls = 0
+            self._korean_event_approach_area = None
+            log.info(f"사건 접근이 정체되어 {side} 방향으로 우회합니다.")
+        log.info(f"사건 접근 진행 ({self._korean_event_low_prompt_steps}/16), 목표 상자 면적={current_area}")
+
+    def process_event_stage(self, *, last_progress=None, objective_progress=None,
+                            station_override=None, skip_exit_candidates=False):
+        korean = du.game_language(cfg) == "ko_KR"
+        # Keep movement independent of capture and inference latency on Korean PC.
+        stable_mode = korean or get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode
+        window = Screenshot.get_window(cfg.game_title_name)
+        turn_camera = getattr(auto.input_handler, "turn_camera", None)
+        win_x, _, width, height = Screenshot.get_window_region(window)
         screen_center_x = win_x + width // 2
         tolerance = width // 12
         fine_tolerance = width // 15
@@ -706,14 +2152,216 @@ class DivergentUniverse:
 
         event_count = 0
         timeout_retries = 0
+        search_cycles = 0
+        color_candidate_rejected = False
+        self._korean_ignored_question_marker = False
+        self._korean_event_low_prompt_steps = 0
+        self._korean_event_approach_area = None
+        self._korean_event_approach_stalls = 0
+        self._korean_event_approach_detours = 0
+        self._korean_marker_obstacle_checked = False
+        self._korean_question_marker_area_ratio = 0
+        self._korean_event_card_area_ratio = 0
+        self._korean_weak_target_prompt = False
+        self._korean_door_probe_view = 0
+        self._korean_events_complete = False
+        self._korean_boundary_detours = 0
+        self._korean_boundary_preferred_side = "a"
+        incomplete_boss_objective = False
+        if korean:
+            station_text = self.current_stage.rsplit("|", 1)[-1] if self.current_stage else None
+            current_station = station_override or (
+                station_text if station_text in du.STATION_BY_ID
+                else du.legacy_station_id(station_text) if station_text else None
+            )
+            if current_station == "boss":
+                # The battle approach may have already completed an objective
+                # before handing control here. Prefer the live HUD over the
+                # caller's snapshot so locked-exit suppression follows the
+                # current 1/3, 2/3, ... progress instead of stale progress.
+                progress = self.current_korean_objective_progress(objective_progress)
+                objective_progress = progress
+                incomplete_boss_objective = (
+                    isinstance(progress, (tuple, list)) and len(progress) == 2
+                    and progress[0] < progress[1]
+                )
+                self._korean_boss_objective_incomplete = incomplete_boss_objective
+                if incomplete_boss_objective:
+                    progress_key = tuple(progress)
+                    if progress_key != getattr(self, "_korean_boss_exit_objective_progress", None):
+                        self._korean_boss_exit_objective_progress = progress_key
+                        self._korean_door_locked = False
+                        self._korean_event_door_retry_at = 0.0
+        def find_korean_event_exit_candidate():
+            if korean and skip_exit_candidates:
+                log.info("walk 구역에서 이미 실패한 출구는 건너뛰고 남은 사건 표식만 찾습니다.")
+                return False, False
+            if korean and incomplete_boss_objective:
+                if getattr(self, "_korean_door_locked", False):
+                    log.info(f"잠금 확인된 출구는 목표 진도 {objective_progress}가 바뀔 때까지 재탐색하지 않습니다.")
+                    return False, False
+                log.info("보스 목표가 남아 있어도 빛나는 출구 후보를 먼저 확인하고, 잠긴 경우에만 목표 탐색을 계속합니다.")
+            return self.follow_korean_door_candidate()
+
+        def try_korean_event_exit():
+            if korean and skip_exit_candidates:
+                return False
+            if korean and incomplete_boss_objective:
+                if getattr(self, "_korean_door_locked", False):
+                    return False
+                log.info("보스 목표가 남아 있어도 빛나는 출구의 F 안내와 진입 가능 여부를 먼저 확인합니다.")
+            return self.process_random_door()
+
+        if korean:
+            # The 0/3 counter is not authoritative for a boss-room exit (it
+            # can be an optional shop/map counter). Begin exit probing open;
+            # only a failed interaction prompt may mark this door as locked.
+            self._korean_door_locked = not (
+                current_station == "boss" and incomplete_boss_objective
+            )
+            if not self._korean_door_locked:
+                self._korean_event_door_retry_at = 0.0
 
         while event_count < 5:
+            if korean:
+                self.check_korean_navigation_watchdog()
+                if self.korean_frame().is_route_selection():
+                    log.info("다음 행선지 선택 화면이 열려 사건 탐색을 반환합니다.")
+                    return
+            if (korean and last_progress is not None
+                    and time.monotonic() - last_progress >= KOREAN_NAVIGATION_TIMEOUT):
+                raise KoreanNavigationStalled("12분 동안 같은 사건 구역의 진도를 확인하지 못했습니다.")
             log.info(f"事件处理第 {event_count + 1}/5 轮（超时重试 {timeout_retries}/3）")
 
             # 检测所有事件
-            time.sleep(4)
-            events = self.detect_events()
-            if not events:
+            time.sleep(1 if korean else 4)
+            nearby_event = self.nearby_korean_event(interact_key) if korean else None
+            events = [] if nearby_event else self.detect_events()
+            if korean and not events and not nearby_event:
+                door_found, door_completed = find_korean_event_exit_candidate()
+                if door_completed:
+                    return
+                if door_found:
+                    # Keep the camera on a door just seen; the next loop rechecks
+                    # its label/prompt before considering any other heading.
+                    continue
+                # Captured probe frames showed 320px was only a small pan. Use a
+                # larger turn candidate and retain probe images to verify the view.
+                if window and turn_camera:
+                    focus_recovered = False
+                    current_screenshot = getattr(auto, "screenshot", None)
+                    probe_before = (current_screenshot.copy()
+                                    if search_cycles == 0 and callable(getattr(current_screenshot, "copy", None))
+                                    else None)
+                    probe_prefix = None
+                    door_focus = False
+                    for heading in range(4):
+                        if korean:
+                            self.check_korean_navigation_watchdog()
+                        turned = turn_camera(window._hWnd, 1280)
+                        if not turned and not focus_recovered:
+                            focus_recovered = True
+                            from module.game import get_game_controller
+                            turned = (get_game_controller().switch_to_game()
+                                      and turn_camera(window._hWnd, 1280))
+                        if not turned:
+                            log.info("게임 창을 전면으로 되돌리지 못해 사건 카메라 탐색을 중단합니다.")
+                            break
+                        log.info(f"빠른 전방위 카메라 수색 {heading + 1}/4")
+                        time.sleep(0.05)
+                        events = self.detect_events()
+                        current_screenshot = getattr(auto, "screenshot", None)
+                        if search_cycles == 0 and callable(getattr(current_screenshot, "save", None)):
+                            try:
+                                from datetime import datetime
+                                from pathlib import Path
+                                from utils import paths
+
+                                probe_dir = Path(paths.error_screenshots_dir())
+                                probe_dir.mkdir(parents=True, exist_ok=True)
+                                if probe_prefix is None:
+                                    probe_prefix = datetime.now().strftime("camera_probe_%Y%m%d_%H%M%S_%f")
+                                    if probe_before is not None:
+                                        probe_before.save(probe_dir / f"{probe_prefix}_before.png")
+                                current_screenshot.save(probe_dir / f"{probe_prefix}_turn{heading + 1}.png")
+                            except OSError:
+                                log.debug("카메라 회전 검증 스크린샷 저장 실패", exc_info=True)
+                        if not events:
+                            door_found, door_completed = find_korean_event_exit_candidate()
+                            if door_completed:
+                                return
+                            if door_found:
+                                door_focus = True
+                                break
+                            nearby_event = self.nearby_korean_event(interact_key)
+                        if events or nearby_event:
+                            break
+                    if door_focus:
+                        continue
+                if not events and not nearby_event:
+                    if (time.monotonic() >= getattr(self, "_korean_event_door_retry_at", 0.0)
+                            and try_korean_event_exit()):
+                        return
+                    nearby_event = self.nearby_korean_event(interact_key)
+                    if not nearby_event:
+                        search_cycles += 1
+                        if search_cycles <= 3:
+                            tilt_camera = getattr(auto.input_handler, "tilt_camera", None)
+                            if window and tilt_camera:
+                                # Sample below the original view, then above it.
+                                # A horizontal sweep alone can miss the whole street.
+                                pitch = {1: 240, 2: -480, 3: 240}[search_cycles]
+                                if tilt_camera(window._hWnd, pitch):
+                                    self._korean_door_probe_view = search_cycles
+                                    log.info(f"다음 수색에서 카메라 높이도 바꿉니다 ({pitch:+d}).")
+                                    time.sleep(0.15)
+                            escape_routes = self.korean_event_escape_routes(
+                                defer_forward=incomplete_boss_objective,
+                                retry=max(
+                                    getattr(self, "_korean_recovery_attempts", {}).get(
+                                        self.current_stage, 0,
+                                    ),
+                                    self.load_korean_retry_attempt(
+                                        objective_progress, current_station,
+                                    ) if incomplete_boss_objective else 0,
+                                ),
+                            )
+                            route = escape_routes[search_cycles - 1]
+                            log.info(f"빠른 카메라 탐색에서 사건 미발견 ({search_cycles}/3). 막힌 벽에서 다른 방향으로 크게 이탈합니다: {route}")
+                            target_found = False
+                            for key, duration in route:
+                                remaining = duration
+                                while remaining > 0:
+                                    if korean:
+                                        self.check_korean_navigation_watchdog()
+                                    pulse = min(0.45, remaining)
+                                    if auto.press_key(key, pulse) is False:
+                                        raise RuntimeError("벽에서 빠져나오기 위한 이동 입력을 보내지 못했습니다. 탐사 진도를 보존했습니다.")
+                                    remaining = max(0, remaining - pulse)
+                                    # Use only the fast detector after each short pulse.
+                                    # Full OCR is reserved for a positive door candidate,
+                                    # so character movement does not pause for several seconds.
+                                    door = self.detect_random_door(threshold=0.30)
+                                    if door and not (
+                                            korean and (skip_exit_candidates
+                                            or (incomplete_boss_objective
+                                                and getattr(self, "_korean_door_locked", False)))):
+                                        log.info(f"우회 이동 중 문 후보를 감지했습니다: {door}")
+                                        if self.process_random_door(initial_result=door):
+                                            return
+                                    elif door:
+                                        log.debug("목표 진도가 바뀌기 전까지 이미 잠금 확인된 출구 후보를 건너뜁니다.")
+                                nearby_event = self.nearby_korean_event(interact_key)
+                                events = [] if nearby_event else self.detect_events()
+                                if nearby_event or events:
+                                    log.info("우회 이동 직후 사건 목표를 다시 확인해 경로 이동을 멈춥니다.")
+                                    target_found = True
+                                    break
+                            if target_found:
+                                continue
+                            continue
+                        raise KoreanNavigationStalled("사건 카드와 통과할 수 있는 어디로나 문을 찾지 못했습니다.")
+            if not events and not nearby_event:
                 log.info("未检测到任何事件，尝试向前移动后重试")
                 auto.press_key("w", 1)
                 events = self.detect_events()
@@ -726,22 +2374,36 @@ class DivergentUniverse:
                         self.process_stage = True
                         return
 
-            event_length = len(events)
-            log.info(f"检测到 {event_length} 个事件")
-
-            # 找到距离屏幕中心最近的事件
-            closest = self.find_closest_event(events, screen_center_x)
-            top_left, bottom_right = closest
-            event_center_x = (top_left[0] + bottom_right[0]) // 2
+            event_length = len(events or ())
+            if nearby_event:
+                log.info("카드 검출 없이 가까운 사건의 상호작용 안내를 확인했습니다.")
+            else:
+                log.info(f"检测到 {event_length} 个事件")
+                top_left, bottom_right = self.find_closest_event(events, screen_center_x)
+                event_center_x = (top_left[0] + bottom_right[0]) // 2
+            marker_approach = bool(events and getattr(self, "_korean_question_marker_navigation", False))
 
             # 左右移动，将事件对齐到屏幕中心
-            if abs(event_center_x - screen_center_x) > tolerance:
+            if marker_approach and not nearby_event and abs(event_center_x - screen_center_x) > tolerance:
+                if korean and window and turn_camera:
+                    delta = self.korean_camera_alignment_delta(event_center_x - screen_center_x)
+                    if turn_camera(window._hWnd, delta):
+                        time.sleep(0.15)
+                        auto.take_screenshot()
+                        log.info("방향 화살표를 한 번 정렬했습니다. 재탐지 실패로 목표를 버리지 않고 제한 접근을 계속합니다.")
+            elif not nearby_event and abs(event_center_x - screen_center_x) > tolerance:
                 key = "a" if event_center_x < screen_center_x else "d"
                 log.debug(f"事件在屏幕{'左边' if key == 'a' else '右边'}，正在调整位置")
                 if stable_mode:
                     start_time = time.monotonic()
                     while time.monotonic() - start_time < 10:
-                        auto.press_key(key, wait_time=0.15)
+                        if korean and window and turn_camera:
+                            # Recheck the target after each wider correction to avoid tiny pans.
+                            delta = self.korean_camera_alignment_delta(event_center_x - screen_center_x)
+                            if not turn_camera(window._hWnd, delta):
+                                break
+                        else:
+                            auto.press_key(key, wait_time=0.15)
                         events = self.detect_events()
                         if not events:
                             break
@@ -772,8 +2434,15 @@ class DivergentUniverse:
                                 break
                     finally:
                         auto.press_key_up(key)
-            else:
+            elif not nearby_event:
                 log.debug("事件已在屏幕中间")
+
+            if korean and not events and not nearby_event:
+                timeout_retries += 1
+                log.info("정렬 중 사건 카드가 시야에서 사라져 전진을 보류합니다.")
+                if timeout_retries >= 3:
+                    raise KoreanNavigationStalled("이동 중 사건 카드의 위치를 다시 확인하지 못했습니다.")
+                continue
 
             # 向事件走去，边走边检测交互键和事件位置
             event_interacted = False
@@ -787,19 +2456,38 @@ class DivergentUniverse:
             area_window_start_time = time.monotonic()
             area_window_start_value = None
             area_window_latest_value = None
+            area_window_detections = 0
             has_f_or_adjusted_in_window = False
+            marker_turns = 0
 
             try:
                 start_time = time.monotonic()
                 while time.monotonic() - start_time < timeout:
-                    if self.interact_prompt(interact_key, compact=True):
+                    if korean and not nearby_event:
+                        nearby_event = self.nearby_korean_event(
+                            interact_key, known_event_target=bool(events or marker_approach))
+                    if nearby_event or (not korean and self.interact_prompt(interact_key, compact=True)):
                         has_f_or_adjusted_in_window = True
                         log.debug("检测到交互键提示")
                         if not stable_mode:
                             auto.press_key_up("w")
                         if korean:
-                            frame = self.korean_frame()
-                            opened = self.open_korean_world_event(frame, frame.stage())
+                            frame = nearby_event
+                            nearby_event = None
+                            frame_stage = frame.stage()
+                            # A weak image-only F match can occur while the card is still far away.
+                            # Walk in short bounded steps until OCR confirms the prompt or the
+                            # card is close enough that the fallback interaction is justified.
+                            if (frame.world_event_prompt(interact_key) is None
+                                    and not getattr(self, "_korean_weak_target_prompt", False)
+                                    and frame_stage
+                                    and du.stage_route(frame_stage.station) == "event"
+                                    and self._korean_event_low_prompt_steps < 16):
+                                self.approach_korean_event_target()
+                                self._korean_verified_event_prompt = 0
+                                continue
+                            self._korean_event_low_prompt_steps = 0
+                            opened = self.open_korean_world_event(frame, frame_stage)
                         else:
                             opened = auto.find_element("事件", "text", crop=(1205 / 1920, 589 / 1080, 193 / 1920, 49 / 1080), include=True)
                             if opened:
@@ -808,17 +2496,45 @@ class DivergentUniverse:
                             time.sleep(2)
                             event_start_time = time.monotonic()
                             # for _ in range(100):
-                            event_timeout = 180 if korean else 30 * 60
-                            while time.monotonic() - event_start_time < event_timeout:  # 最多等待30分钟 应该不会有人战斗能打半小时吧
-                                if self.check_click_close() or self.check_title() or self.check_auto_battle():
-                                    if self.stage_finish:
-                                        return
-                                    time.sleep(2)
-                                elif self.stage_visible():
-                                    break
+                            weak_target_prompt = getattr(self, "_korean_weak_target_prompt", False)
+                            self._korean_weak_target_prompt = False
+                            event_timeout = (12 if weak_target_prompt else 180) if korean else 30 * 60
+                            event_screen_seen = False
+                            korean_stage_observations = 0
+                            while time.monotonic() - event_start_time < event_timeout:
+                                if korean:
+                                    frame = self.korean_frame()
+                                    if not event_screen_seen and frame.is_event():
+                                        event_screen_seen = True
+                                        log.info("상호작용 뒤 사건 화면 열림 확인")
+                                    handled = self.check_click_close(frame) or self.check_title(frame) or self.check_auto_battle()
+                                    on_stage = frame.stage()
                                 else:
-                                    time.sleep(2)
-                            event_interacted = True
+                                    handled = self.check_click_close() or self.check_title() or self.check_auto_battle()
+                                    on_stage = not handled and self.stage_visible()
+                                if handled and self.stage_finish:
+                                    return
+                                if not handled and on_stage:
+                                    if korean and event_screen_seen:
+                                        korean_stage_observations += 1
+                                        if korean_stage_observations < 3:
+                                            log.info(
+                                                "사건 대화가 열린 뒤 배경 HUD를 한 번 읽어, "
+                                                f"대화 종료 판정을 보류합니다 ({korean_stage_observations}/3)."
+                                            )
+                                            time.sleep(2)
+                                            continue
+                                    break
+                                if handled or (korean and frame.is_event()):
+                                    korean_stage_observations = 0
+                                time.sleep(2)
+                            event_interacted = not korean or event_screen_seen
+                            if not event_interacted:
+                                log.info("상호작용 입력 뒤 사건 화면을 확인하지 못했습니다.")
+                                if getattr(self, "_korean_question_marker_active", False):
+                                    self._korean_ignored_question_marker = True
+                                    self._korean_ignored_question_marker_stage = self.current_stage
+                                    log.info("상호작용되지 않은 물음표 장식은 이 구역에서 제외하고 다른 사건을 찾습니다.")
                             break
                         else:
                             if not stable_mode:
@@ -827,12 +2543,36 @@ class DivergentUniverse:
 
                     # 细微调整方向
                     events = self.detect_events()
+                    if korean and events and getattr(self, "_korean_question_marker_navigation", False):
+                        marker_approach = True
+                        if self._korean_event_low_prompt_steps >= 16:
+                            self._korean_ignored_question_marker = True
+                            self._korean_ignored_question_marker_stage = self.current_stage
+                            log.info("물음표 표식에서 제한 접근 후에도 안내가 없어 이 표식을 건너뛰고 다른 방향을 탐색합니다.")
+                            break
+                        left, right = self.find_closest_event(events, screen_center_x)
+                        offset = (left[0] + right[0]) // 2 - screen_center_x
+                        if abs(offset) > fine_tolerance and window and turn_camera:
+                            if marker_turns >= 10:
+                                log.info("사건 표식 중심을 잡지 못해 다른 위치에서 다시 확인합니다.")
+                                break
+                            marker_turns += 1
+                            delta = self.korean_camera_alignment_delta(offset)
+                            if not turn_camera(window._hWnd, delta):
+                                break
+                            time.sleep(0.15)
+                            continue
+                        marker_turns = 0
+                        self.approach_korean_event_target(visual_marker=True)
+                        has_f_or_adjusted_in_window = True
+                        continue
                     if events:
                         closest = self.find_closest_event(events, screen_center_x)
                         if closest:
                             top_left, bottom_right = closest
                             current_area = self.calculate_area(top_left, bottom_right)
                             area_window_latest_value = current_area
+                            area_window_detections += 1
                             if area_window_start_value is None:
                                 area_window_start_value = current_area
 
@@ -852,14 +2592,30 @@ class DivergentUniverse:
                                 if stable_mode:
                                     auto.press_key("w")
                     else:
+                        if korean:
+                            nearby_event = self.nearby_korean_event(
+                                interact_key, known_event_target=bool(marker_approach or events))
+                            if nearby_event:
+                                continue
+                            if marker_approach and self._korean_event_low_prompt_steps < 16:
+                                if du.korean_boundary_ahead(auto.screenshot):
+                                    log.info("사건 표식이 사라지고 구역 경계만 보여 시야를 다시 탐색합니다.")
+                                    break
+                                log.info("방향 화살표 재탐지가 끊겼지만 목표를 유지해 차단선 확인 후 짧게 접근합니다.")
+                                self.approach_korean_event_target(visual_marker=True)
+                                has_f_or_adjusted_in_window = True
+                                continue
+                            log.info("전진 중 사건 카드 검출이 끊겨 위치를 다시 확인합니다.")
+                            break
                         if timeout_retries > 1 and self.detect_random_door:
                             has_f_or_adjusted_in_window = True
                             # 可能将随意门识别成事件了，尝试一次直接找门
-                            if self.process_random_door():
+                            if try_korean_event_exit():
                                 log.info("中断事件处理，已检测到随意门并成功进入")
                                 return
 
-                    if time.monotonic() - area_window_start_time >= 2:
+                    enough_observations = not korean or area_window_detections >= 3
+                    if enough_observations and time.monotonic() - area_window_start_time >= 2:
                         area_growth_ok = (
                             area_window_start_value is not None
                             and area_window_latest_value is not None
@@ -892,6 +2648,7 @@ class DivergentUniverse:
 
                         area_window_start_time = time.monotonic()
                         area_window_start_value = area_window_latest_value
+                        area_window_detections = 0
                         has_f_or_adjusted_in_window = False
 
             finally:
@@ -902,9 +2659,11 @@ class DivergentUniverse:
                 # 事件交互后视角会变化，且不容易判断是否还有其他事件
                 # 重进关卡是最简单粗暴的解决办法，能大大提高稳定性
                 log.info("事件交互成功")
+                if korean:
+                    self._korean_world_event = (0, 0.0)
 
                 # 如果只有一个事件且检测到了随意门，尝试一下直接去找门
-                if event_length == 1:
+                if event_length <= 1:
                     time.sleep(2)  # 事件卡消失要一定时间
                     timeout = 40 if stable_mode else 10
                     if self.detect_random_door and self.process_random_door(timeout=timeout):
@@ -914,13 +2673,37 @@ class DivergentUniverse:
                 if self.stage_finish or self.process_re_enter():
                     return
                 event_count += 1
+                if korean and event_count >= 5:
+                    self._korean_events_complete = True
+                    self._korean_door_locked = False
+                    log.info("5번째 사건 처리를 마쳐 출구 추적을 허용합니다.")
                 timeout_retries = 0
             else:
                 timeout_retries += 1
                 if timeout_retries >= 3:
+                    if korean:
+                        raise KoreanNavigationStalled("사건 상호작용을 세 번 시도했지만 다음 화면을 확인하지 못했습니다.")
                     log.info("事件连续超时3次，尝试离开关卡")
                     self.process_leave()
                     return
+                if korean:
+                    log.info(f"사건 상호작용 미확인 ({timeout_retries}/3). 현재 구역에서 다시 탐색합니다.")
+                    if self.has_stage_changed():
+                        return
+                    if marker_approach:
+                        side = "d" if timeout_retries == 1 else "a"
+                        log.info(f"이전 접근 위치에서 벗어나 새 위치에서 사건을 수색합니다 ({side}).")
+                        if auto.press_key("s", 0.55) is False or auto.press_key(side, 1.0) is False:
+                            raise RuntimeError("사건 수색 위치를 바꾸지 못했습니다.")
+                        self._korean_event_approach_area = None
+                        self._korean_event_approach_stalls = 0
+                        if timeout_retries == 2 and not color_candidate_rejected:
+                            color_candidate_rejected = True
+                            self._korean_ignored_question_marker = True
+                            self._korean_ignored_question_marker_stage = self.current_stage
+                            timeout_retries = 0
+                            log.info("색상만으로 잡은 표식에서 사건이 열리지 않아 카드와 ??? 글자를 수색합니다.")
+                    continue
                 log.info(f"事件超时（第 {timeout_retries}/3 次），重新进入关卡重试")
 
                 if self.interact_prompt(interact_key) and self.loot_prompt():
@@ -946,11 +2729,828 @@ class DivergentUniverse:
                     return
 
         log.info("事件处理超过5轮，尝试离开关卡")
+        if korean:
+            raise KoreanNavigationStalled("사건 처리 뒤 통과할 수 있는 출구를 찾지 못했습니다.")
         self.process_leave()
 
-    def process_battle_stage(self):
+    def resume_korean_battle_pause(self):
+        # OCR commonly drops the visible space in this button label.
+        if not auto.find_element("전투계속하기", "text", max_retries=1, include=True):
+            return False
+        if not auto.click_element("전투계속하기", "text", max_retries=2, include=True):
+            raise RuntimeError("전투 일시정지 화면에서 전투 계속하기를 누르지 못했습니다.")
+        log.info("전투 일시정지 화면을 감지해 전투를 재개합니다.")
+        return True
+
+    def recover_korean_navigation(self, recovered_stages, reason, *, resume_exit=False, stage=None):
+        # Do not leave a live fight just because navigation recovery was
+        # requested. Combat time is excluded from the 15-minute stall timer.
+        combat, _ = du.korean_battle_controls(auto.screenshot)
+        if combat:
+            log.info("전투 중에는 구역 정체 복구를 보류하고 전투를 계속합니다.")
+            return
+        if not self.current_stage and stage:
+            station = du.STATION_BY_ID.get(stage.station, stage.station)
+            self.current_stage = f"{stage.current}/{stage.total}|第{stage.plane}位面|{station}"
+        stage = self.current_stage
+        stage_started_at = getattr(self, "_korean_navigation_stage_started_at", None)
+        elapsed = time.monotonic() - stage_started_at if stage_started_at is not None else None
+        confirmed_blockage = isinstance(reason, KoreanBoundaryBlocked) and stage not in recovered_stages
+        if not confirmed_blockage and elapsed is not None and elapsed < KOREAN_NAVIGATION_TIMEOUT:
+            remaining = int(KOREAN_NAVIGATION_TIMEOUT - elapsed)
+            log.info(
+                f"구역 체류 {int(elapsed)}초/{KOREAN_NAVIGATION_TIMEOUT}초: "
+                f"12분 전에는 저장 후 재진입하지 않고 출구 탐색을 계속합니다. (남은 {remaining}초)"
+            )
+            self._korean_boundary_detours = 0
+            preferred = getattr(self, "_korean_boundary_preferred_side", "a")
+            self._korean_boundary_preferred_side = "a" if preferred == "d" else "d"
+            return
+        frame = self.korean_frame()
+        wish_title = frame.find("title", "wish")
+        if isinstance(wish_title, tuple) and wish_title[:1] == ("wish",):
+            log.info("구역 복구 전에 대기 중인 기적 선택을 완료합니다.")
+            self.process_wish()
+            after = self.korean_frame()
+            still_wish = after.find("title", "wish")
+            if isinstance(still_wish, tuple) and still_wish[:1] == ("wish",):
+                raise RuntimeError("기적 선택 팝업을 닫지 못해 현재 탐사 상태를 보존하고 중지합니다.")
+            self._korean_navigation_stage_started_at = time.monotonic()
+            if self.current_stage:
+                self.save_korean_stage_timer(self.current_stage)
+            log.info("기적 선택을 완료해 같은 구역 진행을 갱신했습니다. 출구 탐색을 이어갑니다.")
+            return
+        attempts_by_stage = getattr(self, "_korean_recovery_attempts", None)
+        if attempts_by_stage is None:
+            attempts_by_stage = self._korean_recovery_attempts = {}
+        attempts = attempts_by_stage.get(stage, 0)
+        if stage:
+            try:
+                progress, _plane, station = stage.split("|", 2)
+                expected_progress = tuple(map(int, progress.split("/", 1)))
+                attempts = max(
+                    attempts,
+                    self.load_korean_retry_attempt(expected_progress, station),
+                )
+            except (ValueError, TypeError):
+                pass
+        if not stage or (attempts >= KOREAN_STAGE_MAX_RECOVERIES and not confirmed_blockage):
+            raise RuntimeError(f"{reason} 현재 탐사 진도를 보존하고 중지합니다.")
+        attempts_by_stage[stage] = attempts + 1
+        recovered_stages.add(stage)
+        if confirmed_blockage:
+            log.info("레이저 양쪽이 막힌 것을 확인해 저장 후 바로 재입장합니다.")
+        log.info(
+            f"{reason} 저장된 탐사에서 나갔다가 다시 들어갑니다 "
+            f"({stage}, {attempts + 1}번째)."
+        )
+        self._korean_navigation_leave_pending = True
+        try:
+            reloaded = self.reload_korean_stage()
+        finally:
+            self._korean_navigation_leave_pending = False
+        if reloaded == "workbench_closed":
+            self._korean_navigation_recovered_at = time.monotonic()
+            self._korean_navigation_stage_started_at = self._korean_navigation_recovered_at
+            attempts_by_stage[stage] = attempts
+            recovered_stages.discard(stage)
+            if stage:
+                try:
+                    progress, plane, station = stage.split("|", 2)
+                    current, total = progress.split("/", 1)
+                    self.save_korean_stage_timer(f"{current}/{total}|{plane}|{station}")
+                except ValueError:
+                    pass
+            self.current_stage = ""
+            self.process_stage = resume_exit
+            self.stage_finish = False
+            self._korean_door_attempts = (None, 0)
+            self._korean_world_event = (0, 0.0)
+            self._korean_verified_event_prompt = 0
+            self._korean_boundary_detours = 0
+            log.info("작업대 화면만 닫힌 것을 확인해 현재 4/13 구역을 유지하고 출구 탐색을 계속합니다.")
+            return
+        if reloaded == "battle_resumed":
+            self._korean_navigation_recovered_at = time.monotonic()
+            log.info("전투 일시정지 화면을 감지해 전투를 재개합니다. 저장 재진입은 하지 않습니다.")
+            return
+        if not reloaded:
+            raise RuntimeError("ESC 메뉴에서 저장 후 나가기 항목을 확인하지 못했습니다.")
+        self._korean_navigation_recovered_at = time.monotonic()
+        self._korean_navigation_stage_started_at = self._korean_navigation_recovered_at
+        if stage:
+            try:
+                progress, plane, station = stage.split("|", 2)
+                current, total = progress.split("/", 1)
+                self.save_korean_stage_timer(f"{current}/{total}|{plane}|{station}")
+                self.save_korean_retry_attempt(stage, attempts + 1)
+            except ValueError:
+                pass
+        self.current_stage = ""
+        self.process_stage = resume_exit
+        self.stage_finish = False
+        self._korean_door_attempts = (None, 0)
+        self._korean_world_event = (0, 0.0)
+        self._korean_verified_event_prompt = 0
+        self._korean_boundary_detours = 0
+        preferred = getattr(self, "_korean_boundary_preferred_side", "a")
+        self._korean_boundary_preferred_side = "a" if preferred == "d" else "d"
+        self._korean_forge_next_exit_scan = 0
+
+    def reload_korean_stage(self):
+        heading_area = du.n150_area(712, 16, 235, 27)
+        exit_area = du.n150_area(700, 651, 192, 41)
+        finish_area = du.n150_area(700, 696, 192, 41)
+        exits = None
+        confirmation_open = False
+        for attempt in range(3):
+            frame = self.korean_frame()
+            leave_buttons = frame.leave_confirmation_buttons()
+            if isinstance(leave_buttons, dict) and leave_buttons:
+                if not self.check_title(frame):
+                    return False
+                confirmation_open = True
+                break
+            # ESC must reach StarRail; after a failed automation run the helper
+            # window can still own focus while the game remains visible.
+            from module.game import get_game_controller
+            if not get_game_controller().switch_to_game(force=True):
+                log.info(f"게임 창 포커스를 다시 가져오지 못했습니다 ({attempt + 1}/3).")
+                continue
+            # Background input can report the game as usable without raising it.
+            # Recovery needs the actual menu visible before OCR can verify it.
+            if auto.press_key("esc", wait_time=0.55) is False:
+                continue
+            time.sleep(1.5)
+            frame = self.korean_frame(areas=(heading_area, exit_area, finish_area))
+            leave_buttons = frame.leave_confirmation_buttons()
+            if isinstance(leave_buttons, dict) and leave_buttons:
+                if not self.check_title(frame):
+                    return False
+                confirmation_open = True
+                break
+            headings = {du.compact(text) for _, (text, score) in frame.in_area(heading_area)
+                        if score >= du.MIN_CONFIDENCE}
+            finish = {du.compact(text) for _, (text, score) in frame.in_area(finish_area)
+                      if score >= du.MIN_CONFIDENCE}
+            exits = [box for box, (text, score) in frame.in_area(exit_area)
+                     if du.compact(text) == "나가기" and score >= du.MIN_CONFIDENCE]
+            if (len(exits) == 1 and "종료및결산" in finish
+                    and any("차분화우주" in title and "연산" in title for title in headings)):
+                break
+            if auto.find_element("전투계속하기", "text", max_retries=1, include=True):
+                if not auto.click_element("전투계속하기", "text", max_retries=2, include=True):
+                    return False
+                return "battle_resumed"
+            exits = None
+            log.info(f"저장 후 나가기 메뉴를 다시 확인합니다 ({attempt + 1}/3).")
+        if not confirmation_open and not exits:
+            return False
+        if not confirmation_open and not auto.click_element_with_pos(auto.calculate_text_position(exits[0], relative=False)):
+            return False
+        # Depending on where the lobby returns after leaving a run, the game
+        # can show its DU lobby or mode page directly. Waiting only for the
+        # overworld entrance misses those valid screens and used to terminate
+        # recovery even though the save was still present.
+        frame = None
+        deadline = time.monotonic() + 90
+        expected_stage, _started_at = self.load_korean_saved_stage() if confirmation_open else (None, None)
+        while time.monotonic() < deadline:
+            candidate = self.korean_frame()
+            if (confirmation_open and expected_stage
+                    and not (candidate.find("mode_page") or candidate.find("lobby_start")
+                            or candidate.find("world_entry"))):
+                observed_stage = candidate.stage(expected_progress=expected_stage.progress)
+                if observed_stage and observed_stage.progress == expected_stage.progress:
+                    log.info("퇴장 확인 뒤 로비 이동 없이 저장된 현재 구역 HUD가 돌아왔습니다.")
+                    return "workbench_closed"
+            if candidate.leave_confirmation_buttons():
+                self.check_title(candidate)
+                time.sleep(0.5)
+                continue
+            if candidate.find("mode_page") or candidate.find("lobby_start"):
+                frame = candidate
+                break
+            if candidate.find("world_entry", "open"):
+                frame = candidate
+                break
+            time.sleep(0.5)
+        if not frame:
+            raise RuntimeError("탐사에서 나온 뒤 차분화 우주 로비·모드 화면·입구를 확인하지 못했습니다.")
+        restored = self.continue_korean_saved_run(frame)
+        expected, expected_plane, station = self.current_stage.split("|", 2)
+        expected_station = station if station in du.STATION_BY_ID else du.legacy_station_id(station)
+        if (restored.station != expected_station
+                or (expected_plane.isdigit() and restored.plane != int(expected_plane))
+                or f"{restored.current}/{restored.total}" != expected):
+            raise RuntimeError("다시 입장한 화면에서 같은 탐사 구역을 확인하지 못했습니다.")
+        return True
+
+    @staticmethod
+    def korean_boss_marker_turn(marker_offset):
+        # Live screenshots showed a 95px camera turn moving the marker about
+        # half a screen; halve the previous scale to avoid crossing its center.
+        return round(marker_offset * 190)
+
+    @staticmethod
+    def korean_boss_marker_stagnation(previous_abs_offset, marker_offset, stagnant_turns):
+        """Count marker turns that fail to bring the marker closer to center."""
+        if previous_abs_offset is None:
+            return 0
+        return stagnant_turns + 1 if abs(marker_offset) >= previous_abs_offset - 0.035 else 0
+
+    def korean_resurrection_attempt_state(self, objective_progress, *, stage_key=None):
+        key = (stage_key if stage_key is not None else self.current_stage,
+               tuple(objective_progress))
+        if getattr(self, "_korean_resurrection_attempt_key", None) != key:
+            self._korean_resurrection_attempt_key = key
+            self._korean_resurrection_attempts = {"interactions": 0, "approaches": 0}
+        return self._korean_resurrection_attempts
+
+    @staticmethod
+    def korean_resurrection_device_search_allowed(attempts):
+        return attempts.get("approaches", 0) < 8
+
+    def process_korean_battle_approach(
+            self, window, turn_camera, *, station="boss", expected_station=None,
+            expected_progress=None):
+        # A fresh combat-navigation pass gets one bounded chance to approach a
+        # visible exit, even when an earlier pass probed the same stage.
+        self._korean_door_probed_stage = None
+        target_name = {"boss": "보스", "elite": "정예 적", "battle": "적"}[station]
+        camera_steps = 0
+        scans_since_move = 0
+        recovery_moves = 0
+        blocked_forward_probes = 0
+        wall_escape_attempts = 0
+        elite_pitch_adjusted = False
+        elite_position_changed = False
+        approach_steps = 0
+        blocked_steps = 0
+        detours = 0
+        before_approach = None
+        missed_after_attack = False
+        attacked = False
+        battle_objective_scans = 0
+        logged_truncated_boss_stage = False
+        logged_boss_hud_jitter = False
+        stage_verified = False
+        logged_stage_hud_dropout = False
+        aim_offsets = iter((320, -640, 320))
+        focus_recovered = False
+        marker_turns = 0
+        marker_stagnant_turns = 0
+        last_marker_abs_offset = None
+        ignore_stagnant_boss_marker = False
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
-        is_boss = self.current_stage.endswith("|首领")
+        objective_progress = None
+        incomplete_boss_objective = False
+        progress = self.current_stage.split("|", 1)[0]
+        expected_progress = expected_progress or (tuple(map(int, progress.split("/"))) if progress else None)
+        expected_station = expected_station or station
+
+        def turn(delta=0):
+            nonlocal focus_recovered
+            if turn_camera(window._hWnd, delta):
+                return True
+            if focus_recovered:
+                return False
+            from module.game import get_game_controller
+
+            focus_recovered = True
+            log.info(f"게임 창을 전면으로 되돌린 뒤 {target_name} 탐색을 이어갑니다.")
+            return get_game_controller().switch_to_game() and turn_camera(window._hWnd, delta)
+
+        # Event/objective fallback must run well before the 15-minute room
+        # watchdog. On the CPU OCR fallback a full 18-view sweep can outlast
+        # the watchdog, causing every saved retry to restart the same partial
+        # boss scan before it ever reaches objective handling.
+        scan_delta = 320 if station == "elite" else 640
+        camera_scan_limit = 16 if station == "elite" else 8
+        for _ in range(72):
+            self.check_korean_navigation_watchdog()
+            auto.take_screenshot()
+            combat, auto_state = du.korean_battle_controls(auto.screenshot)
+            if combat and auto_state is not None:
+                self.process_stage = True
+                log.info(f"{target_name} 전투 진입 확인")
+                return
+            frame = self.korean_frame(
+                capture=False, areas=(
+                    du.n150_area(27, 4, 138, 24),
+                    du.KOREAN_WORLD_ENEMY_AREA,
+                    du.KOREAN_WORLD_EVENT_PROGRESS,
+                    du.KOREAN_WORLD_INTERACTABLE_AREA,
+                ),
+            )
+            self.check_korean_navigation_watchdog()
+            stage = None
+            if station == "boss" and expected_progress:
+                truncated_progress = frame.truncated_boss_progress()
+                if truncated_progress == expected_progress:
+                    # On resumed runs the tiny stage HUD intermittently loses
+                    # the station suffix. The distinct boss header plus the
+                    # caller's verified saved progress is enough to keep the
+                    # bounded navigation loop moving instead of OCR-spinning.
+                    stage_matches_expected = True
+                    if not logged_truncated_boss_stage:
+                        log.info(
+                            f"보스 HUD 이름이 잘린 프레임을 저장 진행도 "
+                            f"{expected_progress[0]}/{expected_progress[1]}로 복구했습니다."
+                        )
+                        logged_truncated_boss_stage = True
+                else:
+                    saved_boss_stage = self.restore_saved_boss_stage(frame, log_recovery=False)
+                    if (saved_boss_stage and saved_boss_stage.progress == expected_progress
+                            and saved_boss_stage.station == expected_station):
+                        stage_matches_expected = True
+                        if not logged_truncated_boss_stage:
+                            log.info(
+                                f"부분 보스 HUD를 저장 진행도 "
+                                f"{expected_progress[0]}/{expected_progress[1]}로 복구했습니다."
+                            )
+                            logged_truncated_boss_stage = True
+                    else:
+                        stage = frame.stage(expected_progress=expected_progress)
+                        stage_matches_expected = bool(stage and stage.station == expected_station)
+            else:
+                stage = frame.stage(expected_progress=expected_progress)
+                stage_matches_expected = bool(stage and stage.station == expected_station)
+                if stage_matches_expected:
+                    stage_verified = True
+                elif stage is None and stage_verified:
+                    # OCR can briefly lose the small 6/13 HUD while the saved
+                    # battle room remains active. Keep navigating after the
+                    # stage was verified instead of spinning without input.
+                    stage_matches_expected = True
+                    if not logged_stage_hud_dropout:
+                        log.info("저장 진행도를 확인한 뒤 HUD OCR이 잠시 끊겼습니다. 현재 전투 구역 탐색을 이어갑니다.")
+                        logged_stage_hud_dropout = True
+            if (not stage_matches_expected and station == "boss" and stage is None
+                    and expected_progress):
+                # Once this invocation has verified its saved boss stage, keep
+                # moving through transient OCR misses instead of parsing each
+                # frame again without sending movement input.
+                stage_matches_expected = True
+                if not logged_boss_hud_jitter:
+                    log.info("저장된 보스 진행도는 이미 확인됐습니다. HUD OCR이 빠진 프레임에서도 같은 구역 탐색을 이어갑니다.")
+                    logged_boss_hud_jitter = True
+            if not stage_matches_expected:
+                self.korean_frame(capture=False, areas=(du.PROBES["disconnect"].area,))
+                time.sleep(0.25)
+                continue
+            if stage and stage.station != expected_station:
+                return
+            if not stage and attacked:
+                reward = self.korean_frame(capture=False)
+                if reward.find("title", "blessing"):
+                    self.process_stage = True
+                    self._korean_post_battle_progress = expected_progress
+                    log.info("전투 뒤 축복 선택을 확인해 이동을 멈추고 보상 처리로 전환합니다.")
+                    return
+                time.sleep(0.25)
+                continue
+
+            objective_progress = frame.world_event_progress() if station in ("boss", "battle") else None
+            incomplete_boss_objective = (
+                isinstance(objective_progress, (tuple, list))
+                and len(objective_progress) == 2
+                and objective_progress[0] < objective_progress[1]
+            )
+            if station == "battle" and incomplete_boss_objective:
+                battle_objective_scans += 1
+            elif station == "battle" and objective_progress is not None:
+                battle_objective_scans = 0
+            combat_hud, auto_state = du.korean_battle_controls(frame.image)
+            confirmed_combat = combat_hud and auto_state is not None
+            if (station == "battle" and incomplete_boss_objective
+                    and battle_objective_scans >= 4 and not confirmed_combat):
+                log.info(
+                    f"전투 UI 없이 목표 {objective_progress}가 반복되어 이름표 오검출로 보고 "
+                    "사건/목표 탐색기로 넘깁니다."
+                )
+                self.process_event_stage(
+                    last_progress=time.monotonic(), objective_progress=objective_progress,
+                    station_override=station,
+                )
+                return
+            if station == "boss" and incomplete_boss_objective:
+                self.korean_resurrection_attempt_state(
+                    objective_progress,
+                    stage_key=(expected_progress, expected_station),
+                )
+            target = frame.world_interactable_target()
+            if incomplete_boss_objective and target == "부활장치":
+                attempts = getattr(self, "_korean_resurrection_attempts", {"interactions": 0, "approaches": 0})
+                resurrection_interactions = attempts["interactions"]
+                resurrection_approaches = attempts["approaches"]
+                if not self.korean_resurrection_device_search_allowed(attempts):
+                    log.info("이 구역/목표에서 부활 장치 접근 한도를 이미 사용해 적/목표 탐색으로 넘어갑니다.")
+                    target = None
+                if target is not None:
+                    target_position = frame.world_interactable_target_position()
+                    if target_position:
+                        _target_name, target_x = target_position
+                        screen_center = frame.resolution[0] / 2
+                        offset = target_x - screen_center
+                        boundary = du.korean_boundary_ahead(frame.image)
+                        if boundary:
+                            side = "a" if target_x < screen_center else "d"
+                            log.info(f"부활 장치가 화면 {side}쪽에 있어 목표 방향 레이저 우회를 먼저 합니다.")
+                            cleared = self.route_around_korean_boundary_both_sides(preferred_side=side)
+                            if not cleared:
+                                attempts["approaches"] = 8
+                                resurrection_approaches = 8
+                                target = None
+                                log.info("부활 장치의 양쪽 접근로가 막혀 있음을 확인했습니다. 같은 장치 재탐색을 멈추고 적/목표 탐색으로 넘깁니다.")
+                            else:
+                                attempts["approaches"] += 1
+                                continue
+                        if target is not None and abs(offset) > frame.resolution[0] * 0.10:
+                            if not turn(round(offset / frame.resolution[0] * 380)):
+                                break
+                            log.info(f"부활 장치 이름표 방향으로 카메라를 맞춥니다 ({offset:+.0f}px).")
+                            attempts["approaches"] += 1
+                            time.sleep(0.25)
+                            continue
+                        if (target is not None and resurrection_interactions < 2
+                                and self.interact_prompt(interact_key, compact=True, threshold=0.55)):
+                            if auto.press_key(interact_key) is False:
+                                raise RuntimeError("부활 장치 상호작용 키를 보내지 못했습니다.")
+                            attempts["interactions"] += 1
+                            log.info(
+                                f"보스 구역 목표 {objective_progress} 미완료, 중앙에 맞춘 부활 장치의 F 안내를 확인해 상호작용합니다 "
+                                f"({attempts['interactions']}/2)."
+                            )
+                            time.sleep(0.5)
+                            auto.take_screenshot()
+                            combat, _ = du.korean_battle_controls(auto.screenshot)
+                            if combat:
+                                self.process_stage = True
+                                log.info("부활 장치 상호작용 후 전투 진입을 확인했습니다.")
+                                return
+                            continue
+                        if resurrection_approaches >= 8:
+                            target = None
+                        else:
+                            if auto.press_key("w", 0.45) is False:
+                                break
+                            log.info(f"부활 장치에 짧게 접근합니다 ({resurrection_approaches + 1}/8).")
+                            attempts["approaches"] += 1
+                            time.sleep(0.25)
+                            continue
+
+            enemy = frame.world_enemy()
+            body_center = None
+            if station == "elite" and (
+                    (enemy and "영구" in enemy[0])
+                    or any("포효" in text and "영구" in text for _box, (text, _) in
+                           frame.in_area(du.KOREAN_WORLD_ENEMY_AREA))):
+                body_center = du.korean_roaring_coffin_center(frame.image)
+                if body_center is not None:
+                    enemy = (enemy[0] if enemy else "포효의 영구", body_center)
+                    log.debug(f"정예 이름표 대신 실제 적 몸체 위치로 조준합니다 ({body_center:.2f}).")
+            boundary = du.korean_boundary_ahead(frame.image)
+            target_marker = (
+                du.korean_boss_target_marker(frame.image)
+                if (station == "boss" and incomplete_boss_objective and not enemy
+                    and not ignore_stagnant_boss_marker) else None
+            )
+            if target_marker is not None:
+                marker_offset = target_marker - 0.5
+                if abs(marker_offset) > 0.10:
+                    marker_stagnant_turns = self.korean_boss_marker_stagnation(
+                        last_marker_abs_offset, marker_offset, marker_stagnant_turns,
+                    )
+                    if marker_stagnant_turns >= 2 or marker_turns >= 8:
+                        ignore_stagnant_boss_marker = True
+                        log.warning(
+                            "보스 방향 표식 보정 뒤에도 중앙에 가까워지지 않아 "
+                            "배경 오검출로 보고 추적을 중단합니다. 일반 목표 탐색으로 전환합니다."
+                        )
+                    else:
+                        if not turn(self.korean_boss_marker_turn(marker_offset)):
+                            break
+                        marker_turns += 1
+                        last_marker_abs_offset = abs(marker_offset)
+                        log.info(
+                            f"보스 목표 빨간 해골 방향표시를 따라 카메라를 맞춥니다 "
+                            f"({marker_offset:+.2f}, {marker_turns}/8)."
+                        )
+                        time.sleep(0.25)
+                        continue
+                if not boundary and approach_steps < 8:
+                    approach_steps += 1
+                    if auto.press_key("w", 0.55) is False:
+                        break
+                    auto.press_mouse()
+                    time.sleep(0.25)
+                    auto.take_screenshot()
+                    combat, _ = du.korean_battle_controls(auto.screenshot)
+                    if combat:
+                        self.process_stage = True
+                        log.info("보스 목표 방향표시를 따라 전진·공격한 뒤 전투 진입을 확인했습니다.")
+                        return
+                    log.info(f"보스 목표 방향표시를 따라 짧게 접근합니다 ({approach_steps}/8).")
+                    scans_since_move = 0
+                    continue
+            # Track the environment even when OCR cannot find a nameplate.
+            # Otherwise repeated W presses into a nearby wall look like fresh
+            # search attempts forever because no movement baseline exists.
+            view = du.korean_boss_view_sample(frame.image)
+            if before_approach is not None and view is not None:
+                blocked_steps = blocked_steps + 1 if np.median(np.abs(view - before_approach)) <= 3 else 0
+                if blocked_steps:
+                    log.info(f"W 접근 뒤 화면 변화가 없어 벽/장애물 막힘으로 판정합니다 ({blocked_steps}/2).")
+                before_approach = None
+            if enemy and boundary and attacked and (station != "elite" or blocked_steps >= 2):
+                if detours >= 2:
+                    raise KoreanBoundaryBlocked(f"레이저 경계 너머의 {target_name}에게 접근하지 못했습니다.")
+                preferred = getattr(self, "_korean_boundary_preferred_side", "a")
+                side = preferred if detours == 0 else ("d" if preferred == "a" else "a")
+                turn_delta = -320 if side == "a" else 320
+                log.info(f"공격 뒤에도 레이저 경계가 남아 후진한 뒤 {side} 방향으로 우회합니다 ({detours + 1}/2).")
+                if (auto.press_key("s", 0.75) is False or not turn(turn_delta)
+                        or auto.press_key(side, 1.15) is False):
+                    break
+                detours += 1
+                before_approach = None
+                blocked_steps = 0
+                attacked = False
+                time.sleep(0.25)
+                continue
+            if (detours < 2 and (blocked_steps >= 2 or approach_steps >= 3 * (detours + 1))
+                    and not enemy and not attacked):
+                step, duration = ("d", 1.15) if detours == 0 else ("a", 1.65)
+                if blocked_steps >= 2:
+                    wall_escape_attempts += 1
+                    log.info(
+                        f"W 정체 감지: S 후진·시야 회전·측면 이동({step}) 후 W를 재시도합니다 "
+                        f"({wall_escape_attempts}/2)."
+                    )
+                    if (auto.press_key("s", 0.75) is False or not turn(640)
+                            or auto.press_key(step, duration) is False):
+                        break
+                    auto.take_screenshot()
+                    before_approach = du.korean_boss_view_sample(auto.screenshot)
+                    if auto.press_key("w", 0.85) is False:
+                        break
+                    auto.press_mouse()
+                    time.sleep(0.25)
+                    auto.take_screenshot()
+                    combat, _ = du.korean_battle_controls(auto.screenshot)
+                    if combat:
+                        self.process_stage = True
+                        log.info("S 후진·측면 우회·W 재시도 후 전투 진입을 확인했습니다.")
+                        return
+                elif not turn() or auto.press_key(step, duration) is False:
+                    break
+                detours += 1
+                blocked_steps = 0
+                scans_since_move = 6
+                log.info(f"접근 중 이름표를 놓쳐 옆으로 우회. 이동 {step} {duration:.2f}초 ({detours}/2)")
+                time.sleep(0.25)
+                continue
+            if not enemy:
+                if (station == "elite" and not elite_position_changed
+                        and (camera_steps == 0 or blocked_steps > 0) and expected_progress
+                        and self.load_korean_retry_attempt(expected_progress, station) > 0):
+                    elite_position_changed = True
+                    if not turn() or auto.press_key("s", 1.6) is False or not turn(2560):
+                        break
+                    log.info("정예 구역에서 막힌 진행 방향을 벗어나 반대쪽을 다시 확인합니다.")
+                    camera_steps = 0
+                    scans_since_move = 0
+                    before_approach = None
+                    time.sleep(0.25)
+                    continue
+                if (station == "elite" and not elite_pitch_adjusted and scans_since_move >= 2
+                        and getattr(self, "_korean_elite_pitch_stage", None) != expected_progress):
+                    elite_pitch_adjusted = True
+                    tilt_camera = getattr(auto.input_handler, "tilt_camera", None)
+                    if tilt_camera and tilt_camera(window._hWnd, 280):
+                        self._korean_elite_pitch_stage = expected_progress
+                        log.info("정예 적이 시야에 없어 카메라를 아래로 내려 지면과 통로를 확인합니다.")
+                        camera_steps = 0
+                        scans_since_move = 0
+                        before_approach = None
+                        time.sleep(0.25)
+                        continue
+                if station == "boss" and self.check_korean_boss_exit_candidate():
+                    return
+                if attacked and not missed_after_attack:
+                    missed_after_attack = True
+                    time.sleep(0.25)
+                    continue
+                attacked = False
+                if scans_since_move >= 6 or blocked_steps > 0:
+                    if boundary:
+                        log.info("전투 목표 탐색 중 레이저 경계를 확인해 측면 우회합니다.")
+                        if not self.route_around_korean_boundary_both_sides():
+                            # Side sweeps can fail when the barrier spans the
+                            # whole plaza. Still try the requested forward
+                            # escape in short, observed bursts instead of
+                            # cycling A/D without ever pressing W.
+                            blocked_forward_probes += 1
+                            log.info(
+                                f"양쪽 측면 우회 실패 후 W 전진 탈출을 확인합니다 "
+                                f"({blocked_forward_probes}/2)."
+                            )
+                            if auto.press_key("w", 1.25) is False:
+                                break
+                            auto.take_screenshot()
+                            combat, _ = du.korean_battle_controls(auto.screenshot)
+                            if combat:
+                                self.process_stage = True
+                                log.info("W 전진 직후 전투 진입을 확인했습니다.")
+                                return
+                            if not du.korean_boundary_ahead(auto.screenshot):
+                                blocked_forward_probes = 0
+                                log.info("W 전진으로 레이저 경계가 시야에서 사라졌습니다. 목표 접근을 재개합니다.")
+                                if auto.press_mouse() is False:
+                                    break
+                            elif blocked_forward_probes >= 2:
+                                log.info("W 전진 2회 뒤에도 레이저가 그대로라 같은 구역 입력 반복을 중단합니다.")
+                                break
+                            camera_steps = 0
+                            scans_since_move = 0
+                            detours += 1
+                            time.sleep(0.25)
+                            continue
+                        # The boundary helper's W tap only clears the laser
+                        # edge. Continue toward the pending combat objective,
+                        # then issue one basic attack to trigger nearby combat.
+                        if auto.press_key("w", 1.25) is False:
+                            break
+                        auto.press_mouse()
+                        time.sleep(0.25)
+                        auto.take_screenshot()
+                        combat, _ = du.korean_battle_controls(auto.screenshot)
+                        if combat:
+                            self.process_stage = True
+                            log.info("레이저 우회 후 W 접근과 기본 공격으로 전투 진입을 확인했습니다.")
+                            return
+                        log.info("레이저 바깥으로 나온 뒤 W 접근·기본 공격을 했지만 전투 화면이 없어 재탐색합니다.")
+                        if wall_escape_attempts < 2:
+                            wall_escape_attempts += 1
+                            log.info(
+                                f"전투 진입이 없어 벽/모서리 막힘을 풀기 위해 S 후진, "
+                                f"시야 회전, W 재진입을 시도합니다 ({wall_escape_attempts}/2)."
+                            )
+                            if auto.press_key("s", 0.9) is False or not turn(640):
+                                break
+                            if auto.press_key("w", 1.6) is False:
+                                break
+                            auto.press_mouse()
+                            time.sleep(0.25)
+                            auto.take_screenshot()
+                            combat, _ = du.korean_battle_controls(auto.screenshot)
+                            if combat:
+                                self.process_stage = True
+                                log.info("S 후진·시야 회전·W 재진입 뒤 전투 진입을 확인했습니다.")
+                                return
+                        detours += 1
+                        recovery_moves = 0
+                        camera_steps = 0
+                        scans_since_move = 0
+                    elif recovery_moves < 2:
+                        recovery_moves += 1
+                        scans_since_move = 0
+                        log.info(f"경계 표시가 없는 방향으로 짧게 이동 후 {target_name} 탐색 ({recovery_moves}/2)")
+                        probe_duration = 0.65
+                        if station == "elite":
+                            if not turn(960 if recovery_moves == 1 else -1600):
+                                break
+                            time.sleep(0.25)
+                            auto.take_screenshot()
+                            if du.korean_boundary_ahead(auto.screenshot):
+                                continue
+                            probe_duration = 1.6
+                            view = du.korean_boss_view_sample(auto.screenshot)
+                        before_approach = view
+                        if not turn() or auto.press_key("w", probe_duration) is False:
+                            break
+                    elif detours < 2:
+                        step, duration = ("d", 1.10) if detours == 0 else ("a", 1.65)
+                        log.info(
+                            f"{target_name} 이름표가 360도 탐색과 전진 뒤에도 없어 "
+                            f"장애물/막힌 길을 벗어나 측면 우회 후 재탐색합니다 ({step}, {detours + 1}/2)."
+                        )
+                        if not turn() or auto.press_key(step, duration) is False:
+                            break
+                        if auto.press_key("w", 0.85) is False:
+                            break
+                        detours += 1
+                        recovery_moves = 0
+                        camera_steps = 0
+                        scans_since_move = 0
+                    else:
+                        if camera_steps >= camera_scan_limit or not turn(scan_delta):
+                            break
+                        camera_steps += 1
+                        scans_since_move += 1
+                        log.info(f"{target_name} 이름표 재확인. 우회 후 시야 이동 {camera_steps}/{camera_scan_limit}")
+                else:
+                    if camera_steps >= camera_scan_limit or not turn(scan_delta):
+                        break
+                    camera_steps += 1
+                    scans_since_move += 1
+                    log.info(f"{target_name} 이름표 탐색. 시야 이동 {camera_steps}/{camera_scan_limit}")
+                time.sleep(0.25)
+                continue
+
+            missed_after_attack = False
+            name, x = enemy
+
+            offset = x - 0.5
+            if abs(offset) > 0.10:
+                if not turn(round(offset * 380)):
+                    break
+                time.sleep(0.25)
+                continue
+            if detours < 2 and (blocked_steps >= 2 or approach_steps >= 4 * (detours + 1)):
+                step, duration = ("a", 1.10) if detours == 0 else ("d", 1.60)
+                if not turn() or auto.press_key(step, duration) is False:
+                    break
+                detours += 1
+                blocked_steps = 0
+                attacked = False
+                log.info(f"접근을 바꿔 옆으로 우회. 이동 {step} {duration:.2f}초 ({detours}/2)")
+                time.sleep(0.25)
+                auto.take_screenshot()
+                combat, _ = du.korean_battle_controls(auto.screenshot)
+                if combat:
+                    self.process_stage = True
+                    return
+                detour_frame = self.korean_frame(capture=False, areas=(
+                    du.n150_area(27, 4, 138, 24), du.PROBES["disconnect"].area,
+                ))
+                detour_stage = detour_frame.stage(expected_progress=expected_progress)
+                if (detour_stage and detour_stage.station == station
+                        and not du.korean_boundary_ahead(detour_frame.image)):
+                    if not turn() or auto.press_key("w", 0.65) is False:
+                        break
+                    log.info("우회한 방향으로 짧게 전진")
+                continue
+            if not attacked:
+                if not turn():
+                    break
+                log.info(f"{target_name} 이름표 확인. 공격 시도 ({name})")
+                auto.press_mouse()
+                attacked = True
+                time.sleep(0.8)
+            elif approach_steps < 8:
+                approach_steps += 1
+                before_approach = view
+                log.info(f"{target_name} 이름표를 보면서 짧게 접근 ({approach_steps}/8)")
+                aim_delta = next(aim_offsets, 0) if body_center is None and approach_steps in (2, 4, 6) else 0
+                if aim_delta:
+                    log.info(f"이름표와 실제 표적 방향이 다를 수 있어 카메라를 돌려 접근합니다 ({aim_delta:+d}).")
+                if not turn(aim_delta):
+                    break
+                if station == "elite" and aim_delta:
+                    time.sleep(0.25)
+                    auto.take_screenshot()
+                    before_approach = du.korean_boss_view_sample(auto.screenshot)
+                approach_duration = 0.85 if station == "elite" else (0.48 if aim_delta else 0.35)
+                if auto.press_key("w", approach_duration) is False:
+                    break
+                attacked = False
+                time.sleep(0.25)
+            else:
+                break
+
+        if station == "boss" and incomplete_boss_objective:
+            log.info(
+                f"보스 이름표와 전투를 찾지 못했지만 목표 {objective_progress}가 미완료라 "
+                "정체 복구 전에 사건/목표 탐색기로 넘깁니다."
+            )
+            self.process_event_stage(
+                last_progress=time.monotonic(), objective_progress=objective_progress,
+                station_override=station,
+            )
+            return
+        raise KoreanNavigationStalled(f"{target_name} 이름표 또는 전투 진입을 확인하지 못했습니다.")
+
+    def check_korean_boss_exit_candidate(self):
+        # Glowing exits can be partially occluded by the boss HUD/effects.
+        # Accept a weak door candidate here, then let process_random_door
+        # approach it and require the actual interaction prompt before entry.
+        door = self.detect_random_door(threshold=0.01)
+        return bool(door and self.process_random_door(initial_result=door))
+
+    def process_battle_stage(self, *, station_override=None, expected_station=None, expected_progress=None):
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
+        station = station_override or du.legacy_station_id(self.current_stage.rsplit("|", 1)[-1])
+        is_boss = station == "boss"
+        if station in ("boss", "elite", "battle") and du.game_language(cfg) == "ko_KR" and get_control_backend(cfg) == "local":
+            turn_camera = getattr(auto.input_handler, "turn_camera", None)
+            window = Screenshot.get_window(cfg.game_title_name)
+            if window and turn_camera:
+                return self.process_korean_battle_approach(
+                    window, turn_camera, station=station, expected_station=expected_station,
+                    expected_progress=expected_progress,
+                )
         forward_attempts = 0
         for _ in range(3):
             time.sleep(2)
@@ -963,7 +3563,11 @@ class DivergentUniverse:
                     auto.press_key_down("shift")
                 start_time = time.monotonic()
                 while time.monotonic() - start_time < 3:
-                    if auto.find_element("./assets/images/screen/divergent_universe/enemy.png", "image", 0.9, crop=enemy_crop):
+                    if du.game_language(cfg) == "ko_KR":
+                        if self.detect_korean_world_enemy():
+                            log.info("한국어 적 이름표를 확인했습니다.")
+                            break
+                    elif auto.find_element("./assets/images/screen/divergent_universe/enemy.png", "image", 0.9, crop=enemy_crop):
                         log.info("检测到敌对目标")
                         break
                 else:
@@ -1046,16 +3650,28 @@ class DivergentUniverse:
 
     def process_battle_stage_finish(self):
         interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
+        korean = du.game_language(cfg) == "ko_KR"
+        ui_wait_attempts = 6 if korean else 100
+        ui_wait_delay = 0.5 if korean else 2
         time.sleep(2)
         self.process_stage = False
+
+        current_stage = getattr(self, "current_stage", "")
+        exit_threshold = (
+            0.01 if korean and ("boss" in current_stage or "首领" in current_stage or "보스" in current_stage)
+            else 0.30
+        )
+        if korean and self.scan_korean_battle_exit(door_threshold=exit_threshold):
+            log.info("전투 종료 후 360도 시야 탐색에서 출구를 찾아 진입했습니다.")
+            return
 
         if self.interact_prompt(interact_key) and self.loot_prompt():
             log.info(f"检测到{auto.matched_text}，尝试点击")
             auto.press_key(interact_key)
             time.sleep(2)
-            for _ in range(100):
+            for _ in range(ui_wait_attempts):
                 if self.check_click_close() or self.check_title():
-                    time.sleep(2)
+                    time.sleep(ui_wait_delay)
                 else:
                     break
 
@@ -1066,9 +3682,9 @@ class DivergentUniverse:
             log.info(f"检测到{auto.matched_text}，尝试点击")
             auto.press_key(interact_key)
             time.sleep(2)
-            for _ in range(100):
+            for _ in range(ui_wait_attempts):
                 if self.check_click_close() or self.check_title():
-                    time.sleep(2)
+                    time.sleep(ui_wait_delay)
                 else:
                     break
             if self.stage_finish or self.process_re_enter():
@@ -1078,9 +3694,9 @@ class DivergentUniverse:
 
         auto.press_mouse()
         time.sleep(2)
-        for _ in range(100):
+        for _ in range(ui_wait_attempts):
             if self.check_click_close() or self.check_title():
-                time.sleep(2)
+                time.sleep(ui_wait_delay)
             else:
                 break
 
@@ -1095,9 +3711,9 @@ class DivergentUniverse:
 
         auto.press_mouse()
         time.sleep(2)
-        for _ in range(100):
+        for _ in range(ui_wait_attempts):
             if self.check_click_close() or self.check_title():
-                time.sleep(2)
+                time.sleep(ui_wait_delay)
             else:
                 break
         if self.stage_finish or self.process_re_enter():
@@ -1116,9 +3732,9 @@ class DivergentUniverse:
 
         auto.press_mouse()
         time.sleep(2)
-        for _ in range(100):
+        for _ in range(ui_wait_attempts):
             if self.check_click_close() or self.check_title():
-                time.sleep(2)
+                time.sleep(ui_wait_delay)
             else:
                 break
         if self.stage_finish or self.process_re_enter():
@@ -1141,6 +3757,8 @@ class DivergentUniverse:
         if self.process_random_door(stable_mode=True):
             return
 
+        if du.game_language(cfg) == "ko_KR":
+            raise KoreanNavigationStalled("현재 구역에서 출구를 찾지 못했습니다.", resume_exit=True)
         self.process_leave()
 
     def process_leave(self):
@@ -1231,50 +3849,653 @@ class DivergentUniverse:
             time.sleep(1)
         return False
 
-    def detect_random_door(self):
-        return auto.find_element(
-            target={"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "door"},
-            find_type="yolo",
-            threshold=0.01,
+    def detect_random_door(self, threshold=0.01):
+        target = {"model_path": "./assets/model/divergent.onnx", "names": ["door", "event"], "target_class": "door"}
+        if du.game_language(cfg) == "ko_KR":
+            result = self.find_korean_viewport_element(target, "yolo", threshold, capture=True)
+            if result and (self.korean_player_model_false_door(result)
+                           or self.korean_hud_false_door(result)):
+                log.info(f"HUD 또는 캐릭터와 겹치는 문 후보를 오인식으로 제외합니다: {result}")
+                return None
+        else:
+            result = auto.find_element(target, "yolo", threshold)
+        if result:
+            log.info(f"문 YOLO 후보를 찾았습니다 (threshold={threshold:.2f}): {result}")
+        return result
+
+    def korean_player_model_false_door(self, result):
+        """Reject a door box that covers the centered player in the lower viewport."""
+        if not result or du.game_language(cfg) != "ko_KR":
+            return False
+        image = auto.screenshot
+        if image is None or not hasattr(image, "crop"):
+            return False
+        viewport = du.korean_viewport(image)
+        image_width, image_height = image.size
+        viewport_top = round(viewport[1] * image_height)
+        viewport_height = round(viewport[3] * image_height)
+        position = getattr(auto, "screenshot_pos", None)
+        origin_x = position[0] if isinstance(position, (tuple, list)) else 0
+        origin_y = position[1] if isinstance(position, (tuple, list)) else 0
+        top_left, bottom_right = result
+        center_x = (top_left[0] + bottom_right[0]) / 2 - origin_x
+        center_y = (top_left[1] + bottom_right[1]) / 2 - origin_y
+        box_height = bottom_right[1] - top_left[1]
+        return (
+            0.36 * image_width <= center_x <= 0.64 * image_width
+            and center_y >= viewport_top + 0.58 * viewport_height
+            and box_height >= 0.12 * viewport_height
         )
 
-    def open_korean_door(self, frame, stage):
-        if not stage or not frame.find("world_door", "open"):
+    def korean_hud_false_door(self, result):
+        """Reject small door boxes that overlap the lower-left room counter HUD."""
+        if not result or du.game_language(cfg) != "ko_KR":
+            return False
+        image = auto.screenshot
+        if image is None or not hasattr(image, "crop"):
+            return False
+        viewport = du.korean_viewport(image)
+        image_width, image_height = image.size
+        viewport_top = round(viewport[1] * image_height)
+        viewport_height = round(viewport[3] * image_height)
+        position = getattr(auto, "screenshot_pos", None)
+        origin_x = position[0] if isinstance(position, (tuple, list)) else 0
+        origin_y = position[1] if isinstance(position, (tuple, list)) else 0
+        top_left, bottom_right = result
+        left, top = top_left[0] - origin_x, top_left[1] - origin_y
+        right, bottom = bottom_right[0] - origin_x, bottom_right[1] - origin_y
+        center_y = (top + bottom) / 2
+        return (
+            right - left <= image_width * 0.18
+            and bottom - top <= viewport_height * 0.18
+            and right <= image_width * 0.24
+            and viewport_top + viewport_height * 0.62 <= center_y
+            <= viewport_top + viewport_height * 0.92
+        )
+
+    def detect_korean_final_boss_exit(self):
+        """Ignore weak door-shaped clutter while locating the final exit."""
+        return self.detect_random_door(threshold=0.30)
+
+    def process_korean_final_boss_enemy(self, stage, frame):
+        """Start final-boss combat when its live world nameplate is visible."""
+        if not stage or stage.progress != (13, 13) or stage.station != "boss":
+            return False
+        enemy = frame.world_enemy()
+        first_saved_approach = (
+            getattr(self, "_korean_saved_boss_restored", False)
+            and not getattr(self, "_korean_final_boss_approach_attempted", False)
+        )
+        if not enemy and not first_saved_approach:
+            return False
+        self._korean_final_boss_approach_attempted = True
+        if enemy:
+            log.info(f"13/13 보스 이름표 {enemy[0]} 확인: 출구보다 전투 접근을 우선합니다.")
+        else:
+            log.info("저장된 13/13 보스 구역에서 적 이름표가 시야에 없지만, 완료 오판을 막기 위해 보스 탐색을 먼저 시도합니다.")
+        self.process_battle_stage(
+            station_override="boss", expected_station="boss",
+            expected_progress=stage.progress,
+        )
+        return True
+
+    def detect_korean_world_enemy(self):
+        frame = self.korean_frame(areas=(du.KOREAN_WORLD_ENEMY_AREA,))
+        return frame.world_enemy()
+
+    def follow_korean_post_battle_exit(self, stage):
+        """Clear visible world enemies before following the post-battle exit."""
+        if (not stage or du.stage_route(stage.station) != "battle"
+                or stage.progress != getattr(self, "_korean_post_battle_progress", None)):
+            return False
+        enemy = self.detect_korean_world_enemy()
+        if enemy:
+            log.info(f"전투 후 같은 구역에 적 이름표 {enemy[0]}가 남아 있어 출구보다 전투를 먼저 처리합니다.")
+            self.process_battle_stage(
+                station_override=stage.station, expected_station=stage.station,
+                expected_progress=stage.progress,
+            )
+            return True
+        if stage.progress == getattr(self, "_korean_post_battle_door_rejected_progress", None):
+            now = time.monotonic()
+            if now < getattr(self, "_korean_post_battle_objective_retry_at", 0.0):
+                return False
+            self._korean_post_battle_objective_retry_at = now + 12.0
+            log.info("같은 문 F 입력이 구역 전환을 만들지 않아 해당 후보를 제외하고 전투/목표 탐색을 재개합니다.")
+            self.process_battle_stage(
+                station_override=stage.station, expected_station=stage.station,
+                expected_progress=stage.progress,
+            )
+            return True
+        door = self.detect_random_door(threshold=0.30)
+        if not door:
+            return False
+        log.info(f"전투 후 같은 구역({stage.current}/{stage.total})의 출구 문을 사건보다 먼저 추적합니다.")
+        if self.process_random_door(initial_result=door):
+            after = self.korean_frame()
+            if (after.is_route_selection() or after.find("mask_level_popup", "level_up")
+                    or after.find("mask_level_close", "close")):
+                return True
+            observed = after.stage()
+            if observed and observed.progress != stage.progress and self.has_stage_changed():
+                return True
+        self._korean_post_battle_door_rejected_progress = stage.progress
+        self._korean_post_battle_objective_retry_at = 0.0
+        return False
+
+    def retry_korean_walk_exit(self, stage):
+        """Repeat exit discovery in walk rooms after the first approach fails."""
+        if not stage or du.stage_route(stage.station) != "walk":
+            return False
+        now = time.monotonic()
+        if now < getattr(self, "_korean_walk_next_exit_scan", 0):
+            return False
+        self._korean_walk_next_exit_scan = now + 20
+        log.info("같은 walk 구역에 머물러 있어 출구 후보를 다시 탐색합니다.")
+        door = self.detect_random_door(threshold=0.30)
+        if door:
+            opened = self.process_random_door(initial_result=door)
+            if opened and self.confirm_korean_walk_exit_transition(stage):
+                return True
+            log.info("빛나는 출구 후보가 보이지만 F만으로 이동하지 않아 W로 문까지 접근합니다.")
+            if self.pass_korean_walk_exit(stage) and self.confirm_korean_walk_exit_transition(stage):
+                return True
+            log.info("출구 후보 처리가 구역 전환을 만들지 않아 잠금 목표 확인을 이어갑니다.")
+            return False
+        if (self.scan_korean_battle_exit(door_threshold=0.30)
+                and self.confirm_korean_walk_exit_transition(stage)):
+            return True
+        log.info("360도 출구 스캔 뒤에도 구역 전환이 없어 목표/전투 처리를 이어갑니다.")
+        return False
+
+    def confirm_korean_walk_exit_transition(self, stage):
+        after = self.korean_frame()
+        if (after.is_route_selection() or after.find("mask_level_popup", "level_up")
+                or after.find("mask_level_close", "close")):
+            return True
+        observed = after.stage()
+        return bool(observed and observed.progress != stage.progress and self.has_stage_changed())
+
+    def pass_korean_walk_exit(self, stage):
+        """Walk into a visible walk exit and retry F until the stage changes."""
+        if not stage or du.stage_route(stage.station) != "walk":
+            return False
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        for attempt in range(1, 4):
+            if auto.press_key("w", 0.85) is False:
+                raise RuntimeError("walk 구역 출구 통과 전진 입력을 보내지 못했습니다.")
+            if self.has_stage_changed():
+                log.info(f"W 전진 {attempt}회 뒤 walk 구역 출구 진입을 확인했습니다.")
+                return True
+            if auto.press_key(key) is False:
+                raise RuntimeError("walk 구역 출구 통과 후 상호작용 입력을 보내지 못했습니다.")
+            if self.has_stage_changed():
+                log.info(f"W 전진 후 F 재입력 {attempt}회째에 다음 구역 진입을 확인했습니다.")
+                return True
+        log.info("분홍 출구를 향해 W/F를 3회 반복했지만 구역이 유지되어 목표 처리를 이어갑니다.")
+        return False
+
+    def process_korean_walk_objective(self, stage, frame, last_progress):
+        """Complete a visible required event or battle after a walk exit stays locked."""
+        if not stage or du.stage_route(stage.station) != "walk":
+            return False
+        progress = frame.world_event_progress()
+        rows = getattr(frame, "rows", ())
+        if (not isinstance(progress, (tuple, list)) or len(progress) != 2) and isinstance(rows, (tuple, list)):
+            for _, (text, confidence) in rows:
+                if confidence < 0.35:
+                    continue
+                match = re.search(r"([0-5])\s*[/／|]\s*([1-5])", du.compact(text))
+                if match and int(match.group(1)) < int(match.group(2)):
+                    progress = int(match.group(1)), int(match.group(2))
+                    break
+        objective_pending = (
+            isinstance(progress, (tuple, list)) and len(progress) == 2
+            and progress[0] < progress[1]
+        )
+        enemy = frame.world_enemy()
+        door_progress, door_attempts = getattr(self, "_korean_door_attempts", (None, 0))
+        door_rejected = door_progress == stage.progress and door_attempts >= 2
+        if not objective_pending and not door_rejected:
+            return False
+        if objective_pending:
+            if enemy:
+                target = enemy[0]
+                log.info(
+                    f"walk 구역 출구가 잠겨 있고 {target}, 미완료 목표 {progress} "
+                    "확인: 광고판 사건 탐색을 건너뛰고 전투 접근"
+                )
+                self.process_battle_stage(
+                    station_override="battle", expected_station=stage.station,
+                    expected_progress=stage.progress,
+                )
+            else:
+                # Without an overhead nameplate, the HUD's objective name is
+                # not enough to prove a live enemy. Search/interact with the
+                # remaining event target, then retry the glowing exit.
+                log.info(f"walk 구역 출구가 열리지 않았고 목표 {progress} 미완료: 사건 처리")
+                self.process_event_stage(
+                    last_progress=last_progress, objective_progress=progress,
+                    station_override=stage.station, skip_exit_candidates=False,
+                )
+        elif door_rejected:
+            log.info("walk 구역 출구 상호작용 2회 실패: 전투로 단정하지 않고 출구/목표 탐색을 계속합니다.")
+            return False
+        return True
+
+    def open_korean_door(self, frame, stage, *, door_candidate=None):
+        if (stage and du.stage_route(stage.station) == "battle"
+                and stage.progress == getattr(self, "_korean_post_battle_door_rejected_progress", None)):
+            return False
+        # The HUD counter alone cannot establish whether the door offers F.
+        prompt = frame.find("world_door", "open") if stage else None
+        candidate_near_center = False
+        if door_candidate and auto.screenshot:
+            width, height = auto.screenshot.size
+            left, right = door_candidate
+            center_x = (left[0] + right[0]) / 2
+            candidate_area = self.calculate_area(left, right)
+            candidate_near_center = (
+                width > 0 and height > 0
+                and abs(center_x - width / 2) <= width * 0.15
+                and candidate_area >= width * height * 0.005
+                and not self.korean_player_model_false_door(door_candidate)
+            )
+        visual_prompt_used = False
+        visual_prompt_threshold = (
+            0.50 if stage and du.stage_route(stage.station) == "battle" else 0.55
+        )
+        if (not prompt and stage and candidate_near_center
+                and du.stage_route(stage.station) not in ("event", "forge")
+                and self.interact_prompt("f", compact=True, threshold=visual_prompt_threshold)):
+            # Korean OCR often misses the small door label even when the F
+            # prompt is visible. Only accept the visual prompt when a door
+            # detector already confirmed a door in this same approach loop.
+            prompt = True
+            visual_prompt_used = True
+            log.info("YOLO 출구 후보와 화면의 F 안내를 함께 확인해 한국어 OCR 누락을 보완합니다.")
+        if not stage and not self.current_stage:
+            # On resume, the small room header may fail OCR while the completed
+            # counter and exact door prompt remain readable.
+            key = cfg.get_game_hotkey("hotkey_interact", "f")
+            progress = frame.world_event_progress()
+            if (frame.find("world_door", "open") and progress and progress[0] == progress[1]
+                    and self.interact_prompt(key, compact=True, threshold=0.55)):
+                attempts = getattr(self, "_korean_unknown_stage_door_attempts", 0)
+                if attempts >= 2:
+                    return False
+                if auto.press_key(key) is False:
+                    raise RuntimeError("진행 수치와 상호작용 안내가 확인된 출구에 키 입력을 보내지 못했습니다.")
+                self._korean_unknown_stage_door_attempts = attempts + 1
+                log.info(f"구역 HUD 인식 없이 완료 {progress[0]}/{progress[1]}와 출구 안내를 확인해 F 입력 ({attempts + 1}/2)")
+                return True
+        station = stage.station if stage else (
+            du.legacy_station_id(self.current_stage.rsplit("|", 1)[-1]) if self.current_stage else None
+        )
+        stage_progress = stage.progress if stage else frame.truncated_boss_progress()
+        in_event = du.stage_route(station) in ("event", "forge")
+        event_progress = frame.world_event_progress() if in_event or station in ("reward", "boss") else None
+        reward_pending = station == "reward" and self.korean_reward_event_pending(event_progress)
+        incomplete_boss_objective = (
+            station == "boss" and isinstance(event_progress, (tuple, list))
+            and len(event_progress) == 2 and event_progress[0] < event_progress[1]
+        )
+        if reward_pending:
+            last_progress, attempts = self._korean_door_attempts
+            if stage_progress and last_progress == stage_progress and attempts >= 1:
+                self._korean_door_locked = True
+                self._korean_events_complete = False
+                current_label = f"{stage.current}/{stage.total}" if stage else stage_progress
+                log.info(f"분홍 출구 진입을 먼저 시도했지만 화면이 {current_label}, 목표 {event_progress}에 머물러 잠긴 문으로 판정합니다.")
+                return False
+        if isinstance(event_progress, tuple) and len(event_progress) == 2:
+            current, total = event_progress
+            # The event counter describes event progress; it does not prove
+            # that this nearby door is locked. Let the door prompt/interact
+            # check decide whether it can be used.
+            self._korean_door_locked = False
+            if not self._korean_door_locked:
+                self._korean_events_complete = current >= total
+        else:
+            # Missing OCR is also not evidence that a door is locked.
+            self._korean_door_locked = False
+        if not (prompt if stage else frame.find("world_door", "open")):
+            if reward_pending:
+                self._korean_door_locked = True
+                self._korean_events_complete = False
+                log.info(f"보상 구역 분홍 출구에서 진입 안내가 없어 잠김 상태로 보고 사건/전투 {event_progress}를 진행합니다.")
+            elif incomplete_boss_objective:
+                self._korean_door_locked = False
+                self._korean_events_complete = False
+                log.info(f"보스 구역 출구 F 안내가 없어 문 후보를 계속 탐색합니다. HUD {event_progress}만으로 잠금 판정하지 않습니다.")
+            return False
+        progress = stage_progress
+        if not progress:
             return False
         last_progress, attempts = self._korean_door_attempts
-        if last_progress != stage.progress:
+        if last_progress != progress:
             attempts = 0
-        if attempts >= 2:
-            raise RuntimeError("어디로나 문을 확인했지만 두 번 상호작용한 뒤에도 열리지 않았습니다.")
+        # Korean DU battle rooms can contain large decorative pink doors that
+        # match the generic door detector. One outer attempt is sufficient:
+        # process_random_door already performs its observed W/F follow-through
+        # for a real exit. If that fails, let the battle/objective handler run
+        # instead of repeatedly pressing F on the same prop.
+        max_attempts = 1 if du.stage_route(station) == "battle" else 2
+        if attempts >= max_attempts:
+            self._korean_door_locked = True
+            self._korean_events_complete = False
+            log.info(f"어디로나 문 상호작용 {max_attempts}회가 실패해 잠금 처리하고 남은 목표 탐색을 계속합니다.")
+            return False
         key = cfg.get_game_hotkey("hotkey_interact", "f")
         if auto.press_key(key) is False:
             raise RuntimeError("어디로나 문의 상호작용 키를 보내지 못했습니다.")
-        self._korean_door_attempts = stage.progress, attempts + 1
-        log.info(f"어디로나 문 상호작용 ({attempts + 1}/2)")
+        self._korean_door_attempts = progress, attempts + 1
+        self._korean_door_locked = False
+        log.info(f"어디로나 문 상호작용 ({attempts + 1}/{max_attempts})")
+        if visual_prompt_used:
+            for _ in range(4):
+                time.sleep(0.5)
+                after = self.korean_frame()
+                if (after.is_route_selection() or after.find("mask_level_popup", "level_up")
+                        or after.find("mask_level_close", "close")):
+                    return True
+                observed_stage = after.stage()
+                if observed_stage and observed_stage.progress != stage.progress and self.has_stage_changed():
+                    return True
+            self._korean_events_complete = False
+            if station == "boss" or du.stage_route(station) == "battle":
+                # A visible F prompt is stronger evidence than an optional
+                # room counter. Keep battle exits active until their transition
+                # completes, even if the first interaction is delayed.
+                self._korean_door_locked = False
+                if du.stage_route(station) == "battle":
+                    # The game can show F before the character reaches the
+                    # door plane. In stable Korean mode W is not held across
+                    # frames, so explicitly walk through and retry F.
+                    for _ in range(2):
+                        if auto.press_key("w", 1.5) is False:
+                            raise RuntimeError("전투 구역 출구를 통과하는 전진 입력을 보내지 못했습니다.")
+                        after = self.korean_frame()
+                        if (after.is_route_selection() or after.find("mask_level_popup", "level_up")
+                                or after.find("mask_level_close", "close")):
+                            return True
+                        observed_stage = after.stage()
+                        if observed_stage and observed_stage.progress != stage.progress and self.has_stage_changed():
+                            return True
+                        if self.interact_prompt(key, compact=True, threshold=0.50):
+                            if auto.press_key(key) is False:
+                                raise RuntimeError("전투 구역 출구 통과 후 F 재입력을 보내지 못했습니다.")
+                            time.sleep(0.5)
+                            after = self.korean_frame()
+                            if (after.is_route_selection() or after.find("mask_level_popup", "level_up")
+                                    or after.find("mask_level_close", "close")):
+                                return True
+                            observed_stage = after.stage()
+                            if (observed_stage and observed_stage.progress != stage.progress
+                                    and self.has_stage_changed()):
+                                return True
+                log.info("전투 구역 출구의 F 안내를 확인했지만 전환이 늦어 출구 통과 W/F를 재시도합니다.")
+            else:
+                self._korean_door_locked = True
+                self._korean_visual_exit_rejected = stage.progress
+                log.info("F 이미지 안내 후에도 구역이 바뀌지 않아 출구 진입으로 보지 않고 사건 처리를 계속합니다.")
+            return False
         return True
 
-    def process_random_door(self, stable_mode=False, timeout=15):
+    def step_through_nearby_korean_door(self):
+        """Only take a short follow-through step when the door fills a nearby view."""
+        result = self.detect_random_door(threshold=0.30)
+        if not result:
+            return False
+        window = Screenshot.get_window(cfg.game_title_name)
+        win_x, _, width, height = Screenshot.get_window_region(window)
+        top_left, bottom_right = result
+        area = self.calculate_area(top_left, bottom_right)
+        if area < width * height * 0.18:
+            return False
+        center_x = (top_left[0] + bottom_right[0]) // 2
+        screen_center_x = win_x + width // 2
+        if center_x < screen_center_x - width // 12:
+            key = "a"
+        elif center_x > screen_center_x + width // 12:
+            key = "d"
+        else:
+            key = None
+        if key and auto.press_key(key, 0.20) is False:
+            raise RuntimeError("가까운 문 방향으로 조정 입력을 보내지 못했습니다.")
+        if auto.press_key("w", 0.60) is False:
+            raise RuntimeError("가까운 문 통과 입력을 보내지 못했습니다.")
+        return True
+
+    def scan_korean_battle_exit(self, *, door_threshold=0.01):
+        window = Screenshot.get_window(cfg.game_title_name)
+        turn_camera = getattr(auto.input_handler, "turn_camera", None)
+        if window and turn_camera:
+            viewpoints = (None, ("s", 0.55), ("d", 0.55))
+            for position, movement in enumerate(viewpoints, start=1):
+                self.check_korean_navigation_watchdog()
+                if movement:
+                    key, duration = movement
+                    if auto.press_key(key, duration) is False:
+                        log.warning("출구 시야 확보를 위한 짧은 위치 이동 입력이 실패했습니다.")
+                        continue
+                    time.sleep(0.25)
+                    log.info(f"출구가 가려졌을 가능성에 대비해 시야 위치를 변경했습니다 ({position}/3).")
+                for view in range(4):
+                    self.check_korean_navigation_watchdog()
+                    if not turn_camera(window._hWnd, 1280):
+                        return False
+                    time.sleep(0.15)
+                    auto.take_screenshot()
+                    log.info(f"전투 후 출구를 찾기 위해 카메라를 90도씩 회전합니다 ({position}차 위치, {view + 1}/4).")
+                    result = self.detect_random_door(threshold=door_threshold)
+                    self.check_korean_navigation_watchdog()
+                    if result:
+                        cleared_before = getattr(self, "_korean_boundary_route_cleared_at", 0.0)
+                        if self.process_random_door(initial_result=result):
+                            return True
+                        if getattr(self, "_korean_boundary_route_cleared_at", 0.0) > cleared_before:
+                            log.info("레이저 우회 통로를 확보했습니다. 시야/위치를 되돌리지 않고 출구 접근을 이어갑니다.")
+                            return False
+        return False
+
+    def process_random_door(self, stable_mode=False, timeout=15, *, initial_result=None):
         if self.stage_finish:
             return True
         korean = du.game_language(cfg) == "ko_KR"
+        stage_hint = None
+        if self.current_stage:
+            stage_hint = du.legacy_station_id(self.current_stage.rsplit("|", 1)[-1])
+        if (korean and not initial_result and stage_hint != "boss"
+                and du.korean_boundary_ahead(auto.screenshot)):
+            log.info("문 후보 앞의 붉은 레이저 경계를 확인해 직진을 멈추고 옆길로 우회합니다.")
+            self.route_around_korean_boundary()
+            return False
+        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
+        verify_door = False
         if korean:
             frame = self.korean_frame()
-            if self.open_korean_door(frame, frame.stage()):
+            if self.close_korean_workbench_panel(frame):
+                self._korean_door_locked = False
+                return False
+            if self.close_korean_character_reset_panel(frame):
+                self._korean_door_locked = False
+                return False
+            if initial_result:
+                interactable = frame.world_interactable_target_position()
+                if (isinstance(interactable, (tuple, list)) and len(interactable) == 2
+                        and interactable[0] in {"창조물작업대", "부활장치"}
+                        and abs((initial_result[0][0] + initial_result[1][0]) / 2 - interactable[1])
+                        <= max(96, frame.resolution[0] * 0.14)):
+                    log.info(f"{interactable[0]}와 겹치는 문 YOLO 후보를 제외합니다.")
+                    return False
+            stage = frame.stage()
+            if not stage and self.current_stage:
+                try:
+                    progress_text, _plane_text, station_text = self.current_stage.split("|", 2)
+                    current, total = map(int, progress_text.split("/", 1))
+                    station = du.legacy_station_id(station_text)
+                    if station:
+                        stage = du.Stage(current, total, 0, station)
+                        log.debug(f"HUD OCR 누락: 저장 중인 {current}/{total} {station} 구역을 출구 판정에 재사용합니다.")
+                except (ValueError, TypeError):
+                    pass
+            if (stage and stage.station == "forge"
+                    and frame.world_event_prompt(interact_key)):
+                self._korean_door_locked = True
+                log.info("주조 구역의 F 사건 안내를 출구 후보에서 제외합니다.")
+                return False
+            if stage and stage.station == "boss":
+                event_progress = frame.world_event_progress()
+                incomplete = (isinstance(event_progress, (tuple, list)) and len(event_progress) == 2
+                              and event_progress[0] < event_progress[1])
+                if incomplete:
+                    self._korean_door_locked = False
+                    self._korean_events_complete = False
+                    log.info(f"보스 구역 HUD {event_progress}는 출구 잠금 근거로 쓰지 않고 후보 문 상호작용을 확인합니다.")
+            if (stage and stage.station == "boss" and stage.progress == (13, 13)
+                    and initial_result):
+                left, right = initial_result
+                door_center = (left[0] + right[0]) / 2
+                screenshot_pos = auto.screenshot_pos
+                origin_x = screenshot_pos[0] if isinstance(screenshot_pos, (tuple, list)) else 0
+                screen_center = origin_x + auto.screenshot.size[0] / 2
+                door_side = "a" if door_center < screen_center else "d"
+                if door_side != getattr(self, "_korean_boundary_preferred_side", None):
+                    self._korean_boundary_detours = 0
+                self._korean_boundary_preferred_side = door_side
+                log.info(f"최종 보스 출구 후보가 화면 {'왼쪽' if door_center < screen_center else '오른쪽'}에 있어 해당 쪽 우회를 우선합니다.")
+            # The Korean exit's F sprite scores around 0.55–0.60 at this
+            # game's letterboxed resolution. Requiring 0.75 misclassifies a
+            # visible exit prompt as absent and sends the player into the laser.
+            boundary_prompt_threshold = (0.50 if stage and du.stage_route(stage.station) == "battle" else 0.55)
+            boundary_target_x = None
+            if initial_result:
+                left, right = initial_result
+                screenshot_pos = getattr(auto, "screenshot_pos", None)
+                origin_x = screenshot_pos[0] if isinstance(screenshot_pos, (tuple, list)) else 0
+                boundary_target_x = (left[0] + right[0]) / 2 - origin_x
+            boundary_ahead = bool(stage and du.korean_boundary_ahead(
+                auto.screenshot, target_x=boundary_target_x,
+            ))
+            if (initial_result and stage and self.korean_player_model_false_door(initial_result)):
+                log.info("중앙 하단의 큰 문 후보는 캐릭터 오인식으로 보고 건너뜁니다.")
+                return False
+            # The final-boss exit prompt can be visible while a red laser
+            # effect remains in view. A confirmed F prompt means the exit is
+            # reachable; do not walk sideways away from that door.
+            if boundary_ahead:
+                exit_prompt = self.interact_prompt(
+                    interact_key, compact=True, threshold=boundary_prompt_threshold,
+                )
+                tracked_battle_exit = initial_result and du.stage_route(stage.station) == "battle"
+                # The boss/shop hub can show a full-width red environmental
+                # strip that remains on screen while the camera follows the
+                # player. Treating that strip as a wall traps exit discovery
+                # in endless lateral movement; keep scanning for the open exit.
+                prompt_blocks_detour = (
+                    not exit_prompt and not tracked_battle_exit
+                    and stage.station != "boss"
+                )
+                if prompt_blocks_detour:
+                    area_name = "주조" if stage.station == "forge" else "현재"
+                    log.info(f"{area_name} 구역에서 출구 앞 붉은 레이저 경계를 감지해 사건 탐색 없이 옆으로 우회합니다.")
+                    self.route_around_korean_boundary()
+                    return False
+            if self.open_korean_door(frame, stage, door_candidate=initial_result):
                 return True
-        if get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
+            if (stage and getattr(self, "_korean_visual_exit_rejected", None) == stage.progress):
+                return False
+            if getattr(self, "_korean_door_locked", False):
+                probe_view = (stage.progress, getattr(self, "_korean_door_probe_view", 0)) if stage else None
+                if not (initial_result and stage and self.current_stage
+                        and getattr(self, "_korean_door_probed_stage", None) != probe_view):
+                    return False
+                self._korean_door_probed_stage = probe_view
+                verify_door = True
+                log.info("출구 후보에 접근해 가까운 상호작용 안내와 진입 가능 여부를 확인합니다.")
+        if korean or get_control_backend(cfg) == "cloud" or cfg.weekly_divergent_stable_mode:
             stable_mode = True
         window = Screenshot.get_window(cfg.game_title_name)
-        win_x, _, width, _ = Screenshot.get_window_region(window)
+        win_x, _, width, height = Screenshot.get_window_region(window)
         screen_center_x = win_x + width // 2
-        tolerance = width // 10  # 屏幕宽度10%作为容差
+        if stable_mode and stage and stage.station == "boss":
+            tolerance = max(20, width // 20)
+        else:
+            tolerance = width // 10  # 屏幕宽度10%作为容差
 
-        result = self.detect_random_door()
+        result = initial_result
+        if result is None:
+            low_confidence_event_exit = bool(
+                korean and stage and du.stage_route(stage.station) == "event"
+            )
+            result = self.detect_random_door(
+                threshold=0.01 if low_confidence_event_exit else (0.30 if korean else 0.01),
+            )
         if not result:
             log.debug("未检测到随意门")
             return False
 
         top_left, bottom_right = result
         door_center_x = (top_left[0] + bottom_right[0]) // 2
+
+        if verify_door:
+            turn = getattr(auto.input_handler, "turn_camera", None)
+            nearby_door = False
+            for step in range(11):
+                self.check_korean_navigation_watchdog()
+                frame = self.korean_frame(areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_DOOR_LABEL,
+                                                 du.KOREAN_WORLD_EVENT_LABEL))
+                if self.open_korean_door(frame, frame.stage() or stage, door_candidate=initial_result):
+                    return True
+                door = self.detect_random_door(threshold=0.30)
+                using_last_candidate = False
+                if not door:
+                    if step > 4:
+                        break
+                    # A door can leave the detector after camera alignment even
+                    # though the character has not reached it. Keep the confirmed
+                    # candidate briefly and advance in the now-aligned view.
+                    door = initial_result
+                    using_last_candidate = True
+                left, right = door
+                offset = 0 if using_last_candidate else (left[0] + right[0]) // 2 - screen_center_x
+                nearby_door = (
+                    abs(offset) <= tolerance
+                    and (self.calculate_area(left, right) >= width * height * 0.015
+                         or (using_last_candidate and step >= 4))
+                )
+                if step == 10:
+                    break
+                if abs(offset) > tolerance:
+                    delta = max(55, min(300, abs(offset) // 3))
+                    if not turn or not turn(window._hWnd, delta if offset > 0 else -delta):
+                        break
+                elif auto.press_key("w", 0.45) is False:
+                    break
+            if nearby_door:
+                # The last step can put the door close enough to clip the label.
+                if auto.press_key(interact_key) is not False:
+                    log.info("화면 중앙의 가까운 출구에 F를 한 번 입력하고 전환을 확인합니다.")
+                    time.sleep(0.6)
+                    for _ in range(4):
+                        frame = self.korean_frame()
+                        if (frame.is_route_selection() or frame.find("mask_level_popup", "level_up")
+                                or frame.find("mask_level_close", "close")):
+                            self._korean_door_locked = False
+                            return True
+                        observed_stage = frame.stage()
+                        if observed_stage and observed_stage.progress != stage.progress:
+                            if self.has_stage_changed():
+                                self._korean_door_locked = False
+                                return True
+                        time.sleep(0.5)
+            log.info("확인한 출구에서 상호작용 안내가 없어 사건 탐색을 계속합니다.")
+            if stage and stage.station == "reward" and self.korean_reward_event_pending(
+                    self.korean_frame(capture=False, areas=(du.KOREAN_WORLD_EVENT_PROGRESS,)).world_event_progress()):
+                self._korean_door_locked = True
+                log.info("분홍 출구 앞까지 접근·상호작용을 시도했지만 구역이 유지되어 잠김으로 판정합니다.")
+            return False
 
         if abs(door_center_x - screen_center_x) <= tolerance:
             log.debug("随意门已在屏幕中间")
@@ -1284,10 +4505,46 @@ class DivergentUniverse:
 
             if stable_mode:
                 start_time = time.monotonic()
+                turn = getattr(auto.input_handler, "turn_camera", None) if korean else None
                 while time.monotonic() - start_time < 10:
-                    auto.press_key(key, wait_time=0.15)
+                    self.check_korean_navigation_watchdog()
+                    if korean:
+                        # Rotate the view toward a distant exit instead of
+                        # strafing away from a door near the screen edge.
+                        if stage and stage.station == "boss" and turn:
+                            # Keep the player on the current path while aiming
+                            # at the physical exit; strafing toward a side-view
+                            # door can push the player into the shop facade.
+                            offset = door_center_x - screen_center_x
+                            delta = max(55, min(240, abs(offset) // 3))
+                            if not turn(window._hWnd, delta if offset > 0 else -delta):
+                                return False
+                        elif stage and stage.station == "boss":
+                            offset = door_center_x - screen_center_x
+                            key = "a" if offset < 0 else "d"
+                            auto.press_key(key, wait_time=0.45)
+                        elif turn:
+                            offset = door_center_x - screen_center_x
+                            delta = max(55, min(240, abs(offset) // 3))
+                            if not turn(window._hWnd, delta if offset > 0 else -delta):
+                                return False
+                        else:
+                            key = "a" if door_center_x < screen_center_x else "d"
+                            auto.press_key(key, wait_time=0.15)
+                    else:
+                        auto.press_key(key, wait_time=0.15)
                     result = self.detect_random_door()
+                    if korean and not result:
+                        result = self.detect_random_door()
                     if not result:
+                        if (korean and stage and stage.station == "boss"
+                                and self.interact_prompt(interact_key, compact=True, threshold=0.45)):
+                            log.info("보스 출구가 화면 중앙 접근 중 YOLO에서 사라졌지만 F 안내가 보여 문 추적을 계속합니다.")
+                            break
+                        if (korean and stage and stage.progress == (5, 13)
+                                and stage.station == "event"):
+                            if auto.press_key("w", 0.45) is False:
+                                raise RuntimeError("5/13 출구 쪽 전진 입력이 실패했습니다.")
                         return False
                     top_left, bottom_right = result
                     door_center_x = (top_left[0] + bottom_right[0]) // 2
@@ -1299,6 +4556,8 @@ class DivergentUniverse:
                 try:
                     start_time = time.monotonic()
                     while time.monotonic() - start_time < 10:
+                        if korean:
+                            self.check_korean_navigation_watchdog()
                         time.sleep(0.1)
                         result = self.detect_random_door()
                         if not result:
@@ -1312,10 +4571,14 @@ class DivergentUniverse:
                     auto.press_key_up(key)
 
         # 向随意门走去，边走边检测交互键和门的位置
-        interact_key = cfg.get_game_hotkey("hotkey_interact", "f")
         door_crop = (1146 / 1920, 585 / 1080, 57 / 1920, 57 / 1080)
 
-        if stable_mode:
+        if stable_mode and stage and stage.station == "forge":
+            # The Korean forge exit is a narrow physical door; the usual 1/15
+            # tolerance leaves a visible ~30 px miss uncorrected and the player
+            # walks past its interaction plane.
+            fine_tolerance = max(12, width // 40)
+        elif stable_mode:
             fine_tolerance = width // 15
         else:
             fine_tolerance = width // 12  # 屏幕宽度10%作为容差
@@ -1330,17 +4593,81 @@ class DivergentUniverse:
         if stable_mode:
             timeout = 60
 
+        previous_door_area = None
+        centered_stalls = 0
+        next_door_label_probe = 0.0
         try:
             start_time = time.monotonic()
             # time.sleep(1)
             while time.monotonic() - start_time < timeout:
-                if self.interact_prompt(interact_key, compact=True):
+                if korean:
+                    self.check_korean_navigation_watchdog()
+                if self.interact_prompt(
+                        interact_key, compact=True,
+                        threshold=(0.45 if stage and stage.station == "boss" else 0.55) if korean else 0.9):
                     if not stable_mode:
                         auto.press_key_up("w")
                     if korean:
                         frame = self.korean_frame()
-                        if self.open_korean_door(frame, frame.stage()):
+                        if self.open_korean_door(frame, frame.stage(), door_candidate=result):
                             return True
+                        if (stage and getattr(self, "_korean_visual_exit_rejected", None) == stage.progress):
+                            if du.stage_route(stage.station) == "walk" and self.pass_korean_walk_exit(stage):
+                                return True
+                            return False
+                        if stage and du.stage_route(stage.station) == "walk":
+                            if self.pass_korean_walk_exit(stage):
+                                return True
+                        if stage and stage.station == "boss":
+                            # In the Korean final-boss room the exit prompt can
+                            # be visible before the door sprite grows large
+                            # enough for the generic proximity-area heuristic.
+                            # Use that prompt as the interaction signal itself.
+                            if auto.press_key(interact_key) is False:
+                                raise RuntimeError("보스 구역 출구 F 입력을 보내지 못했습니다.")
+                            log.info("보스 출구 앞에서 짧게 전진하며 상호작용을 다시 시도합니다.")
+                            for _ in range(4):
+                                exit_door = self.detect_korean_final_boss_exit()
+                                if exit_door:
+                                    left, right = exit_door
+                                    door_offset = (left[0] + right[0]) // 2 - screen_center_x
+                                    if abs(door_offset) > tolerance:
+                                        turn = getattr(auto.input_handler, "turn_camera", None)
+                                        delta = max(45, min(120, abs(door_offset) // 3))
+                                        if not turn or not turn(window._hWnd, delta if door_offset > 0 else -delta):
+                                            raise RuntimeError("보스 구역 출구 카메라 정렬 입력을 보내지 못했습니다.")
+                                # Boss exits can sit at the top of a long stairway.
+                                # A short tap repeatedly re-triggers F from too far away;
+                                # advance far enough to reach the interaction plane.
+                                if auto.press_key("w", 1.5) is False:
+                                    raise RuntimeError("보스 구역 출구 통과 전진 입력을 보내지 못했습니다.")
+                                if auto.press_key(interact_key) is False:
+                                    raise RuntimeError("보스 구역 출구 F 입력을 보내지 못했습니다.")
+                                time.sleep(0.5)
+                                after = self.korean_frame()
+                                if (after.is_report() or after.is_route_selection()
+                                        or after.find("mask_level_popup", "level_up")
+                                        or after.find("mask_level_close", "close")):
+                                    return True
+                                observed_stage = after.stage()
+                                if observed_stage and observed_stage.progress != stage.progress:
+                                    if self.has_stage_changed():
+                                        return True
+                                time.sleep(0.5)
+                            return False
+                        if stage and stage.station == "forge":
+                            if auto.press_key(interact_key) is False:
+                                raise RuntimeError("주조 구역 출구의 상호작용 키 입력이 실패했습니다.")
+                            time.sleep(0.35)
+                            if self.has_stage_changed():
+                                log.info("주조 구역 출구 안내를 인식해 F 입력 후 다음 구역 진행을 확인했습니다.")
+                                return True
+                            if auto.press_key("w", 3.0) is False:
+                                raise RuntimeError("주조 구역 출구를 통과하는 전진 입력이 실패했습니다.")
+                            time.sleep(0.35)
+                            if self.has_stage_changed():
+                                log.info("주조 구역 출구 안내에서 F 입력 후 앞으로 통과해 다음 구역 진행을 확인했습니다.")
+                                return True
                         door = None
                     else:
                         door = auto.find_element("./assets/images/screen/divergent_universe/door.png", "image", 0.9, crop=door_crop)
@@ -1360,15 +4687,49 @@ class DivergentUniverse:
 
                 # 检测随意门位置，细微调整方向
                 result = self.detect_random_door()
+                if korean and not result:
+                    result = self.detect_random_door()
                 if not result:
                     return False
                 top_left, bottom_right = result
                 door_center_x = (top_left[0] + bottom_right[0]) // 2
                 offset = door_center_x - screen_center_x
+                if (korean and self.calculate_area(top_left, bottom_right) >= width * width * 0.075
+                        and time.monotonic() >= next_door_label_probe):
+                    frame = self.korean_frame(capture=False, areas=(du.KOREAN_STAGE_AREA, du.KOREAN_WORLD_DOOR_LABEL))
+                    if self.open_korean_door(frame, frame.stage(), door_candidate=result):
+                        return True
+                    next_door_label_probe = time.monotonic() + 1
+                    if (stage and stage.station == "boss" and abs(offset) <= tolerance
+                            and self.calculate_area(top_left, bottom_right) >= width * width * 0.10
+                            and time.monotonic() >= getattr(self, "_korean_next_boss_exit_probe", 0)):
+                        self._korean_next_boss_exit_probe = time.monotonic() + 10
+                        if auto.press_key(interact_key) is False:
+                            raise RuntimeError("가까운 보스 구역 출구의 상호작용 입력을 보내지 못했습니다.")
+                        if auto.press_key("w", 2.0) is False:
+                            raise RuntimeError("보스 구역 출구 상호작용 뒤 통과 입력을 보내지 못했습니다.")
+                        log.info("가까운 보스 구역 출구에 F 입력 후 앞으로 통과. 정산 화면을 확인합니다.")
+                        for _ in range(4):
+                            time.sleep(0.6)
+                            after = self.korean_frame()
+                            if after.is_report() or after.find("mask_level_popup", "level_up") or after.is_route_selection():
+                                return True
+                        continue
 
                 if abs(offset) > fine_tolerance:
+                    previous_door_area = None
+                    centered_stalls = 0
                     adjust_key = "a" if offset < 0 else "d"
-                    if stable_mode:
+                    if (korean and stage and stage.progress == (5, 13)
+                            and stage.station == "event"):
+                        turn = getattr(auto.input_handler, "turn_camera", None)
+                        if turn:
+                            delta = max(45, min(180, abs(offset) // 3))
+                            if not turn(window._hWnd, delta if offset > 0 else -delta):
+                                return False
+                        if auto.press_key("w", 0.45) is False:
+                            raise RuntimeError("5/13 출구 정면으로 전진하지 못했습니다.")
+                    elif stable_mode:
                         auto.press_key_down("w")
                     try:
                         auto.press_key(adjust_key, wait_time=0.15)
@@ -1376,6 +4737,62 @@ class DivergentUniverse:
                         if stable_mode:
                             auto.press_key_up("w")
                 else:
+                    if korean:
+                        door_area = self.calculate_area(top_left, bottom_right)
+                        minimum_nearby_area = (width * height * 0.015
+                                               if stage and stage.station == "reward"
+                                               else width * height * 0.025
+                                               if stage and stage.station == "forge"
+                                               else width * width * 0.12)
+                        if (door_area >= minimum_nearby_area and previous_door_area is not None
+                                and door_area <= previous_door_area * 1.03):
+                            centered_stalls += 1
+                        else:
+                            centered_stalls = 0
+                        previous_door_area = door_area
+                        if centered_stalls >= 3:
+                            if stage and stage.station in ("forge", "reward"):
+                                if auto.press_key(interact_key) is False:
+                                    raise RuntimeError("구역 출구 문 상호작용 입력이 실패했습니다.")
+                                time.sleep(0.35)
+                                if self.has_stage_changed():
+                                    log.info("구역 출구 문에 F 입력 후 다음 구역 진행을 확인했습니다.")
+                                    return True
+                                if stage.station == "forge" and self.nearby_korean_event(interact_key):
+                                    log.info("주조 구역 문 입력 뒤 사건 안내가 확인되어 이 후보를 제외합니다.")
+                                    return False
+                                if auto.press_key("w", 0.75) is False:
+                                    raise RuntimeError("구역 출구를 통과하는 전진 입력이 실패했습니다.")
+                                if self.has_stage_changed():
+                                    log.info("주조 구역 출구를 향해 전진한 뒤 다음 구역 진행을 확인했습니다.")
+                                    return True
+                                centered_stalls = 0
+                                previous_door_area = None
+                                log.info("출구 문에서 진행 안내가 없어 전진 통과를 시도합니다.")
+                                continue
+                            if stage and stage.progress == (5, 13) and stage.station == "event":
+                                if auto.press_key("w", 0.60) is False:
+                                    raise RuntimeError("5/13 출구를 통과하는 전진 입력이 실패했습니다.")
+                                centered_stalls = 0
+                                previous_door_area = None
+                                log.info("5/13 출구가 정면에 있지만 가까워지지 않아 앞으로 통과를 재시도합니다.")
+                                continue
+                            for attempt in range(2):
+                                if auto.press_key(interact_key) is False:
+                                    raise RuntimeError("가까운 어디로나 문의 상호작용 키 입력을 보내지 못했습니다.")
+                                time.sleep(0.35)
+                                if stage and stage.station == "forge" and self.has_stage_changed():
+                                    log.info("주조 구역 출구에 F 입력 후 다음 구역 진행을 확인했습니다.")
+                                    return True
+                                if stage and du.stage_route(stage.station) not in ("event", "forge") and self.has_stage_changed():
+                                    return True
+                                if attempt == 0:
+                                    frame = self.korean_frame()
+                                    if frame.world_event_prompt(interact_key):
+                                        log.info("가까운 문 옆에서 사건 안내를 확인했습니다.")
+                                        return False
+                            log.info("가까운 어디로나 문에 상호작용 안내가 없어 전진을 중단합니다.")
+                            return False
                     if stable_mode:
                         auto.press_key("w")
         finally:
@@ -1388,7 +4805,28 @@ class DivergentUniverse:
         korean = du.game_language(cfg) == "ko_KR"
         if korean:
             frame = frame or self.korean_frame()
+            leave_buttons = frame.leave_confirmation_buttons()
+            if isinstance(leave_buttons, dict) and leave_buttons:
+                choice = "confirm" if getattr(self, "_korean_navigation_leave_pending", False) else "cancel"
+                position = leave_buttons.get(choice)
+                if position and auto.click_element_with_pos(position):
+                    log.info(
+                        "12분 저장 재시도에서 나가기 확인을 선택합니다."
+                        if choice == "confirm" else
+                        "일반 진행 중 우발적으로 열린 나가기 확인을 취소합니다."
+                    )
+                    return True
+                if choice == "cancel" and auto.press_key("esc") is not False:
+                    log.info("나가기 확인의 취소 버튼을 못 찾아 Esc로 취소했습니다.")
+                    return True
+                raise RuntimeError("탐사 나가기 확인창을 안전하게 처리하지 못했습니다.")
+            if self.handle_korean_train_supply(frame):
+                return True
             found = frame.find("title")
+            if not found and any(
+                    du.compact(text) == "기물버리기" and score >= 0.40
+                    for _, (text, score) in frame.in_area(du.KOREAN_AREAS["title"])):
+                found = ("discard_curio", None)
             if not found and frame.station_card_replacement_kind:
                 found = ("station_card", None)
             if not found and frame.is_route_selection():
@@ -1401,6 +4839,16 @@ class DivergentUniverse:
             found = du.find_text(auto, cfg, "title")
         if not found:
             if korean:
+                # A resumed cycle run can open on the save-management panel. Leave that
+                # panel without choosing settlement, which would end the saved exploration.
+                rows = frame.in_area(du.KOREAN_EVENT_PANEL)
+                labels = {du.compact(text) for _, (text, score) in rows if score >= du.MIN_CONFIDENCE}
+                if {"차분화우주:주기연산", "나가기", "종료및결산"} <= labels:
+                    if not auto.click_element("나가기", "text", max_retries=2, include=True):
+                        raise RuntimeError("저장된 주기 연산 화면에서 나가기 선택을 확인하지 못했습니다.")
+                    self._korean_selection = None
+                    log.info("저장된 주기 연산을 유지하고 관리 화면에서 나왔습니다.")
+                    return True
                 self._korean_selection = None
             return False
 
@@ -1443,8 +4891,8 @@ class DivergentUniverse:
             self._korean_event_progress = now, now, actions, text
             return
         started, changed, previous_actions, previous_text = self._korean_event_progress
-        if now - started > 180:
-            raise RuntimeError("사건을 3분 안에 마치지 못했습니다.")
+        if now - started > 1200:
+            raise RuntimeError("사건 대화가 20분 안에 끝나지 않았습니다.")
         new_action = bool(set(actions) - set(previous_actions))
         new_text = text and previous_text and SequenceMatcher(None, previous_text, text, autojunk=False).ratio() < 0.92
         if new_action or new_text:
@@ -1463,11 +4911,36 @@ class DivergentUniverse:
         now = time.monotonic()
         if title == "event":
             self.check_korean_event_progress(frame, now)
+        reward_sample = (du.korean_reward_card_sample(frame.image)
+                         if title in {"blessing", "equation", "curio"} else None)
         if self._korean_selection is None or self._korean_selection[0] != title:
             self._korean_selection = title, now
+            self._korean_reward_before_confirm = None
+            self._n150_card_selected_title = None
             log.info(f"차분화 우주 선택 화면 {title}")
-        elif title != "event" and now - self._korean_selection[1] > 45:
+        elif (reward_sample is not None and self._korean_reward_before_confirm is not None
+                and np.mean(np.abs(reward_sample - self._korean_reward_before_confirm)) >= 12):
+            self._korean_selection = title, now
+            self._korean_reward_before_confirm = None
+            # Each bonus blessing choice is a new card set even though the
+            # selection title remains "blessing". Require a fresh card click
+            # before confirming it; otherwise the confirm button stays disabled.
+            self._n150_card_selected_title = None
+            retries = getattr(self, "_n150_confirm_retries", {})
+            retries[title] = 0
+            self._n150_confirm_retries = retries
+            if self._n150_last_confirm and self._n150_last_confirm[0] == title:
+                elapsed = (now - self._n150_last_confirm[1]) * 1000
+                log.debug(f"N150 {title} 확인 클릭→다음 카드 화면 감지={elapsed:.0f}ms")
+                self._n150_last_confirm = None
+            log.info(f"다음 {title} 카드 구성 확인")
+        elif title != "event" and now - self._korean_selection[1] > KOREAN_SELECTION_TIMEOUT:
             if title == "next_station":
+                pending_before = self._korean_route_pending
+                if pending_before:
+                    self.confirm_korean_route(frame)
+                    if self._korean_route_pending != pending_before:
+                        return
                 cards = [station for station, _ in frame.route_choices()]
                 confirm = "인식함" if frame.route_confirmation() else "인식하지 못함"
                 raise RuntimeError(f"다음 행선지를 확정하지 못했습니다. 인식한 카드 {cards}, 확인 버튼 {confirm}.")
@@ -1478,10 +4951,14 @@ class DivergentUniverse:
             raise RuntimeError(f"선택 화면에서 진행하지 못했습니다 ({title}).")
 
         if title == "mask":
-            confirmation = frame.mask_confirmation()
+            confirmation = frame.mask_confirmation() or frame.find("mask_action", "confirm")
             if confirmation:
                 if not auto.click_element_with_pos(confirmation[1]):
                     raise RuntimeError("가면 선택 화면의 확인 버튼을 클릭하지 못했습니다.")
+                last_confirm = getattr(self, "_n150_last_confirm", None)
+                if not last_confirm or last_confirm[0] != title:
+                    self._n150_last_confirm = title, now
+                    self._korean_selection = title, now
                 return
             mask = frame.find("mask_action", "choose_mask")
             if mask:
@@ -1494,7 +4971,7 @@ class DivergentUniverse:
             return
 
         if title in {"shop", "workbench"}:
-            auto.press_key("esc")
+            log.info("작업대/상점 화면은 목표로 상호작용하지 않고 저장 구역의 재개·시간 초과 처리를 기다립니다.")
             return
 
         if title == "event":
@@ -1503,6 +4980,27 @@ class DivergentUniverse:
 
         if title == "next_station":
             self.process_korean_station(frame)
+            return
+        if title == "discard_curio":
+            if not self._korean_discard_selected:
+                if not auto.click_element(du.n150_area(405, 225, 215, 330), "crop"):
+                    raise RuntimeError("기물 버리기 화면에서 중앙 기물을 선택하지 못했습니다.")
+                self._korean_discard_selected = True
+                log.info("기물 버리기 화면에서 중앙 기물 선택")
+                return
+            confirmation = frame.find("discard_confirm", "discard")
+            if not confirmation:
+                buttons = [box for box, (text, score) in frame.in_area(du.KOREAN_AREAS["discard_confirm"])
+                           if du.compact(text).endswith("버리기") and score >= 0.40]
+                if len(buttons) == 1:
+                    confirmation = ("discard", auto.calculate_text_position(buttons[0], relative=False))
+            if confirmation:
+                if not auto.click_element_with_pos(confirmation[1]):
+                    raise RuntimeError("기물 버리기 확인 버튼을 클릭하지 못했습니다.")
+                self._korean_discard_selected = False
+                log.info("선택된 기물 버리기 확인 입력")
+                return
+            log.info("기물 버리기 선택 상태를 확인했습니다. 확인 버튼을 다시 찾습니다.")
             return
 
         confirm = {
@@ -1519,18 +5017,60 @@ class DivergentUniverse:
                 self.process_korean_shop_card_upgrade(frame)
                 return
             if not frame.find("card_upgrade"):
+                if frame.has_selected_station_card() and not frame.selected_shop_card():
+                    confirmation = frame.find(confirm, "confirm")
+                    if confirmation and not auto.click_element_with_pos(confirmation[1]):
+                        raise RuntimeError("미리 선택된 구역 카드 확인을 클릭하지 못했습니다.")
                 return
             choice = du.n150_area(62, 166, 95, 80)
         else:
-            # The first card occupies this strip in both the 2- and 3-card layouts.
-            choice = du.n150_area(295, 305, 70, 112)
-        if frame.find(confirm, "confirm") and auto.click_element(choice, "crop", take_screenshot=False):
+            # Click the leftmost visible card title. Normalized card crops can
+            # drift when the game window is letterboxed or DPI-scaled, and OCR
+            # sometimes misses the first title.
+            card_rows = frame.in_area(du.n150_area(100, 320, 840, 160))
+            candidates = [
+                (box, text, score) for box, (text, score) in card_rows
+                if score >= du.MIN_CONFIDENCE and du.compact(text)
+            ]
+            if not candidates:
+                # The game briefly hides cards between consecutive bonus
+                # blessing choices. Clear the per-title selection latch so an
+                # identical next card set is selected again after it appears.
+                if title in {"blessing", "equation", "curio"}:
+                    self._n150_card_selected_title = None
+                log.warning(f"{title} 선택 화면에서 첫 카드 제목을 찾지 못해 확인 입력을 보류합니다.")
+                return
+            box, card_name, _ = min(
+                candidates,
+                key=lambda item: (
+                    abs(sum(point[1] for point in item[0]) / 4 - frame.resolution[1] * 0.48),
+                    sum(point[0] for point in item[0]) / 4,
+                ),
+            )
+            choice = auto.calculate_text_position(box, relative=False)
+            if getattr(self, "_n150_card_selected_title", None) != title:
+                if not auto.click_element_with_pos(choice):
+                    return
+                self._n150_card_selected_title = title
+                log.info(f"{title} 왼쪽 OCR 카드 선택: {du.compact(card_name)}")
+        if title == "station_card":
+            selected = frame.find(confirm, "confirm") and auto.click_element(choice, "crop")
+        else:
+            selected = True
+        if selected:
             time.sleep(0.30)
             button_area = du.KOREAN_AREAS.get(confirm, du.PROBES[confirm].area)
             refreshed = du.KoreanFrame(auto, areas=(du.KOREAN_AREAS["title"], button_area))
             button = refreshed.find(confirm, "confirm")
             if button:
-                auto.click_element_with_pos(button[1])
+                started = time.monotonic()
+                if auto.click_element_with_pos(button[1]):
+                    self._n150_last_confirm = title, started
+                    self._korean_reward_before_confirm = reward_sample
+                    if title in {"equation", "blessing", "curio"}:
+                        retries = getattr(self, "_n150_confirm_retries", {})
+                        retries[title] = 0
+                        self._n150_confirm_retries = retries
 
     def process_korean_card_replacement(self, frame):
         confirmation = frame.card_replacement_confirmation()
@@ -1544,6 +5084,7 @@ class DivergentUniverse:
             raise RuntimeError("구역 변경 확인을 두 번 눌렀지만 화면이 바뀌지 않았습니다.")
         if not auto.click_element_with_pos(confirmation):
             raise RuntimeError("구역 변경 확인을 클릭하지 못했습니다.")
+        self._n150_last_confirm = "station_card", now
         self._korean_card_replacement_confirm = attempts + 1, now
         log.info(f"{frame.station_card_replacement_kind} 구역 변경 확인 입력 ({attempts + 1}/2)")
 
@@ -1576,7 +5117,15 @@ class DivergentUniverse:
         choices = frame.route_choices()
         if choices:
             station, pos = min(choices, key=lambda choice: priorities.get(choice[0], 100))
-            if not auto.click_element_with_pos(pos):
+            offset = (0, 0)
+            if auto.screenshot is not None:
+                width, height = auto.screenshot.size
+                viewport_height = height * getattr(frame, "viewport", (0, 0, 1, 1))[3]
+                # OCR finds the station label at the card's lower edge. Click
+                # nearer the card body: on letterboxed windows the edge click
+                # can miss the game's selection hitbox entirely.
+                offset = (-round(width * 0.047), -round(viewport_height * 0.065))
+            if not auto.click_element_with_pos(pos, offset=offset):
                 return
         elif auto.click_element("./assets/images/screen/divergent_universe/ko_boss_card.png", "image",
                                 0.87, crop=du.n150_area(460, 335, 105, 122), scale_range=(0.8, 1.2)):
@@ -1598,17 +5147,25 @@ class DivergentUniverse:
         if attempts >= 2:
             raise RuntimeError(f"다음 행선지 확인을 두 번 눌렀지만 화면이 그대로입니다 ({station}).")
         source, position = confirmation
-        if not auto.click_element_with_pos(position):
-            raise RuntimeError("다음 행선지 확인 버튼을 찾았지만 클릭을 전송하지 못했습니다.")
+        if attempts == 0:
+            if not auto.click_element_with_pos(position):
+                raise RuntimeError("다음 행선지 확인 버튼을 찾았지만 클릭을 전송하지 못했습니다.")
+        else:
+            # Some client setups accept the route card click but ignore mouse
+            # clicks on the confirmation control. Keyboard confirm is a safe
+            # fallback while the verified route-selection screen is still open.
+            if auto.press_key("enter") is False:
+                raise RuntimeError("다음 행선지 Enter 확인 키 입력을 보내지 못했습니다.")
         self._korean_route_pending = station, attempts + 1
-        log.info(f"다음 행선지 확인 입력 {station} ({source}, {attempts + 1}/2)")
+        method = source if attempts == 0 else "Enter 대체 입력"
+        log.info(f"다음 행선지 확인 입력 {station} ({method}, {attempts + 1}/2)")
         time.sleep(0.65)
 
     def pending_korean_event_confirmation(self, frame):
         if self._korean_event_choice is None:
             return None
         _, pressed_at = self._korean_event_choice
-        if time.monotonic() - pressed_at >= 15:
+        if time.monotonic() - pressed_at >= 120:
             self._korean_event_choice = None
             return None
         return frame.event_choice_confirmation()
@@ -1631,9 +5188,13 @@ class DivergentUniverse:
                 log.info(f"사건 버튼 입력 {label}")
                 return
 
-        if frame.event_choices:
-            station, _, position = frame.event_choices[-1]
-            signature = tuple(text for _, text, _ in frame.event_choices)
+        if frame.event_choices or frame.event_leave_choice:
+            if frame.event_choices:
+                station, _, position = frame.event_choices[-1]
+                signature = tuple(text for _, text, _ in frame.event_choices)
+            else:
+                station, position = None, frame.event_leave_choice
+                signature = ("떠난다",)
             if self._korean_event_choice and self._korean_event_choice[0] == signature:
                 return
             if not auto.click_element_with_pos(position):
@@ -2286,6 +5847,18 @@ class DivergentUniverse:
             if level_up and auto.click_element_with_pos(level_up[1]):
                 log.info("가면 레벨업 알림 닫기")
                 return True
+            if first_clear := frame.find("first_clear_close"):
+                if auto.click_element_with_pos(first_clear[1]):
+                    log.info("첫 클리어 보상 팝업 닫기")
+                    return True
+            if frame.find("du_update_close"):
+                if auto.click_element(du.n150_area(30, 561, 24, 24), "crop", take_screenshot=False):
+                    log.info("차분화 우주 업데이트 안내 닫기")
+                    return True
+            if frame.find("score_reward_popup") and frame.find("score_reward_rules"):
+                if auto.click_element(du.n150_area(947, 260, 42, 41), "crop", take_screenshot=False):
+                    log.info("점수 보상 화면 닫기")
+                    return True
             found = frame.find("close_popup")
             return bool(found and auto.click_element_with_pos(found[1]))
         if auto.click_element(("点击空白处关闭", "点击领取今日补给"), 'text', None, crop=(816 / 1920, 778 / 1080, 284 / 1920, 298 / 1080), include=True):
@@ -2293,14 +5866,86 @@ class DivergentUniverse:
             return True
         return False
 
+    def close_korean_character_reset_panel(self, frame):
+        """Close the character-reset menu and keep its interactable out of door handling."""
+        if not frame or du.game_language(cfg) != "ko_KR":
+            return False
+        rows = getattr(frame, "rows", ())
+        if not isinstance(rows, (tuple, list)):
+            return False
+        text = "".join(
+            du.compact(label) for _, (label, confidence) in rows
+            if confidence >= 0.25
+        )
+        if "캐릭터초기화" not in text:
+            return False
+        if not self.check_click_close(frame):
+            if auto.press_key("esc") is False:
+                log.warning("캐릭터 초기화 패널을 감지했지만 Esc 입력에 실패했습니다.")
+                return False
+            time.sleep(0.3)
+            after = self.korean_frame()
+            after_text = "".join(
+                du.compact(label) for _, (label, confidence) in getattr(after, "rows", ())
+                if confidence >= 0.25
+            )
+            if "캐릭터초기화" in after_text:
+                log.warning("Esc 입력 뒤에도 캐릭터 초기화 패널이 남아 있습니다.")
+                return False
+        log.info("상점 캐릭터 초기화 패널을 닫고 이 상호작용을 출구 후보에서 제외합니다.")
+        return True
+
+    def close_korean_workbench_panel(self, frame):
+        """Recognize the workbench screen without activating its leave control."""
+        if not frame or du.game_language(cfg) != "ko_KR":
+            return False
+        rows = getattr(frame, "rows", ())
+        if not isinstance(rows, (tuple, list)):
+            return False
+        text = "".join(
+            du.compact(label) for _, (label, confidence) in rows
+            if confidence >= 0.30
+        )
+        panel_words = ("방정식덮어쓰기", "축복덮어쓰기", "축복강화", "남은열량")
+        if "창조물작업대" not in text or not any(word in text for word in panel_words):
+            return False
+        # The visible X opens the exploration-leave prompt; it does not dismiss
+        # this screen. Startup handles it as a saved-run recovery state instead.
+        return False
+
+    def cancel_korean_leave_confirmation(self, frame):
+        """Dismiss an accidental leave prompt without abandoning saved progress."""
+        if not frame or du.game_language(cfg) != "ko_KR":
+            return False
+        buttons = frame.leave_confirmation_buttons()
+        if not isinstance(buttons, dict) or not buttons:
+            return False
+        position = buttons.get("cancel")
+        if position and auto.click_element_with_pos(position):
+            log.info("미사용 열량 나가기 확인을 취소해 저장 진행을 유지합니다.")
+            return True
+        if auto.press_key("esc") is not False:
+            log.info("나가기 취소 버튼 OCR 누락을 Esc로 닫고 저장 진행을 유지합니다.")
+            return True
+        return False
+
     def finish_korean_run(self):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             frame = self.korean_frame()
-            if frame.find("lobby_start") or frame.find("mode_page"):
+            if (frame.find("lobby_start") or frame.find("mode_page")
+                    or (self.result is not None and frame.find("world_entry"))):
+                if self.result is not None:
+                    try:
+                        KOREAN_STAGE_TIMER_FILE.unlink(missing_ok=True)
+                    except OSError as error:
+                        raise RuntimeError("완료된 탐사의 구역 타이머를 초기화하지 못했습니다.") from error
                 if self.result is True:
                     self.record_completed_run()
+                self._korean_settlement_returned = True
+                log.info("정산 후 차분화 우주 메인 화면 또는 입구 복귀 확인")
                 return self.result is True
+            self.check_click_close(frame)
             time.sleep(1)
         raise RuntimeError("정산 후 차분화 우주 화면으로 돌아오지 못했습니다.")
 
@@ -2311,6 +5956,8 @@ class DivergentUniverse:
             return False
         self.result = result[0] == "success" if result else None
         self.screenshot = auto.screenshot
+        if self.result is True:
+            log.info("차분화 우주 탐사 성공 정산 확인")
         if self.result is None:
             from module.automation.automation import screenshot_retry_timeout
             from utils.screenshot_util import save_error_screenshot

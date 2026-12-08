@@ -54,6 +54,24 @@ class LocalInput(InputBase):
         except Exception as e:
             self.logger.error(f"鼠标移动出错：{e}")
 
+    def turn_camera(self, hwnd, horizontal_delta, *, vertical_delta=0):
+        """Send a relative move while the game owns foreground input."""
+        import win32api
+        import win32con
+        import win32gui
+
+        pause_ctl.checkpoint()
+        if win32gui.GetForegroundWindow() != hwnd:
+            return False
+        if horizontal_delta or vertical_delta:
+            if not begin_input_dispatch(time.monotonic()):
+                return False
+            win32api.mouse_event(win32con.MOUSEEVENTF_MOVE, horizontal_delta, vertical_delta)
+        return True
+
+    def tilt_camera(self, hwnd, vertical_delta):
+        return self.turn_camera(hwnd, 0, vertical_delta=vertical_delta)
+
     def mouse_drag(self, start_x, start_y, end_x, end_y, duration=0.5, end_pause=0.0, repeats=1):
         '''按住鼠标左键从起点拖动到终点'''
         duration = max(0.0, float(duration or 0.0))

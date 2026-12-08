@@ -654,9 +654,11 @@ def run_sub_task(action, task_override=None):
             return war.start(resume=mode == "temp")
 
     def divergent(mode=None):
-        universe = DivergentUniverse()
         if korean_du:
-            return universe.run_korean(resume=mode == "temp")
+            if mode == "loop":
+                return DivergentUniverse.repeat_korean()
+            return DivergentUniverse().run_korean(resume=mode == "temp")
+        universe = DivergentUniverse()
         if mode == "loop":
             _run_loop_task_with_telemetry("divergentloop", universe.start)
         elif mode == "temp":

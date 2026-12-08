@@ -3002,6 +3002,7 @@ class DivergentUniverse:
         logged_truncated_boss_stage = False
         logged_boss_hud_jitter = False
         stage_verified = False
+        saw_enemy = False
         logged_stage_hud_dropout = False
         aim_offsets = iter((320, -640, 320))
         focus_recovered = False
@@ -3217,6 +3218,8 @@ class DivergentUniverse:
                 if body_center is not None:
                     enemy = (enemy[0] if enemy else "포효의 영구", body_center)
                     log.debug(f"정예 이름표 대신 실제 적 몸체 위치로 조준합니다 ({body_center:.2f}).")
+            if enemy:
+                saw_enemy = True
             boundary = du.korean_boundary_ahead(frame.image)
             target_marker = (
                 du.korean_boss_target_marker(frame.image)
@@ -3526,6 +3529,11 @@ class DivergentUniverse:
                 time.sleep(0.25)
             else:
                 break
+
+        if station == "elite" and stage_verified and not saw_enemy and camera_steps >= camera_scan_limit:
+            log.info("정예 적이 한 바퀴 탐색에도 보이지 않아 저장 복구 전에 출구를 확인합니다.")
+            if self.scan_korean_battle_exit(door_threshold=0.30):
+                return
 
         if station == "boss" and incomplete_boss_objective:
             log.info(

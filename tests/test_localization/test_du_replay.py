@@ -5349,6 +5349,30 @@ def test_elite_approaches_visible_enemy_before_detouring_for_laser(task, monkeyp
     assert obj.process_stage
 
 
+def test_verified_elite_room_scans_for_exit_after_enemy_sweep(task, monkeypatch):
+    obj, auto, _ = task
+    obj.current_stage = "2/13|1|elite"
+    obj.check_korean_navigation_watchdog = Mock()
+    frame = Mock()
+    frame.stage.return_value = du.Stage(2, 13, 1, "elite")
+    frame.world_enemy.return_value = None
+    frame.world_event_progress.return_value = None
+    frame.in_area.return_value = []
+    frame.image = auto.screenshot
+    obj.korean_frame = Mock(return_value=frame)
+    obj.scan_korean_battle_exit = Mock(return_value=True)
+    cfg = obj.process_korean_battle_approach.__func__.__globals__["cfg"]
+    monkeypatch.setattr(cfg, "get_game_hotkey", lambda _name, default: default, raising=False)
+    monkeypatch.setattr(du, "korean_battle_controls", Mock(return_value=(False, None)))
+    monkeypatch.setattr(du, "korean_boss_view_sample", Mock(return_value=None))
+    monkeypatch.setattr(du, "korean_boundary_ahead", Mock(return_value=False))
+
+    obj.process_korean_battle_approach(SimpleNamespace(_hWnd=1), Mock(return_value=True), station="elite")
+
+    obj.scan_korean_battle_exit.assert_called_once_with(door_threshold=0.30)
+    auto.press_mouse.assert_not_called()
+
+
 def test_korean_battle_navigation_keeps_scanning_after_verified_hud_dropout(task, monkeypatch):
     import numpy as np
     from PIL import Image

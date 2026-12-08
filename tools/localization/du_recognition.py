@@ -892,6 +892,13 @@ class KoreanFrame:
             return "confirm", self.auto.calculate_text_position(buttons[0], relative=False)
         return None
 
+    def has_sleeping_door(self):
+        """Recognize the explicit sleeping-door marker in the world view."""
+        return any(
+            confidence >= 0.45 and re.fullmatch(r"z{2,4}", compact(label).casefold())
+            for _, (label, confidence) in self.in_area(n150_area(130, 65, 770, 575))
+        )
+
     def world_enemy(self):
         width, height = self.resolution
         rows = []

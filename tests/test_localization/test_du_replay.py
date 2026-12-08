@@ -3780,6 +3780,7 @@ def test_korean_boss_keeps_scanning_when_saved_hud_is_missing_for_a_frame(task, 
 def test_korean_boss_interacts_with_resurrection_device_before_attack(task, monkeypatch):
     obj, auto, _ = task
     frame = Mock()
+    frame.world_enemy.return_value = None
     frame.truncated_boss_progress.return_value = (4, 13)
     frame.world_event_progress.return_value = (0, 3)
     frame.world_interactable_target.return_value = "부활장치"
@@ -3810,6 +3811,7 @@ def test_korean_boss_interacts_with_resurrection_device_before_attack(task, monk
 def test_korean_boss_centers_resurrection_device_before_using_f_prompt(task, monkeypatch):
     obj, auto, _ = task
     frame = Mock()
+    frame.world_enemy.return_value = None
     frame.truncated_boss_progress.return_value = (4, 13)
     frame.world_event_progress.return_value = (0, 3)
     frame.world_interactable_target.return_value = "부활장치"
@@ -3822,7 +3824,7 @@ def test_korean_boss_centers_resurrection_device_before_using_f_prompt(task, mon
     auto.press_key.return_value = True
     monkeypatch.setattr(
         du, "korean_battle_controls",
-        Mock(side_effect=[(False, False), (False, False), (True, True)]),
+        Mock(side_effect=[(False, False)] * 4 + [(True, True)]),
     )
     monkeypatch.setattr(
         obj.process_korean_battle_approach.__func__.__globals__["cfg"],
@@ -3842,6 +3844,7 @@ def test_korean_boss_centers_resurrection_device_before_using_f_prompt(task, mon
 def test_korean_boss_approaches_visible_resurrection_device_when_not_in_interact_range(task, monkeypatch):
     obj, auto, _ = task
     frame = Mock()
+    frame.world_enemy.return_value = None
     frame.truncated_boss_progress.return_value = (4, 13)
     frame.world_event_progress.return_value = (0, 3)
     frame.world_interactable_target.return_value = "부활장치"
@@ -4806,6 +4809,51 @@ def test_korean_loop_retries_elite_search_while_stage_remains_unchanged(task, mo
     obj.process_battle_stage.assert_called_once_with(
         station_override="elite", expected_station="elite", expected_progress=(2, 13),
     )
+
+
+@pytest.mark.parametrize("aged, enemy", [(True, ("Lv78데이브레이크스", 0.5)), (False, None)])
+def test_pending_boss_encounter_runs_before_exit_or_reentry(task, monkeypatch, aged, enemy):
+    obj, _, _ = task
+    stage = du.Stage(4, 13, 1, "boss")
+    frame = Mock(rows=[])
+    frame.find.return_value = None
+    frame.mask_confirmation.return_value = False
+    frame.world_enemy.return_value = enemy
+    frame.has_sleeping_door.return_value = not enemy
+    obj.korean_frame = Mock(return_value=frame)
+    obj.close_korean_workbench_panel = Mock(return_value=False)
+    obj.close_korean_character_reset_panel = Mock(return_value=False)
+    obj.resume_korean_battle_pause = Mock(return_value=False)
+    obj.check_korean_settlement = Mock(side_effect=[False, True])
+    obj.finish_korean_run = Mock(return_value=True)
+    obj.read_korean_stage = Mock(return_value=stage)
+    obj.restore_saved_final_boss_stage = Mock(return_value=None)
+    obj.load_korean_stage_timer = Mock(return_value=10.0 if aged else None)
+    obj.save_korean_stage_timer = Mock()
+    obj.recover_korean_navigation = Mock()
+    obj.open_korean_door = Mock()
+    obj.process_battle_stage = Mock()
+    clock = obj.loop.__func__.__globals__["time"]
+    monkeypatch.setattr(clock, "monotonic", lambda: 1000.0)
+    monkeypatch.setattr(clock, "time", lambda: 1000.0, raising=False)
+    monkeypatch.setattr(du, "korean_battle_controls", Mock(return_value=(False, None)))
+
+    assert obj.loop(resume=True)
+    obj.process_battle_stage.assert_called_once_with(
+        station_override="boss", expected_station="boss", expected_progress=(4, 13),
+    )
+    obj.recover_korean_navigation.assert_not_called()
+    obj.open_korean_door.assert_not_called()
+    assert obj._korean_post_battle_progress is None
+
+
+def test_sleeping_door_marker_ignores_single_z_and_hud_text(task):
+    _, auto, _ = task
+    set_ocr(auto, row("Z", x=400, y=265), row("Zzz", x=40, y=32))
+    assert not du.KoreanFrame(auto, capture=False).has_sleeping_door()
+
+    set_ocr(auto, row("Zzz", x=400, y=265))
+    assert du.KoreanFrame(auto, capture=False).has_sleeping_door()
 
 
 def test_korean_loop_resumes_an_already_open_combat_pause(task, monkeypatch):

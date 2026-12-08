@@ -3170,7 +3170,9 @@ class DivergentUniverse:
             combat_hud, auto_state = du.korean_battle_controls(frame.image)
             confirmed_combat = combat_hud and auto_state is not None
             if (station == "battle" and incomplete_boss_objective
-                    and battle_objective_scans >= 4 and not confirmed_combat and not enemy):
+                    and battle_objective_scans >= 4 and not confirmed_combat and not enemy
+                    and camera_steps >= camera_scan_limit
+                    and frame.has_sleeping_door() is not True):
                 log.info(
                     f"전투 UI와 적 이름표가 {battle_objective_scans}회 확인되지 않았고 "
                     f"목표 {objective_progress}가 남아 사건/목표를 찾습니다."
@@ -3394,7 +3396,9 @@ class DivergentUniverse:
                     time.sleep(0.25)
                     continue
                 attacked = False
-                if scans_since_move >= 6 or blocked_steps > 0:
+                if ((scans_since_move >= 6 or blocked_steps > 0)
+                        and not (station == "battle" and camera_steps < camera_scan_limit
+                                 and blocked_steps == 0)):
                     if boundary:
                         log.info("전투 목표 탐색 중 레이저 경계를 확인해 측면 우회합니다.")
                         if not self.route_around_korean_boundary_both_sides():

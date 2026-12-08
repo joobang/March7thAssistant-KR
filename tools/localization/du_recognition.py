@@ -383,6 +383,53 @@ def korean_viewport(screenshot):
     return 0, 0, 1, 1
 
 
+def korean_sleeping_door_visual_marker(screenshot):
+    """Detect the paired golden Z marks above a sleeping door when OCR drops them."""
+    if screenshot is None or not hasattr(screenshot, "convert"):
+        return False
+    import cv2
+    import numpy as np
+
+    viewport = korean_viewport(screenshot)
+    image = np.asarray(screenshot.convert("RGB"))
+    height, width = image.shape[:2]
+    left, top, view_width, view_height = viewport
+    x0, y0 = round(left * width), round(top * height)
+    x1 = round((left + view_width) * width)
+    y1 = round((top + view_height) * height)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_RGB2HSV)
+    gold = cv2.inRange(hsv, np.array((12, 110, 125)), np.array((48, 255, 255)))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(gold)
+    view_pixels = view_width * width * view_height * height
+    candidates = []
+    for x, y, box_width, box_height, area in stats[1:count]:
+        center_x = (x + box_width / 2) / (view_width * width)
+        center_y = (y + box_height / 2) / (view_height * height)
+        area_ratio = area / max(1, view_pixels)
+        if (area >= 180 and area_ratio <= 0.02
+                and 0.18 <= center_x <= 0.58
+                and 0.015 <= center_y <= 0.34
+                and box_width >= 0.018 * view_width * width
+                and box_height >= 0.018 * view_height * height
+                and box_width <= 0.20 * view_width * width
+                and box_height <= 0.18 * view_height * height):
+            candidates.append((center_x, center_y, box_width, box_height))
+
+    # A nameplate key glyph is a single small Z. The sleeping-door art has
+    # multiple large gold Z strokes descending diagonally over the door.
+    return any(
+        0.025 <= lower_y - upper_y <= 0.19
+        and -0.04 <= lower_x - upper_x <= 0.20
+        and (upper_width >= 0.055 * view_width * width or upper_height >= 0.045 * view_height * height)
+        and (lower_width >= 0.025 * view_width * width or lower_height >= 0.035 * view_height * height)
+        for index, (upper_x, upper_y, upper_width, upper_height) in enumerate(candidates)
+        for lower_x, lower_y, lower_width, lower_height in candidates
+        if lower_y > upper_y
+    )
+
+
 def korean_question_marker(screenshot, viewport=None):
     """Locate a large, bright yellow circular question marker in a Korean DU room."""
     if screenshot is None or not hasattr(screenshot, "crop"):
@@ -894,10 +941,11 @@ class KoreanFrame:
 
     def has_sleeping_door(self):
         """Recognize the explicit sleeping-door marker in the world view."""
-        return any(
+        text_marker = any(
             confidence >= 0.45 and re.fullmatch(r"z{2,4}", compact(label).casefold())
             for _, (label, confidence) in self.in_area(n150_area(130, 65, 770, 575))
         )
+        return text_marker or korean_sleeping_door_visual_marker(self.image)
 
     def world_enemy(self):
         width, height = self.resolution

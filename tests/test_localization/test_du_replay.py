@@ -4875,6 +4875,28 @@ def test_sleeping_door_marker_ignores_single_z_and_hud_text(task):
     assert du.KoreanFrame(auto, capture=False).has_sleeping_door()
 
 
+def test_sleeping_door_visual_marker_detects_paired_z_but_not_single_key():
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    paired = np.zeros((768, 1024, 3), dtype=np.uint8)
+    cv2.putText(paired, "Z", (240, 145), cv2.FONT_HERSHEY_COMPLEX,
+                3, (25, 210, 255), 8, cv2.LINE_AA)
+    cv2.putText(paired, "z", (390, 245), cv2.FONT_HERSHEY_COMPLEX,
+                1.7, (25, 210, 255), 6, cv2.LINE_AA)
+    assert du.korean_sleeping_door_visual_marker(
+        Image.fromarray(cv2.cvtColor(paired, cv2.COLOR_BGR2RGB))
+    )
+
+    single = np.zeros((768, 1024, 3), dtype=np.uint8)
+    cv2.putText(single, "Z", (390, 200), cv2.FONT_HERSHEY_COMPLEX,
+                1.7, (25, 210, 255), 6, cv2.LINE_AA)
+    assert not du.korean_sleeping_door_visual_marker(
+        Image.fromarray(cv2.cvtColor(single, cv2.COLOR_BGR2RGB))
+    )
+
+
 @pytest.mark.parametrize("boundary, duration", [(False, 0.85), (True, 0.55)])
 def test_korean_boss_approaches_visible_enemy_before_attacking(task, monkeypatch, boundary, duration):
     obj, auto, _ = task
@@ -5603,7 +5625,7 @@ def test_battle_with_incomplete_room_counter_falls_back_to_objective_search(task
     frame.stage.return_value = du.Stage(10, 13, 3, "battle")
     # With no live world nameplate, the pending room objective can be searched.
     frame.world_enemy.return_value = None
-    frame.world_event_progress.side_effect = [(3, 4)] * 6
+    frame.world_event_progress.return_value = (3, 4)
     frame.world_interactable_target.return_value = None
     frame.image = auto.screenshot
     frame.resolution = (1920, 1080)

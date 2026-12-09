@@ -937,6 +937,15 @@ def test_korean_difficulty_accepts_actual_level_one_ocr(task):
     assert not frame.difficulty(1)
 
 
+def test_saved_settlement_confirmation_requires_explicit_progress_reset(task):
+    universe, *_ = task
+    match = universe.korean_saved_settlement_confirmation
+    warning = "[차분화우주주기연산]을종료하면보상을결산하고진도가리셋됩니다"
+    assert match({"알림", warning, "8취소", "확인"})
+    assert not match({"알림", warning, "8취소"})
+    assert not match({"알림", "아이템구매", "확인"})
+
+
 def test_korean_entry_confirmation_requires_the_no_points_warning(task):
     from PIL import Image
 

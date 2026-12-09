@@ -578,6 +578,7 @@ class DivergentUniverse:
     def prepare_korean_fresh_exploration(self):
         """Settle an old exploration through the game's verified menus."""
         deadline = time.monotonic() + 90
+        unknown = 0
         while time.monotonic() < deadline:
             frame = self.korean_frame()
             action = None
@@ -596,16 +597,30 @@ class DivergentUniverse:
             else:
                 action = frame.find("settlement_action", "confirm_settlement")
                 action = action or frame.find("settlement_action", "abort_battle")
-                labels = {du.compact(text) for _, (text, score) in frame.rows
-                          if score >= du.MIN_CONFIDENCE}
+                rows = [(box, du.compact(text)) for box, (text, score) in frame.rows
+                        if score >= du.MIN_CONFIDENCE]
+                labels = {label for _, label in rows}
                 if not action and {"나가기", "종료및결산"} <= labels:
-                    if not auto.click_element("종료및결산", "text", max_retries=1):
+                    matches = [box for box, label in rows if label == "종료및결산"]
+                    if len(matches) != 1 or not auto.click_element_with_pos(
+                            auto.calculate_text_position(matches[0], relative=False)):
                         raise RuntimeError("이전 탐사의 종료 및 결산을 클릭하지 못했습니다.")
+                elif not action and self.korean_saved_settlement_confirmation(labels):
+                    matches = [box for box, label in rows if label == "확인"]
+                    if len(matches) != 1 or not auto.click_element_with_pos(
+                            auto.calculate_text_position(matches[0], relative=False)):
+                        raise RuntimeError("이전 탐사의 결산 확인을 클릭하지 못했습니다.")
                 elif not action and (frame.stage() or frame.leave_confirmation_buttons()):
                     self.cancel_korean_leave_confirmation(frame)
                     auto.press_key("esc", wait_time=0.5)
                 elif not action:
-                    raise RuntimeError("새 탐사 시작 전 화면을 식별하지 못했습니다.")
+                    unknown += 1
+                    if unknown >= 3:
+                        du_observer.emit("startup_unknown", image=auto.screenshot)
+                        raise RuntimeError("새 탐사 시작 전 화면을 식별하지 못했습니다.")
+                    time.sleep(1)
+                    continue
+            unknown = 0
             if action and not auto.click_element_with_pos(action[1]):
                 raise RuntimeError("이전 탐사를 정리하는 메뉴를 클릭하지 못했습니다.")
             time.sleep(2)
@@ -613,6 +628,15 @@ class DivergentUniverse:
             raise RuntimeError("이전 탐사의 정리를 제한 시간 내 확인하지 못했습니다.")
         KOREAN_STAGE_TIMER_FILE.unlink(missing_ok=True)
         du_observer.emit("fresh_ready", image=auto.screenshot)
+
+    @staticmethod
+    def korean_saved_settlement_confirmation(labels):
+        """Require the saved-run warning as well as an explicit confirmation."""
+        return "확인" in labels and any(
+            "차분화우주" in text and "종료하면" in text
+            and "보상" in text and ("진도" in text or "리셋" in text)
+            for text in labels
+        )
 
     def get_reward(self):
         log.info("开始领取奖励")

@@ -172,6 +172,12 @@ class Store:
         return [{"run": run, "attempt": attempt, "at": at, "state": state, **json.loads(data)}
                 for run, attempt, at, state, data in rows]
 
+    def completed_runs(self):
+        with self.lock:
+            return self.db.execute(
+                "SELECT COUNT(DISTINCT run) FROM timeline WHERE state = 'SUCCESS'"
+            ).fetchone()[0]
+
 
 def valid_patch(patch):
     names = set()
@@ -472,7 +478,7 @@ class Harness:
                 folder.mkdir()
                 put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
                                                 "state": "RUNNING", "at": stamp()})
-                self.record("RUNNING", f"{TITLE} {self.attempt}회차 GUI 실행 준비", artifact=folder.name)
+                self.record("RUNNING", f"{TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
                 first = version(self.root, self.python) if self.python.is_file() else None
                 try:
                     status = self.launch(folder)
@@ -576,8 +582,9 @@ class Dashboard(BaseHTTPRequestHandler):
                                  for file in (self.harness.data / directory).glob(pattern)) if directory else ""
                 detail = " · ".join(str(event[key]) for key in ("room", "objective", "last_progress", "sha",
                                   "runtime", "files", "repeat") if event.get(key) is not None)
+                message = re.sub(r"(\d+)회차 GUI 실행 준비$", r"\1번째 시도 준비", event["message"])
                 rows.append(f"<tr><td>{html.escape(event['at'][11:19])}</td><td>{event['attempt']}</td>"
-                            f"<td>{html.escape(event['state'])}</td><td>{html.escape(event['message'])} "
+                            f"<td>{html.escape(event['state'])}</td><td>{html.escape(message)} "
                             f"{html.escape(detail)} {links}</td></tr>")
             actions = "".join(f'<button name="action" value="{action}">{label}</button>'
                               for action, label in (("start", "시작"), ("pause", "일시정지"),
@@ -586,6 +593,7 @@ class Dashboard(BaseHTTPRequestHandler):
             run = current.get("run")
             counts = Counter(row["state"] for row in events if row["run"] == run)
             status = html.escape(current.get("state", "대기"))
+            completed = self.harness.store.completed_runs()
             first = next((row for row in reversed(events) if row["run"] == run), None)
             ended = status in {"SUCCESS", "BLOCKED", "STOPPED", "PAUSED"}
             elapsed = 0
@@ -596,11 +604,11 @@ class Dashboard(BaseHTTPRequestHandler):
                           f'<title>{TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
                           'padding:0 1rem}td,th{padding:.45rem;text-align:left}button{margin-right:.5rem}'
                           'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}</style>'
-                          f'<h1>{TITLE}</h1><p>{status} · {current.get("attempt", 0)}회차 · 경과 {elapsed // 60}분 · '
-                          f'성공 {counts["SUCCESS"]} · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
+                          f'<h1>{TITLE}</h1><p>{status} · 누적 완주 {completed}회 · 시도 {current.get("attempt", 0)}회 · '
+                          f'경과 {elapsed // 60}분 · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
                           f'<form method="post" action="/control"><input type="hidden" name="csrf" '
                           f'value="{html.escape(self.credentials["csrf"], quote=True)}">'
-                          f'{actions}</form><table><thead><tr><th>시각</th><th>회차</th><th>상태</th><th>내역</th>'
+                          f'{actions}</form><table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
                           f'</tr></thead><tbody>{"".join(rows)}</tbody></table></html>').encode(), "text/html; charset=utf-8")
             return
         self.send_error(404)

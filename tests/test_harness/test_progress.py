@@ -1,7 +1,21 @@
-from tools.test_harness.runner import Progress, valid_patch
+from tools.test_harness.runner import Progress, Store, valid_patch
 
 
 LIMITS = {"sample_seconds": 300, "combat_seconds": 900, "progress_seconds": 120}
+
+
+def test_completed_runs_count_successful_explorations_once(tmp_path):
+    store = Store(tmp_path)
+    try:
+        store.add("first", 1, "BLOCKED", "GUI 실행 불가")
+        store.add("first", 2, "FAILED", "탐사 중단")
+        assert store.completed_runs() == 0
+        store.add("first", 3, "SUCCESS", "완주와 보상 확인")
+        store.add("first", 3, "SUCCESS", "기록 재처리")
+        store.add("second", 1, "SUCCESS", "완주와 보상 확인")
+        assert store.completed_runs() == 2
+    finally:
+        store.db.close()
 
 
 def observe(progress, now, event, **fields):

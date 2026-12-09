@@ -327,8 +327,13 @@ def korean_match(group, probe, rows, registry, *, only=None, guarded=False):
         if group in {"launch", "world_entry"}:
             token = re.sub(r"[\[\]「」『』]", "", token)
         for label, expected, verified in labels:
+            match_token = token
+            if group == "mode" and label.id == "normal":
+                # OCR can prepend multiple decorative symbols from the mode card.
+                # Strip only those symbols for this screen-local label.
+                match_token = re.sub(r"^[+-]+", "", token)
             # Variants are exact alternatives for the same screen-local label.
-            if token != expected and token not in map(compact, label.variants):
+            if match_token != expected and match_token not in map(compact, label.variants):
                 continue
             if (sum(char.isalnum() for char in token) < 3 or token in GENERIC_KOREAN) and not guarded:
                 status = "unsafe_label"

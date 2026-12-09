@@ -618,7 +618,8 @@ def test_korean_start_uses_measured_menu_and_validates_difficulty(task, monkeypa
     ]
 
 
-def test_korean_start_recognizes_misread_normal_mode_label(task, monkeypatch):
+@pytest.mark.parametrize("ocr_label", ["-+일반연산", "--일반연산", "++-일반연산"])
+def test_korean_start_recognizes_misread_normal_mode_label(task, monkeypatch, ocr_label):
     from PIL import Image
 
     obj, auto, _ = task
@@ -629,7 +630,7 @@ def test_korean_start_recognizes_misread_normal_mode_label(task, monkeypatch):
     auto.click_element.return_value = True
     frames = iter([
         [row("게임시작", x=810, y=677, width=74)],
-        [row("모드선택", x=51, y=51, width=57), row("-+일반연산", x=269, y=367, width=99)],
+        [row("모드선택", x=51, y=51, width=57), row(ocr_label, x=269, y=367, width=99)],
         [row("[차분화우주]가동", x=842, y=681, width=113)],
         [row("차분화우주:낙원만필|난이도V", x=584, y=87, width=197),
          row("캐릭터다운로드", x=589, y=626, width=82),

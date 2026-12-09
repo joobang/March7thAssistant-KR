@@ -187,6 +187,14 @@ def test_repair_source_prioritizes_door_implementations_with_line_numbers(tmp_pa
     assert "1961:         process_door_body()" in excerpt
 
 
+def test_repair_prompt_allows_read_only_repository_search():
+    prompt = (runner.ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
+
+    assert "Read-only shell and file-search tools are allowed" in prompt
+    assert "search the repository first" in prompt
+    assert "without calling shell tools" not in prompt
+
+
 def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, monkeypatch):
     harness = runner.Harness.__new__(runner.Harness)
     harness.root = tmp_path

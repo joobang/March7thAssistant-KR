@@ -817,6 +817,35 @@ def test_new_korean_run_does_not_treat_mask_screen_as_saved_progress(task, monke
     obj.run.assert_called_once_with("normal")
 
 
+@pytest.mark.parametrize("verify_saved", [False, True])
+def test_harness_saved_mode_uses_existing_worker_resume(task, monkeypatch, tmp_path, verify_saved):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    monkeypatch.setenv("M7A_N150_GUI_SESSION_DIR", str(tmp_path))
+    monkeypatch.setenv("M7A_N150_VERIFY_SAVED", "1" if verify_saved else "0")
+    monkeypatch.setitem(obj.run_korean.__func__.__globals__, "get_control_backend", lambda _cfg: "local")
+    monkeypatch.setattr(sys.modules["module.automation.automation"], "capture_viewport",
+                        lambda _viewport: nullcontext(), raising=False)
+    frame = Mock()
+    frame.find.return_value = None
+    monkeypatch.setattr(du, "KoreanFrame", Mock(return_value=frame))
+    obj.prepare_korean_fresh_exploration = Mock()
+    obj.run = Mock(return_value=True)
+    obj.loop = Mock(return_value=True)
+
+    assert obj.run_korean("normal")
+    if verify_saved:
+        obj.loop.assert_called_once_with(resume=True)
+        obj.prepare_korean_fresh_exploration.assert_not_called()
+        obj.run.assert_not_called()
+    else:
+        obj.prepare_korean_fresh_exploration.assert_called_once_with()
+        obj.run.assert_called_once_with("normal")
+        obj.loop.assert_not_called()
+
+
 def test_korean_startup_resumes_saved_run_on_wish_selection(task, monkeypatch):
     from PIL import Image
 

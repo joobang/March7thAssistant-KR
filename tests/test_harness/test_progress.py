@@ -138,3 +138,101 @@ def test_repair_blocks_after_remaining_budget_without_validating_missing_patch(t
     with pytest.raises(runner.Blocked, match="Codex 복구 한도 도달"):
         harness.repair(tmp_path, "failed to select mode", 2)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["repair-01", "repair-02"]
+
+
+def test_saved_room_requires_same_room_and_next_transition():
+    progress = Progress(0, checkpoint=[11, 13])
+    observe(progress, 1, "room", room=None)
+    observe(progress, 2, "room", room=[11, 13])
+    observe(progress, 3, "room", room=[11, 13])
+    assert not progress.checkpoint_verified()
+    observe(progress, 4, "room", room=[12, 13])
+    assert progress.checkpoint_verified()
+    assert not progress.done()
+
+    wrong_save = Progress(0, checkpoint=[11, 13])
+    with pytest.raises(runner.CheckpointUnavailable):
+        observe(wrong_save, 1, "room", room=[5, 13])
+
+
+def test_final_saved_room_requires_successful_return():
+    progress = Progress(0, checkpoint=[13, 13])
+    observe(progress, 1, "room", room=[13, 13])
+    observe(progress, 2, "settled", frame="settled.png")
+    assert not progress.checkpoint_verified()
+    observe(progress, 3, "returned", success=True, frame="returned.png")
+    assert progress.checkpoint_verified()
+    assert not progress.done()
+
+
+def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.run = "a" * 32
+    harness.attempt = 0
+    harness.continuing = False
+    harness.command = None
+    harness.limits = {"total_seconds": 30, "max_attempts": 5, "max_repairs": 2, "same_failure_limit": 3}
+    harness.store = Store(tmp_path)
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError})
+    actions = []
+
+    def run_attempt(folder, checkpoint):
+        folder.mkdir()
+        actions.append(("gui", harness.attempt, checkpoint))
+        if harness.attempt == 1:
+            harness.room, harness.objective = [11, 13], None
+            raise runner.Failure("stopped at exit")
+
+    def repair(folder, reason, remaining):
+        actions.append(("repair", folder.name, reason, remaining))
+        if not harness.continuing:
+            harness.record("REPAIRING", "submitted")
+            harness.record("REPAIR_DEFERRED", "usage limit")
+            raise runner.Blocked("usage limit")
+        return 1
+
+    harness.run_attempt = run_attempt
+    harness.repair = repair
+    try:
+        harness.campaign()
+        assert runner.load(tmp_path / "result.json")["state"] == "BLOCKED"
+        assert runner.load(harness.recovery_path())["phase"] == "repair"
+        harness.continuing = True
+        harness.campaign()
+        artifact = f"{harness.run}-1"
+        assert actions == [("gui", 1, None), ("repair", artifact, "stopped at exit", 2),
+                           ("repair", artifact, "stopped at exit", 2),
+                           ("gui", 2, [11, 13]), ("gui", 3, None)]
+        assert harness.store.completed_runs() == 1
+        assert runner.load(tmp_path / "result.json")["state"] == "SUCCESS"
+    finally:
+        harness.store.db.close()
+
+
+def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.run = "b" * 32
+    harness.attempt = 1
+    harness.continuing = True
+    harness.command = None
+    harness.limits = {"total_seconds": 30, "max_attempts": 4, "max_repairs": 2}
+    harness.store = Store(tmp_path)
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError})
+    harness.save_recovery({"phase": "verify", "room": [11, 13]})
+    modes = []
+
+    def run_attempt(_folder, checkpoint):
+        modes.append(checkpoint)
+        if checkpoint:
+            raise runner.CheckpointUnavailable("saved run absent")
+
+    harness.run_attempt = run_attempt
+    try:
+        harness.campaign()
+        assert modes == [[11, 13], None]
+        assert harness.store.completed_runs() == 1
+        assert any(row["state"] == "CHECKPOINT_UNAVAILABLE" for row in harness.store.latest())
+    finally:
+        harness.store.db.close()

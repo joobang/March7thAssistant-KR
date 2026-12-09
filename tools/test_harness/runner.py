@@ -31,7 +31,7 @@ RUN_ID = re.compile(r"\d{8}-\d{6}-[a-f0-9]{4}\Z")
 ERROR = re.compile(r"Traceback \(most recent call last\)|\| (?:ERROR|CRITICAL) \|.*|차분화 우주 중지[^\r\n]*")
 REPAIR_FILES = {"tasks/weekly/divergent_universe.py", "tools/localization/du_recognition.py"}
 PROTECTED = ("du_observer", "prepare_korean_fresh_exploration", "def check_korean_settlement",
-             "def finish_korean_run", "self.result =", "record_completed_run")
+             "def finish_korean_run", "self.result =", "record_completed_run", "M7A_N150_VERIFY_SAVED")
 PYTEST = ["tests/test_tasks/test_divergent_stage_recovery.py",
           "tests/test_tasks/test_divergent_stale_cycle.py", "tests/test_harness"]
 REPLAY = "tests/test_localization/test_du_replay.py"
@@ -46,12 +46,20 @@ class Blocked(Exception):
     pass
 
 
+class CheckpointUnavailable(Exception):
+    """The saved exploration cannot reproduce the interrupted room."""
+
+
 class RepairRetry(Exception):
     """A failed candidate that can be revised without restarting the GUI."""
 
 
 class CommandTimeout(Blocked):
     pass
+
+
+def repairable(reason):
+    return not any(word in reason for word in ("연결 끊", "로그인", "서버와", "보상 수령 증거 불충분"))
 
 
 def read_tail(path, limit=6000):
@@ -127,7 +135,10 @@ def version(root, python):
 
 
 class Progress:
-    def __init__(self, now):
+    def __init__(self, now, checkpoint=None):
+        self.checkpoint = tuple(checkpoint) if checkpoint else None
+        self.checkpoint_seen = False
+        self.checkpoint_advanced = False
         self.phase = "startup"
         self.last = self.sample = now
         self.first_combat = None
@@ -153,6 +164,15 @@ class Progress:
             self.phase = name
             room, goal = event.get("room"), event.get("objective")
             if not self.settled and room and 1 <= room[0] <= room[1]:
+                if self.checkpoint:
+                    previous, total = self.checkpoint
+                    if not self.checkpoint_seen:
+                        if tuple(room) != self.checkpoint:
+                            raise CheckpointUnavailable(f"저장 구역이 {previous}/{total}에서 {room[0]}/{room[1]}로 달라졌습니다.")
+                        self.checkpoint_seen = True
+                        self.last = now
+                    elif room[1] == total and room[0] == previous + 1:
+                        self.checkpoint_advanced = True
                 if self.total is None and room[0] == 1 and self.launched:
                     self.total = room[1]
                 if room[1] == self.total and room[0] == len(self.visited) + 1:
@@ -176,6 +196,12 @@ class Progress:
             self.reward = self.settled and not self.returned and bool(event.get("frame"))
         elif name == "returned":
             self.returned = self.settled and event["success"] and bool(event.get("frame"))
+
+    def checkpoint_verified(self):
+        if not self.checkpoint_seen:
+            return False
+        previous, total = self.checkpoint
+        return self.checkpoint_advanced or (previous == total and self.settled and self.returned)
 
     def done(self):
         return (self.launched and self.total is not None
@@ -292,6 +318,7 @@ class Harness:
                 }
                 self.run = previous["run"] if continuing else uuid.uuid4().hex
                 self.attempt = previous["attempt"] if continuing else 0
+                self.continuing = continuing
                 self.command = None
                 self.thread = Thread(target=self.campaign, daemon=True)
                 self.thread.start()
@@ -311,7 +338,7 @@ class Harness:
                 return process.pid
         return None
 
-    def launch(self, folder):
+    def launch(self, folder, *, verify_saved=False):
         if not self.python.is_file() or not (self.root / "app.py").is_file():
             raise Blocked("실제 N150의 Python 또는 app.py 경로를 확인할 수 없습니다.")
         if sys.platform == "win32" and not ctypes.windll.shell32.IsUserAnAdmin():
@@ -326,10 +353,10 @@ class Harness:
                 time.sleep(1)
         outfile = (folder / "gui.log").open("wb")
         try:
+            env = {**os.environ, "M7A_N150_GUI_SESSION_DIR": str(folder), "PYTHONUTF8": "1"}
+            env["M7A_N150_VERIFY_SAVED"] = "1" if verify_saved else "0"
             self.gui = subprocess.Popen([str(self.python), str(self.root / "app.py"), "--no-silent"],
-                                        cwd=self.root, stdout=outfile, stderr=subprocess.STDOUT,
-                                        env={**os.environ, "M7A_N150_GUI_SESSION_DIR": str(folder),
-                                             "PYTHONUTF8": "1"})
+                                        cwd=self.root, stdout=outfile, stderr=subprocess.STDOUT, env=env)
         finally:
             outfile.close()
         self.gui_pid = None
@@ -364,9 +391,17 @@ class Harness:
         if self.gui_pid and self.psutil.pid_exists(self.gui_pid):
             raise Blocked("이전 실제 GUI 프로세스가 아직 실행 중입니다.")
 
-    def monitor(self, folder, status):
+    def monitor(self, folder, status, checkpoint=None):
         put(folder / "request.json", {"session": status["session"], "task": "divergent"})
-        progress = Progress(time.monotonic())
+        progress = Progress(time.monotonic(), checkpoint)
+        try:
+            self.observe_attempt(folder, status, progress)
+        except Failure as error:
+            if checkpoint and not progress.checkpoint_seen and repairable(str(error)):
+                raise CheckpointUnavailable(str(error)) from error
+            raise
+
+    def observe_attempt(self, folder, status, progress):
         history = folder / "progress.jsonl"
         offset = 0
         run_log = None
@@ -414,7 +449,11 @@ class Harness:
                 (folder / "task-tail.log").write_text(tail, encoding="utf-8")
                 if match := ERROR.search(tail):
                     raise Failure(match.group(0)[-500:])
+            if progress.checkpoint_verified():
+                return
             if run and run.get("status") == "success":
+                if progress.checkpoint:
+                    raise CheckpointUnavailable("같은 구역에서 다음 구역으로 진행하는 장면을 확인하지 못했습니다.")
                 if not progress.done():
                     raise Failure("신규 탐사 전 구역 및 보상 수령 증거 불충분")
                 if not all((folder / (file + ".png")).is_file()
@@ -472,14 +511,19 @@ class Harness:
             raise Blocked("검증 기준에 미커밋 소스가 있어 자동 패치를 중지합니다.")
         images = [folder / name for name in ("error.png", "sample-1.png", "sample-0.png", "fresh_ready.png", "launch.png")
                   if (folder / name).is_file()][:2]
+        previous = sorted(folder.glob("repair-[0-9][0-9]"))
+        first = max((int(trial.name.rsplit("-", 1)[-1]) for trial in previous), default=0)
         feedback = ""
+        for trial in reversed(previous):
+            if feedback := read_tail(trial / "feedback.txt", 15000):
+                break
         failure = "남은 자동 수정 요청이 없습니다."
         for retry in range(remaining):
             self.check()
             if git("rev-parse", "HEAD", root=self.root) != base or git("status", "--porcelain",
                     "--untracked-files=no", root=self.root):
                 raise Blocked("자동 수정 도중 실제 소스가 바뀌었습니다.")
-            trial = folder / f"repair-{retry + 1:02d}"
+            trial = folder / f"repair-{first + retry + 1:02d}"
             trial.mkdir()
             request = trial / "repair-request.txt"
             request.write_text(self.repair_prompt(folder, reason, base, retry, feedback), encoding="utf-8")
@@ -493,6 +537,11 @@ class Harness:
             try:
                 with request.open("rb") as input_file:
                     code = self.run_command(command, trial / "codex.log", self.limits["codex_seconds"], stdin=input_file)
+                log = read_tail(trial / "codex.log", 12000).casefold()
+                if "you’ve hit your usage limit" in log or "you've hit your usage limit" in log:
+                    reason = "Codex 사용량 한도에 도달했습니다. 한도가 풀리면 저장된 오류에서 재개할 수 있습니다."
+                    self.record("REPAIR_DEFERRED", reason, artifact=folder.name)
+                    raise Blocked(reason)
                 if code:
                     raise RepairRetry(f"Codex CLI 종료 코드 {code}")
                 response = patch.read_text(encoding="utf-8") if patch.is_file() else ""
@@ -517,6 +566,7 @@ class Harness:
                     if excerpt := read_tail(trial / name, 4500):
                         diagnostics.append(f"{name}:\n{excerpt}")
                 feedback = "\n\n".join(diagnostics)
+                (trial / "feedback.txt").write_text(feedback, encoding="utf-8")
         raise Blocked(f"Codex 복구 한도 도달: {failure}")
 
     def validate_repair(self, folder, trial, patch, base):
@@ -574,6 +624,7 @@ class Harness:
         commit = git("rev-parse", "HEAD", root=validator)
         self.check()
         shutil.copyfile(patch, folder / "repair.diff")
+        put(folder / "repair-commit.json", {"sha": commit})
         self.record("APPLYING", "검증된 패치를 실제 GUI 소스에 반영", artifact=folder.name)
         git("merge", "--ff-only", commit, root=self.root)
         self.record("RESTARTING", "수정 커밋 완료", files=files, **version(self.root, self.python))
@@ -592,52 +643,134 @@ class Harness:
                     shutil.copyfile(image, folder / "error.png")
                     return
 
+    def recovery_path(self):
+        return self.data / f"{self.run}-recovery.json"
+
+    def save_recovery(self, recovery):
+        put(self.recovery_path(), recovery)
+
+    def previous_recovery(self, previous):
+        if not self.continuing:
+            return {}
+        persisted = load(self.recovery_path(), {})
+        if persisted:
+            return persisted
+        # Older campaigns persisted the failure only in the dashboard history.
+        failed = next((event for event in previous if event["attempt"] == self.attempt
+                       and event["state"] == "FAILED"), None)
+        if not self.recovery_path().exists() and failed and repairable(failed["message"]):
+            recovery = {"phase": "repair", "attempt": self.attempt, "reason": failed["message"],
+                        "room": failed.get("room"), "objective": failed.get("objective")}
+            self.save_recovery(recovery)
+            return recovery
+        result = load(self.data / "result.json", {})
+        if result.get("state") in {"RUNNING", "PAUSED", "STOPPED"}:
+            observed = next((event for event in previous if event["attempt"] == self.attempt
+                             and event["state"] == "RUNNING" and event.get("room")), None)
+            if observed:
+                recovery = {"phase": "verify", "attempt": self.attempt, "room": observed["room"],
+                            "objective": observed.get("objective")}
+                self.save_recovery(recovery)
+                return recovery
+        return {}
+
+    def recover_failed_attempt(self, recovery, remaining):
+        folder = self.data / f"{self.run}-{recovery['attempt']}"
+        if not folder.is_dir():
+            raise Blocked("중단된 시도의 오류 증거 폴더를 찾을 수 없습니다.")
+        self.room, self.objective = recovery["room"], recovery["objective"]
+        applied = load(folder / "repair-commit.json", {}).get("sha")
+        calls = 0
+        if not applied or git("rev-parse", "HEAD", root=self.root) != applied:
+            if remaining <= 0:
+                raise Blocked("Codex 호출 한도 도달")
+            calls = self.repair(folder, recovery["reason"], remaining)
+        if self.room:
+            self.save_recovery({**recovery, "phase": "verify"})
+        else:
+            self.record("CHECKPOINT_UNAVAILABLE", "실패 구역을 확인할 수 없어 새 탐사로 검증합니다.", artifact=folder.name)
+            self.save_recovery({})
+        return calls
+
+    def run_attempt(self, folder, checkpoint):
+        self.gui = self.gui_pid = None
+        self.room = self.objective = None
+        folder.mkdir()
+        put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
+                                        "state": "RUNNING", "at": stamp()})
+        if checkpoint:
+            self.record("VERIFYING", f"저장된 {checkpoint[0]}/{checkpoint[1]} 구역부터 재검증", artifact=folder.name)
+        else:
+            self.record("RUNNING", f"{TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
+        first = version(self.root, self.python) if self.python.is_file() else None
+        try:
+            status = self.launch(folder, verify_saved=bool(checkpoint))
+            put(folder / "deployment.json", {**status, **first})
+            self.record("RUNNING", "실제 GUI 실행 경로와 빌드 기준 확인", **first, artifact=folder.name)
+            self.monitor(folder, status, checkpoint)
+            if version(self.root, self.python) != first:
+                raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
+        except Failure:
+            self.collect_error_image(folder)
+            raise
+        except InterruptedError:
+            if not checkpoint and self.room:
+                self.save_recovery({"phase": "verify", "attempt": self.attempt,
+                                    "room": self.room, "objective": self.objective})
+            raise
+        finally:
+            self.close_gui(folder)
+
     def campaign(self):
         self.deadline = time.monotonic() + self.limits["total_seconds"]
         state, reason = "BLOCKED", "최대 시도 횟수에 도달했습니다."
         previous = [event for event in self.store.latest(10000) if event["run"] == self.run]
         errors = Counter(event["fingerprint"] for event in previous if "fingerprint" in event)
-        repairs = sum(event["state"] == "REPAIRING" for event in previous)
+        repairs = (sum(event["state"] == "REPAIRING" for event in previous)
+                   - sum(event["state"] == "REPAIR_DEFERRED" for event in previous))
         try:
+            self.previous_recovery(previous)
             while self.attempt < self.limits["max_attempts"]:
                 self.check()
+                recovery = load(self.recovery_path(), {})
+                if recovery.get("phase") == "hold":
+                    raise Blocked(recovery["reason"])
+                if recovery.get("phase") == "repair":
+                    repairs += self.recover_failed_attempt(recovery, self.limits["max_repairs"] - repairs)
+                    recovery = load(self.recovery_path(), {})
+                checkpoint = recovery.get("room") if recovery.get("phase") == "verify" else None
                 self.attempt += 1
-                self.gui = self.gui_pid = None
                 folder = self.data / f"{self.run}-{self.attempt}"
-                folder.mkdir()
-                put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
-                                                "state": "RUNNING", "at": stamp()})
-                self.record("RUNNING", f"{TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
-                first = version(self.root, self.python) if self.python.is_file() else None
                 try:
-                    status = self.launch(folder)
-                    put(folder / "deployment.json", {**status, **first})
-                    self.record("RUNNING", "실제 GUI 실행 경로와 빌드 기준 확인", **first, artifact=folder.name)
-                    self.monitor(folder, status)
-                    if version(self.root, self.python) != first:
-                        raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
+                    self.run_attempt(folder, checkpoint)
+                except CheckpointUnavailable as error:
+                    self.record("CHECKPOINT_UNAVAILABLE", f"{error} 신규 탐사로 다시 시도합니다.", artifact=folder.name)
+                    self.save_recovery({})
+                    continue
                 except Failure as error:
-                    reason = str(error)
-                    self.collect_error_image(folder)
+                    failure = str(error)
                 else:
+                    self.save_recovery({})
+                    if checkpoint:
+                        self.record("CHECKPOINT_VERIFIED", "저장 구역 재검증 완료. 신규 탐사에서 완주를 확인합니다.",
+                                    room=checkpoint, artifact=folder.name)
+                        continue
                     state, reason = "SUCCESS", "신규 탐사 전 구역 완료 및 보상 수령 확인"
                     break
-                finally:
-                    self.close_gui(folder)
-                normalized = re.sub(r"\d+(?=회|번째|초|분)", "#", reason)
+                normalized = re.sub(r"\d+(?=회|번째|초|분)", "#", failure)
                 fingerprint = hashlib.sha256(f"{normalized}|{self.room}|{self.objective}".encode()).hexdigest()[:16]
                 errors[fingerprint] += 1
-                self.record("FAILED", reason, fingerprint=fingerprint, repeat=errors[fingerprint],
+                self.record("FAILED", failure, fingerprint=fingerprint, repeat=errors[fingerprint],
                             room=self.room, objective=self.objective, artifact=folder.name)
+                self.save_recovery({})
+                if not repairable(failure):
+                    raise Blocked(failure)
                 if errors[fingerprint] >= self.limits["same_failure_limit"]:
-                    raise Blocked("동일 오류 반복 한도 도달")
-                if repairs >= self.limits["max_repairs"]:
-                    raise Blocked("Codex 호출 한도 도달")
-                if self.attempt >= self.limits["max_attempts"]:
-                    raise Blocked("최대 시도 횟수에 도달했습니다.")
-                if any(word in reason for word in ("연결 끊", "로그인", "서버와", "보상 수령 증거 불충분")):
-                    raise Blocked(reason)
-                repairs += self.repair(folder, reason, self.limits["max_repairs"] - repairs)
+                    limit_reason = "동일 오류 반복 한도 도달"
+                    self.save_recovery({"phase": "hold", "reason": limit_reason})
+                    raise Blocked(limit_reason)
+                self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
+                                    "room": self.room, "objective": self.objective})
         except InterruptedError:
             state, reason = ("PAUSED", "사용자가 일시정지했습니다.") if self.command == "pause" else (
                 "STOPPED", "사용자가 중지했습니다.")

@@ -14,6 +14,10 @@ def enabled():
     return bool(os.environ.get("M7A_N150_GUI_SESSION_DIR"))
 
 
+def verify_saved():
+    return os.environ.get("M7A_N150_VERIFY_SAVED") == "1"
+
+
 def emit(event, *, image=None, **fields):
     global _state, _last_sample, _frames
     folder = os.environ.get("M7A_N150_GUI_SESSION_DIR")

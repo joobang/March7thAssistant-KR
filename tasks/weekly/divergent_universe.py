@@ -325,8 +325,11 @@ class DivergentUniverse:
                 with capture_viewport(viewport):
                     log.info("차분화 우주 원본 이동 경로 사용")
                     if du_observer.enabled():
-                        self.prepare_korean_fresh_exploration()
-                        return self.run("normal")
+                        if du_observer.verify_saved():
+                            resume = True
+                        else:
+                            self.prepare_korean_fresh_exploration()
+                            return self.run("normal")
                     if not resume:
                         for attempt in range(3):
                             startup_frame = self.korean_frame(capture=attempt > 0)
@@ -761,6 +764,7 @@ class DivergentUniverse:
         # runs retain the safety bound.
         timeout = None if resume else 60 * 60
         korean = du.game_language(cfg) == "ko_KR"
+        verify_saved = du_observer.enabled() and du_observer.verify_saved()
         last_stage = ""
         last_stage_progress = None
         last_progress = start_time
@@ -886,7 +890,7 @@ class DivergentUniverse:
                     return self.finish_korean_run()
 
                 stage = self.read_korean_stage(frame)
-                if du_observer.enabled():
+                if du_observer.enabled() and not verify_saved:
                     du_observer.observe(frame, stage, auto.screenshot)
                 saved_final_boss = self.restore_saved_final_boss_stage(frame)
                 if not stage and not saved_final_boss and resume and not self.current_stage:
@@ -912,6 +916,8 @@ class DivergentUniverse:
                     if stage:
                         self.current_stage = f"{stage.current}/{stage.total}|第三位面|首领"
                         log.info("OCR에서 저장된 13/13 보스 HUD를 복원해 출구 전용 탐색을 시작합니다.")
+                if verify_saved:
+                    du_observer.observe(frame, stage, auto.screenshot)
                 if stage:
                     observed_progress = (stage.current, stage.total)
                     if observed_progress != last_stage_progress:

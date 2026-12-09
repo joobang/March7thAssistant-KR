@@ -231,6 +231,39 @@ def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_pat
         harness.store.db.close()
 
 
+def test_new_failed_attempt_gets_fresh_repair_budget(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = harness.root = tmp_path
+    harness.run = "d" * 32
+    harness.attempt = 2
+    harness.continuing = True
+    harness.command = None
+    harness.limits = {"total_seconds": 30, "max_attempts": 5, "max_repairs": 2,
+                      "same_failure_limit": 3}
+    harness.store = Store(tmp_path)
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError,
+                                                  "process_iter": staticmethod(lambda *_: ())})
+    harness.store.add(harness.run, 1, "FAILED", "old failure", artifact=f"{harness.run}-1")
+    for _ in range(2):
+        harness.store.add(harness.run, 1, "REPAIRING", "repair started", artifact=f"{harness.run}-1")
+        harness.store.add(harness.run, 1, "REPAIR_FAILED", "repair failed", artifact=f"{harness.run}-1")
+    (tmp_path / f"{harness.run}-2").mkdir()
+    runner.put(harness.recovery_path(), {"phase": "repair", "attempt": 2,
+                                         "reason": "new game error", "room": [5, 13],
+                                         "objective": None})
+    budgets = []
+    harness.repair = lambda folder, reason, remaining: budgets.append(remaining) or 1
+    resumed = []
+    harness.run_attempt = lambda folder, checkpoint: resumed.append((folder.name, checkpoint))
+    try:
+        harness.campaign()
+        assert budgets == [2]
+        assert resumed == [(f"{harness.run}-3", [5, 13])]
+        assert runner.load(tmp_path / "result.json")["state"] == "SUCCESS"
+    finally:
+        harness.store.db.close()
+
+
 def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
     harness = runner.Harness.__new__(runner.Harness)
     harness.data = tmp_path

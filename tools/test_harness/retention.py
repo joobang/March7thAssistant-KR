@@ -32,6 +32,23 @@ def retry_totals(events):
     return errors, repairs
 
 
+def repair_calls_by_attempt(events):
+    calls = Counter()
+    for event in events:
+        saved = event.get("retry_totals")
+        if saved:
+            calls.update(saved.get("repairs_by_attempt", {}))
+            return calls
+        artifact = event.get("artifact")
+        if artifact:
+            calls[artifact] += (event["state"] == "REPAIRING") - (event["state"] == "REPAIR_DEFERRED")
+    return calls
+
+
+def repair_calls(events, artifact):
+    return max(0, repair_calls_by_attempt(events)[artifact])
+
+
 def safe_entry(path):
     info = path.lstat()
     return not (stat.S_ISLNK(info.st_mode)
@@ -179,9 +196,12 @@ def clean(store, result, *, report=False):
                 if run in deferred:
                     continue
                 if row[3] == "BLOCKED" and row[0] in keep_ids:
-                    errors, repairs = retry_totals([{"state": event[3], **json.loads(event[4])} for event in group])
+                    event_data = [{"state": event[3], **json.loads(event[4])} for event in group]
+                    errors, repairs = retry_totals(event_data)
+                    repairs_by_attempt = repair_calls_by_attempt(event_data)
                     data = json.loads(row[4])
-                    data["retry_totals"] = {"errors": errors, "repairs": repairs}
+                    data["retry_totals"] = {"errors": errors, "repairs": repairs,
+                                             "repairs_by_attempt": repairs_by_attempt}
                     store.db.execute("UPDATE timeline SET data = ? WHERE id = ?",
                                      (json.dumps(data, ensure_ascii=False), row[0]))
                 success_ids = {event[0] for event in group if event[3] == "SUCCESS"}

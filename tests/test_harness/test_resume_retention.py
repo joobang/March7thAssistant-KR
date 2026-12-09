@@ -72,6 +72,10 @@ def test_retention_preserves_pending_and_keeps_only_three_blocked_attempts(tmp_p
             (folder / "gui.log").write_bytes(b"log line\n" * 9000)
             (folder / "fresh_ready.png").touch()
             store.add(run, attempt, "RUNNING", "observed", room=[attempt, 13])
+            if run == blocked and attempt in {1, 3}:
+                for _ in range(2 if attempt == 1 else 1):
+                    store.add(run, attempt, "REPAIRING", "repair started", artifact=folder.name)
+                    store.add(run, attempt, "REPAIR_FAILED", "repair failed", artifact=folder.name)
             store.add(run, attempt, state, "outcome")
         store.add(blocked, 4, "BLOCKED", "blocked")
         result = {"run": blocked, "state": "BLOCKED"}
@@ -90,6 +94,8 @@ def test_retention_preserves_pending_and_keeps_only_three_blocked_attempts(tmp_p
         assert (tmp_path / f"{stopped}-1/fresh_ready.png").exists()
         assert json.loads(checkpoint.read_text(encoding="utf-8")) == {"room": [1, 13]}
         assert store.latest()[0]["state"] == "BLOCKED"
+        assert retention.repair_calls(store.history(blocked), f"{blocked}-1") == 2
+        assert retention.repair_calls(store.history(blocked), f"{blocked}-3") == 1
         assert store.completed_runs() == 1
         assert retention.clean(store, result)["events_to_remove"] == 0
         assert store.completed_runs() == 1

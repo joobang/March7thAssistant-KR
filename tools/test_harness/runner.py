@@ -875,7 +875,7 @@ class Harness:
         self.deadline = time.monotonic() + self.limits["total_seconds"]
         state, reason = "BLOCKED", "최대 시도 횟수에 도달했습니다."
         previous = self.store.history(self.run)
-        errors, repairs = retention.retry_totals(previous)
+        errors, _ = retention.retry_totals(previous)
         self.cleanup_safe = True
         self.room = self.objective = self.last_progress = None
         try:
@@ -890,7 +890,10 @@ class Harness:
                 if recovery.get("phase") == "hold":
                     raise Blocked(recovery["reason"])
                 if recovery.get("phase") == "repair":
-                    repairs += self.recover_failed_attempt(recovery, self.limits["max_repairs"] - repairs)
+                    artifact = f"{self.run}-{recovery['attempt']}"
+                    used = retention.repair_calls(self.store.history(self.run), artifact)
+                    remaining = max(0, self.limits["max_repairs"] - used)
+                    self.recover_failed_attempt(recovery, remaining)
                     recovery = load(self.recovery_path(), {})
                 checkpoint = recovery.get("room") if recovery.get("phase") == "verify" else None
                 self.attempt += 1

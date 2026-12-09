@@ -97,6 +97,8 @@ def repair_source(path, reason, retry, room=None):
     message = reason.rsplit("|", 1)[-1].split("중지.", 1)[-1].strip().rstrip(".")
     terms = set(re.findall(r"[가-힣]{2,}|[a-zA-Z_]{4,}", message.casefold()))
     matches = [index for index, line in enumerate(lines) if message and message in line]
+    radius = min(180, 70 + 35 * retry)
+    selected = set(range(min(140, len(lines))))
     if path.name == "divergent_universe.py" and room:
         anchors = (
             "def loop(", "du_observer.observe(frame, stage, auto.screenshot)",
@@ -106,11 +108,19 @@ def repair_source(path, reason, retry, room=None):
         )
         matches.extend(index for index, line in enumerate(lines)
                        if any(anchor in line for anchor in anchors))
+        # Door stalls need the implementations, not just the call sites. Keep
+        # these excerpts ahead of generic matches so the context budget cannot
+        # accidentally omit them on a late repair attempt.
+        door_methods = ("detect_random_door", "open_korean_door", "process_random_door")
+        for index, line in enumerate(lines):
+            if any(line.startswith(f"    def {name}(") for name in door_methods):
+                selected_start = max(0, index - 20)
+                selected_end = min(len(lines), index + 241)
+                selected.update(range(selected_start, selected_end))
+                matches.append(index)
     related = sorted(((sum(term in line.casefold() for term in terms), index)
                       for index, line in enumerate(lines)), reverse=True)
     matches.extend(index for score, index in related[:16] if score >= 2)
-    radius = min(180, 70 + 35 * retry)
-    selected = set(range(min(140, len(lines))))
     for index in matches:
         selected.update(range(max(0, index - radius), min(len(lines), index + radius + 1)))
         if len(selected) >= 1500:
@@ -186,6 +196,9 @@ class Progress:
         self.sample = now
         if name == "fresh_ready":
             self.fresh = True
+        elif name == "navigation_recovered":
+            self.phase = "room"
+            self.last = now
         elif name == "launch":
             self.launched = self.fresh and event["mode"] == "normal"
             self.last = now

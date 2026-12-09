@@ -3053,6 +3053,7 @@ class DivergentUniverse:
             self._korean_world_event = (0, 0.0)
             self._korean_verified_event_prompt = 0
             self._korean_boundary_detours = 0
+            du_observer.navigation_recovered(stage)
             log.info("작업대 화면만 닫힌 것을 확인해 현재 4/13 구역을 유지하고 출구 탐색을 계속합니다.")
             return
         if reloaded == "battle_resumed":
@@ -3063,6 +3064,7 @@ class DivergentUniverse:
             raise RuntimeError("ESC 메뉴에서 저장 후 나가기 항목을 확인하지 못했습니다.")
         self._korean_navigation_recovered_at = time.monotonic()
         self._korean_navigation_stage_started_at = self._korean_navigation_recovered_at
+        du_observer.navigation_recovered(stage)
         if stage:
             try:
                 progress, plane, station = stage.split("|", 2)

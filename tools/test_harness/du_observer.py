@@ -66,3 +66,12 @@ def heartbeat():
     except OSError:
         # Telemetry must never interrupt the game task.
         pass
+
+
+def navigation_recovered(stage):
+    """Report a confirmed save-and-reenter recovery without masking task errors."""
+    try:
+        emit("navigation_recovered", stage=stage)
+    except OSError:
+        # Recovery has already happened; a missing observer file must not undo it.
+        pass

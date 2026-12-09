@@ -59,6 +59,16 @@ def test_navigation_heartbeat_prevents_false_screen_timeout_but_keeps_progress_b
     assert progress.stalled(900, limits) == "구역 또는 전투 목표 진행 정지"
 
 
+def test_confirmed_navigation_recovery_resets_bounded_progress_timeout():
+    progress = Progress(0)
+    limits = {"sample_seconds": 360, "combat_seconds": 1080, "progress_seconds": 900}
+    observe(progress, 900, "navigation_recovered", stage="3/13|第一位面|奖励")
+    assert progress.last == 900
+    observe(progress, 1799, "heartbeat")
+    assert progress.stalled(1799, limits) is None
+    assert progress.stalled(1800, limits) == "구역 또는 전투 목표 진행 정지"
+
+
 def test_navigation_heartbeat_is_rate_limited_and_nonfatal(tmp_path, monkeypatch):
     monkeypatch.setenv("M7A_N150_GUI_SESSION_DIR", str(tmp_path))
     monkeypatch.setattr(du_observer, "_last_heartbeat", -15)
@@ -77,6 +87,17 @@ def test_navigation_heartbeat_is_rate_limited_and_nonfatal(tmp_path, monkeypatch
     monkeypatch.setattr(du_observer.time, "monotonic", lambda: 200)
     monkeypatch.setattr(du_observer, "emit", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError()))
     du_observer.heartbeat()
+
+
+def test_navigation_recovery_observation_is_nonfatal_and_records_stage(tmp_path, monkeypatch):
+    monkeypatch.setenv("M7A_N150_GUI_SESSION_DIR", str(tmp_path))
+    du_observer.navigation_recovered("3/13|第一位面|奖励")
+    row = (tmp_path / "progress.jsonl").read_text(encoding="utf-8")
+    assert '"event": "navigation_recovered"' in row
+    assert '"stage": "3/13|第一位面|奖励"' in row
+
+    monkeypatch.setattr(du_observer, "emit", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError()))
+    du_observer.navigation_recovered("3/13|第一位面|奖励")
 
 
 def test_extended_combat_and_actual_objective_advancement():
@@ -143,6 +164,27 @@ def test_repair_source_includes_korean_navigation_context_with_line_numbers(tmp_
 
     assert "501: def check_korean_navigation_watchdog(self):" in excerpt
     assert "901: def process_event_stage(self):" in excerpt
+
+
+def test_repair_source_prioritizes_door_implementations_with_line_numbers(tmp_path):
+    path = tmp_path / "divergent_universe.py"
+    lines = [f"line_{index}" for index in range(2200)]
+    lines[1700] = "    def detect_random_door(self, threshold=0.01):"
+    lines[1710] = "        detect_door_body()"
+    lines[1800] = "    def open_korean_door(self, frame, stage):"
+    lines[1810] = "        open_door_body()"
+    lines[1950] = "    def process_random_door(self, stable_mode=False):"
+    lines[1960] = "        process_door_body()"
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    excerpt = runner.repair_source(path, "구역 또는 전투 목표 진행 정지", 4, room=[3, 13])
+
+    assert "1701:     def detect_random_door(self, threshold=0.01):" in excerpt
+    assert "1711:         detect_door_body()" in excerpt
+    assert "1801:     def open_korean_door(self, frame, stage):" in excerpt
+    assert "1811:         open_door_body()" in excerpt
+    assert "1951:     def process_random_door(self, stable_mode=False):" in excerpt
+    assert "1961:         process_door_body()" in excerpt
 
 
 def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, monkeypatch):

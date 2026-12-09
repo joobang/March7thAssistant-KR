@@ -264,7 +264,13 @@ class Harness:
         if sys.platform == "win32" and not ctypes.windll.shell32.IsUserAnAdmin():
             raise Blocked("실제 GUI 재시작에 Windows 관리자 토큰이 필요합니다. 관리자 권한으로 하네스를 실행해 주세요.")
         if pid := self.existing_gui():
-            raise Blocked(f"기존 삼칠이 GUI(PID {pid})가 열려 있습니다. 종료한 뒤 재개해 주세요.")
+            self.record("RESTARTING", f"이전 삼칠이 GUI(PID {pid}) 종료 대기")
+            deadline = time.monotonic() + self.limits["startup_seconds"]
+            while self.existing_gui():
+                self.check()
+                if time.monotonic() >= deadline:
+                    raise Blocked(f"기존 삼칠이 GUI(PID {pid})가 열려 있습니다. 종료한 뒤 재개해 주세요.")
+                time.sleep(1)
         outfile = (folder / "gui.log").open("wb")
         try:
             self.gui = subprocess.Popen([str(self.python), str(self.root / "app.py"), "--no-silent"],
@@ -613,6 +619,7 @@ def main():
     parser = argparse.ArgumentParser(description=TITLE)
     parser.add_argument("--config", type=Path, default=ROOT / "tools/test_harness/config.example.json")
     parser.add_argument("--start", action="store_true")
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     limits = load(ROOT / "tools/test_harness/config.example.json")
     limits.update(load(args.config) if args.config.is_file() else {})
@@ -638,7 +645,9 @@ def main():
         server.socket = context.wrap_socket(server.socket, server_side=True)
         scheme = "https"
     print(f"{scheme}://{bind}:{limits['port']} (harness / {auth_file})", flush=True)
-    if args.start:
+    if args.resume:
+        harness.request("resume")
+    elif args.start:
         harness.request("start")
     try:
         server.serve_forever()

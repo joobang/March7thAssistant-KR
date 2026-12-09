@@ -1,3 +1,12 @@
+import base64
+from functools import partial
+from ipaddress import ip_network
+from threading import Thread
+from types import SimpleNamespace
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
 import pytest
 
 from tools.test_harness import runner
@@ -80,6 +89,8 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
     harness = runner.Harness.__new__(runner.Harness)
     harness.root = tmp_path
     harness.limits = {"codex_seconds": 30}
+    harness.codex_settings = make_codex_settings(tmp_path)
+    harness.codex_settings.save("test/model", "high")
     harness.room = harness.objective = None
     harness.check = lambda: None
     events = []
@@ -100,6 +111,12 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
 
     def generate(command, output, _timeout, *, stdin):
         prompts.append(stdin.read().decode("utf-8"))
+        if len(prompts) == 1:
+            assert command[command.index("--model") + 1] == "test/model"
+            assert command[command.index("-c") + 1] == 'model_reasoning_effort="high"'
+            harness.codex_settings.save("", "")
+        else:
+            assert "--model" not in command and "-c" not in command
         assert command[-4:] == ["--image", str(folder / "error.png"), "--", "-"]
         (output.parent / "repair.diff").write_text(
             "NO_PATCH: no mode evidence" if len(prompts) == 1 else patch.rstrip("\n"), encoding="utf-8")
@@ -127,6 +144,7 @@ def test_repair_blocks_after_remaining_budget_without_validating_missing_patch(t
     harness = runner.Harness.__new__(runner.Harness)
     harness.root = tmp_path
     harness.limits = {"codex_seconds": 30}
+    harness.codex_settings = runner.CodexSettings(tmp_path)
     harness.check = lambda: None
     harness.record = lambda *_args, **_kwargs: None
     harness.repair_prompt = lambda *_args: "diagnose the failure"
@@ -236,3 +254,51 @@ def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
         assert any(row["state"] == "CHECKPOINT_UNAVAILABLE" for row in harness.store.latest())
     finally:
         harness.store.db.close()
+
+
+def make_codex_settings(tmp_path):
+    cache = tmp_path / "mock-model-cache.json"
+    runner.put(cache, {"models": [
+        {"slug": "test/model", "visibility": "list", "supported_reasoning_levels": [{"effort": "high"}]},
+        {"slug": "hidden", "visibility": "hide", "supported_reasoning_levels": [{"effort": "high"}]},
+    ]})
+    return runner.CodexSettings(tmp_path, cache)
+
+
+def test_dashboard_saves_codex_model_and_reasoning(tmp_path):
+    settings = make_codex_settings(tmp_path)
+    credentials = {"username": "test", "token": "test", "csrf": "nonce"}
+    handler = partial(runner.Dashboard, harness=SimpleNamespace(codex_settings=settings),
+                      credentials=credentials, networks=[ip_network("127.0.0.0/8")])
+    auth = "Basic " + base64.b64encode(b"test:test").decode()
+    with runner.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        address = f"http://127.0.0.1:{server.server_port}/codex-settings"
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def save(model, effort, csrf="nonce"):
+            body = urlencode({"csrf": csrf, "model": model, "reasoning_effort": effort}).encode()
+            return urlopen(Request(address, data=body, headers={"Authorization": auth, "Accept": "application/json"}),
+                           timeout=3)
+
+        try:
+            with urlopen(Request(address, headers={"Authorization": auth}), timeout=3) as response:
+                page = response.read().decode()
+            assert 'value="test/model" data-efforts="high"' in page
+            assert 'value="hidden"' not in page
+            with pytest.raises(HTTPError) as invalid:
+                save("test/model", "low")
+            assert invalid.value.code == 400
+            with pytest.raises(HTTPError) as unauthorized:
+                save("test/model", "high", csrf="bad")
+            assert unauthorized.value.code == 400
+            with save("test/model", "high") as response:
+                assert response.status == 200
+            reloaded = runner.CodexSettings(tmp_path, settings.cache)
+            assert reloaded.current() == ("test/model", "high")
+            with save("", "") as response:
+                assert response.status == 200
+            assert reloaded.current() == ("", "")
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)

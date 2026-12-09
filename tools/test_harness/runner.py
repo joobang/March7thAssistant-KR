@@ -280,6 +280,50 @@ def replay_report(report):
     return entries
 
 
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+MODEL_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._/-]{0,95}\Z")
+
+
+class CodexSettings:
+    def __init__(self, data, cache=None):
+        self.path = data / "codex-settings.json"
+        self.cache = cache if cache is not None else (
+            Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "models_cache.json")
+        self.lock = Lock()
+
+    def models(self):
+        cache = load(self.cache, {})
+        catalog = {}
+        entries = cache.get("models", ()) if isinstance(cache, dict) else ()
+        for entry in entries if isinstance(entries, list) else ():
+            if not isinstance(entry, dict):
+                continue
+            slug = entry.get("slug", "")
+            if entry.get("visibility") == "list" and isinstance(slug, str) and MODEL_ID.fullmatch(slug):
+                levels = entry.get("supported_reasoning_levels") or ()
+                catalog[slug] = {level.get("effort") for level in levels if isinstance(level, dict)}
+        return catalog
+
+    def current(self):
+        with self.lock:
+            stored = load(self.path, {})
+        if not isinstance(stored, dict):
+            return "", ""
+        model = stored.get("model", "")
+        effort = stored.get("reasoning_effort", "")
+        return (model if isinstance(model, str) and MODEL_ID.fullmatch(model) else "",
+                effort if effort in REASONING_EFFORTS else "")
+
+    def save(self, model, effort):
+        catalog = self.models()
+        if model and model not in catalog:
+            raise ValueError("Codex CLI에서 제공하는 모델을 선택해 주세요.")
+        if effort and (effort not in REASONING_EFFORTS or (model and effort not in catalog[model])):
+            raise ValueError("선택한 모델에서 지원하는 추론 강도를 선택해 주세요.")
+        with self.lock:
+            put(self.path, {"model": model, "reasoning_effort": effort})
+
+
 class Harness:
     def __init__(self, limits):
         import psutil
@@ -290,6 +334,7 @@ class Harness:
         self.python = Path(limits.get("python") or self.root / ".venv/Scripts/python.exe").resolve()
         self.data = self.root / ".harness"
         self.data.mkdir(exist_ok=True)
+        self.codex_settings = CodexSettings(self.data)
         self.lease = (self.data / "runner.lock").open("a+b")
         if sys.platform == "win32":
             import msvcrt
@@ -530,10 +575,16 @@ class Harness:
             patch = trial / "repair.diff"
             command = [codex, "-a", "never", "exec", "--sandbox", "read-only", "--ignore-user-config",
                        "--ephemeral", "-C", str(self.root), "-o", str(patch)]
+            model, effort = self.codex_settings.current()
+            if model:
+                command.extend(("--model", model))
+            if effort:
+                command.extend(("-c", f"model_reasoning_effort={json.dumps(effort)}"))
             if images:
                 command.extend(("--image", *map(str, images)))
             command.extend(("--", "-"))
-            self.record("REPAIRING", f"Codex에 근본 원인과 패치 요청 ({retry + 1}/{remaining})", artifact=folder.name)
+            self.record("REPAIRING", f"Codex에 근본 원인과 패치 요청 ({retry + 1}/{remaining})", artifact=folder.name,
+                        model=model or "CLI 기본 모델", reasoning_effort=effort or "CLI 기본 추론")
             try:
                 with request.open("rb") as input_file:
                     code = self.run_command(command, trial / "codex.log", self.limits["codex_seconds"], stdin=input_file)
@@ -812,8 +863,53 @@ class Dashboard(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def codex_settings_page(self, *, saved=False, error=""):
+        settings = self.harness.codex_settings
+        model, effort = settings.current()
+        catalog = settings.models()
+        if model and model not in catalog:
+            catalog[model] = {effort} if effort else set()
+        options = ['<option value="">CLI 기본 모델</option>']
+        for slug, supported in catalog.items():
+            selected = " selected" if model == slug else ""
+            values = ",".join(level for level in REASONING_EFFORTS if level in supported)
+            options.append(f'<option value="{html.escape(slug)}" data-efforts="{values}"{selected}>'
+                           f'{html.escape(slug)}</option>')
+        levels = ['<option value="">CLI 기본 추론</option>']
+        for level in REASONING_EFFORTS:
+            selected = " selected" if effort == level else ""
+            levels.append(f'<option value="{level}"{selected}>{level}</option>')
+        notice = (f'<p role="alert">{html.escape(error)}</p>' if error else
+                  '<p role="status">저장했습니다. 다음 Codex 요청부터 적용합니다.</p>' if saved else '')
+        csrf = html.escape(self.credentials["csrf"], quote=True)
+        script = """<script>
+const model = document.getElementById('model');
+const effort = document.getElementById('reasoning');
+function updateEffort() {
+  const supported = model.selectedOptions[0].dataset.efforts?.split(',') || [];
+  for (const option of effort.options) {
+    option.disabled = Boolean(model.value && option.value && !supported.includes(option.value));
+  }
+  if (effort.selectedOptions[0].disabled) effort.value = '';
+}
+model.addEventListener('change', updateEffort);
+updateEffort();
+</script>"""
+        return ('<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><title>Codex 설정</title>'
+                '<style>body{font:16px system-ui;max-width:40rem;margin:2rem auto;padding:0 1rem}'
+                'label{display:block;margin:1rem 0}select,button{font:inherit}</style>'
+                '<a href="/">대시보드로 돌아가기</a><h1>Codex 설정</h1>'
+                f'{notice}<form method="post" action="/codex-settings">'
+                f'<input type="hidden" name="csrf" value="{csrf}">'
+                f'<label>모델 <select id="model" name="model">{"".join(options)}</select></label>'
+                f'<label>추론 강도 <select id="reasoning" name="reasoning_effort">{"".join(levels)}</select></label>'
+                f'<button type="submit">저장</button></form>{script}').encode()
+
     def do_GET(self):
         if not self.allowed():
+            return
+        if self.path in {"/codex-settings", "/codex-settings?saved=1"}:
+            self.respond(self.codex_settings_page(saved=self.path.endswith("?saved=1")), "text/html; charset=utf-8")
             return
         events = self.harness.store.latest(250)
         artifact = re.fullmatch(r"/files/([a-f0-9]{32}-\d+)/(sample-[01]\.png|error\.png|"
@@ -837,7 +933,7 @@ class Dashboard(BaseHTTPRequestHandler):
                                  ("task-tail.log", "작업 로그"), ("repair.diff", "수정"), ("deployment.json", "실행본"))
                                  for file in (self.harness.data / directory).glob(pattern)) if directory else ""
                 detail = " · ".join(str(event[key]) for key in ("room", "objective", "last_progress", "sha",
-                                  "runtime", "files", "repeat") if event.get(key) is not None)
+                                  "runtime", "files", "repeat", "model", "reasoning_effort") if event.get(key) is not None)
                 message = re.sub(r"(\d+)회차 GUI 실행 준비$", r"\1번째 시도 준비", event["message"])
                 rows.append(f"<tr><td>{html.escape(event['at'][11:19])}</td><td>{event['attempt']}</td>"
                             f"<td>{html.escape(event['state'])}</td><td>{html.escape(message)} "
@@ -856,6 +952,8 @@ class Dashboard(BaseHTTPRequestHandler):
             if first:
                 end = datetime.fromisoformat(current["at"]) if ended else datetime.now().astimezone()
                 elapsed = max(0, int((end - datetime.fromisoformat(first["at"])).total_seconds()))
+            model, effort = self.harness.codex_settings.current()
+            configured = html.escape(f"{model or 'CLI 기본 모델'} · {effort or 'CLI 기본 추론'}")
             self.respond((f'<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta http-equiv="refresh" content="5">'
                           f'<title>{TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
                           'padding:0 1rem}td,th{padding:.45rem;text-align:left}button{margin-right:.5rem}'
@@ -864,7 +962,7 @@ class Dashboard(BaseHTTPRequestHandler):
                           f'경과 {elapsed // 60}분 · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
                           f'<form method="post" action="/control"><input type="hidden" name="csrf" '
                           f'value="{html.escape(self.credentials["csrf"], quote=True)}">'
-                          f'{actions}</form><table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
+                          f'{actions}</form><p><a href="/codex-settings">Codex 설정</a> · {configured}</p><table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
                           f'</tr></thead><tbody>{"".join(rows)}</tbody></table></html>').encode(), "text/html; charset=utf-8")
             return
         self.send_error(404)
@@ -876,23 +974,32 @@ class Dashboard(BaseHTTPRequestHandler):
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if self.path != "/control" or not 0 < size < 1024:
+            if self.path not in {"/control", "/codex-settings"} or not 0 < size < 1024:
                 raise ValueError()
-            fields = parse_qs(self.rfile.read(size).decode())
+            fields = parse_qs(self.rfile.read(size).decode(), keep_blank_values=True)
             if not hmac.compare_digest(fields.get("csrf", [""])[0], self.credentials["csrf"]):
                 raise ValueError()
-            action = fields["action"][0]
-            if action not in {"start", "pause", "resume", "stop"}:
+            if self.path == "/control" and fields["action"][0] not in {"start", "pause", "resume", "stop"}:
                 raise ValueError()
         except (ValueError, KeyError):
             self.send_error(400)
             return
-        self.harness.request(action)
+        if self.path == "/codex-settings":
+            try:
+                self.harness.codex_settings.save(fields["model"][0], fields["reasoning_effort"][0])
+            except (ValueError, KeyError):
+                self.send_error(400, "Invalid Codex model or reasoning effort")
+                return
+            except OSError:
+                self.send_error(500, "Could not save Codex settings")
+                return
+        else:
+            self.harness.request(fields["action"][0])
         if self.headers.get("Accept") == "application/json":
             self.respond(b'{"accepted":true}', "application/json; charset=utf-8")
             return
         self.send_response(303)
-        self.send_header("Location", "/")
+        self.send_header("Location", "/codex-settings?saved=1" if self.path == "/codex-settings" else "/")
         self.end_headers()
 
 

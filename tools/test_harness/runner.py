@@ -107,10 +107,10 @@ class Progress:
         elif name == "room":
             self.phase = name
             room, goal = event.get("room"), event.get("objective")
-            if room and 1 <= room[0] <= room[1]:
+            if not self.settled and room and 1 <= room[0] <= room[1]:
                 if self.total is None and room[0] == 1 and self.launched:
                     self.total = room[1]
-                if room[1] == self.total and room[0] not in self.visited:
+                if room[1] == self.total and room[0] == len(self.visited) + 1:
                     self.visited.add(room[0])
                     self.last = now
                     self.first_combat = None
@@ -128,7 +128,7 @@ class Progress:
             self.settled = bool(event.get("frame"))
             self.last = now
         elif name == "reward_received":
-            self.reward = self.settled and bool(event.get("frame"))
+            self.reward = self.settled and not self.returned and bool(event.get("frame"))
         elif name == "returned":
             self.returned = self.settled and event["success"] and bool(event.get("frame"))
 
@@ -236,7 +236,9 @@ class Harness:
             active = self.thread and self.thread.is_alive()
             if action in {"start", "resume"} and not active:
                 previous = load(self.data / "result.json", {})
-                continuing = action == "resume" and previous.get("state") in {"PAUSED", "BLOCKED", "STOPPED"}
+                continuing = action == "resume" and previous.get("state") in {
+                    "RUNNING", "PAUSED", "BLOCKED", "STOPPED",
+                }
                 self.run = previous["run"] if continuing else uuid.uuid4().hex
                 self.attempt = previous["attempt"] if continuing else 0
                 self.command = None
@@ -447,11 +449,12 @@ class Harness:
         if git("rev-parse", "HEAD", root=self.root) != base or git("status", "--porcelain",
                 "--untracked-files=no", root=self.root):
             raise Blocked("검증 도중 실제 소스가 바뀌었습니다.")
-        git("apply", "--check", "--index", str(patch), root=self.root)
-        self.record("APPLYING", "검증된 패치를 실제 GUI 소스에 반영", artifact=folder.name)
-        git("apply", "--index", str(patch), root=self.root)
+        git("add", "--", *files, root=validator)
         git("-c", "user.name=Codex", "-c", "user.email=codex@users.noreply.github.com",
-            "commit", "-m", f"Repair Korean DU after attempt {self.attempt}", root=self.root)
+            "commit", "-m", f"Repair Korean DU after attempt {self.attempt}", root=validator)
+        commit = git("rev-parse", "HEAD", root=validator)
+        self.record("APPLYING", "검증된 패치를 실제 GUI 소스에 반영", artifact=folder.name)
+        git("merge", "--ff-only", commit, root=self.root)
         self.record("RESTARTING", "수정 커밋 완료", files=files, **version(self.root, self.python))
 
     def campaign(self):
@@ -467,6 +470,8 @@ class Harness:
                 self.gui = self.gui_pid = None
                 folder = self.data / f"{self.run}-{self.attempt}"
                 folder.mkdir()
+                put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
+                                                "state": "RUNNING", "at": stamp()})
                 self.record("RUNNING", f"{TITLE} {self.attempt}회차 GUI 실행 준비", artifact=folder.name)
                 first = version(self.root, self.python) if self.python.is_file() else None
                 try:
@@ -579,11 +584,17 @@ class Dashboard(BaseHTTPRequestHandler):
             run = current.get("run")
             counts = Counter(row["state"] for row in events if row["run"] == run)
             status = html.escape(current.get("state", "대기"))
+            first = next((row for row in reversed(events) if row["run"] == run), None)
+            ended = status in {"SUCCESS", "BLOCKED", "STOPPED", "PAUSED"}
+            elapsed = 0
+            if first:
+                end = datetime.fromisoformat(current["at"]) if ended else datetime.now().astimezone()
+                elapsed = max(0, int((end - datetime.fromisoformat(first["at"])).total_seconds()))
             self.respond((f'<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta http-equiv="refresh" content="5">'
                           f'<title>{TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
                           'padding:0 1rem}td,th{padding:.45rem;text-align:left}button{margin-right:.5rem}'
                           'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}</style>'
-                          f'<h1>{TITLE}</h1><p>{status} · {current.get("attempt", 0)}회차 · '
+                          f'<h1>{TITLE}</h1><p>{status} · {current.get("attempt", 0)}회차 · 경과 {elapsed // 60}분 · '
                           f'성공 {counts["SUCCESS"]} · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
                           f'<form method="post" action="/control"><input type="hidden" name="csrf" value="{self.token}">'
                           f'{actions}</form><table><thead><tr><th>시각</th><th>회차</th><th>상태</th><th>내역</th>'

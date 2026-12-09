@@ -246,6 +246,12 @@ def parse_args():
 
 args = parse_args()
 from module.accounts.runtime import configure_worker
+if os.environ.get("M7A_N150_GUI_SESSION_DIR"):
+    if args.task != "divergent" or args.workflow_name:
+        sys.exit("하네스는 차분화 우주 단일 실행만 지원합니다.")
+    args.account = None
+    args.after_finish = "None"
+    args.non_interactive = True
 configure_worker("workflow" if args.workflow_name else args.task or "main", args.account)
 
 desktop_twin_context = None

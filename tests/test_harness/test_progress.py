@@ -41,12 +41,14 @@ def test_success_requires_each_room_and_reward_evidence():
     launch(progress)
     observe(progress, 3, "room", room=[1, 3])
     observe(progress, 4, "room", room=[3, 3])
-    observe(progress, 5, "settled", frame="settled.png")
-    observe(progress, 6, "returned", success=True, frame="returned.png")
     assert not progress.done()
-    observe(progress, 7, "room", room=[2, 3])
+    observe(progress, 5, "room", room=[2, 3])
+    observe(progress, 6, "room", room=[3, 3])
+    observe(progress, 7, "settled", frame="settled.png")
     assert not progress.done()
     observe(progress, 8, "reward_received", frame="reward_received.png")
+    assert not progress.done()
+    observe(progress, 9, "returned", success=True, frame="returned.png")
     assert progress.done()
 
 

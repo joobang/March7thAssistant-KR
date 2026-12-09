@@ -259,6 +259,29 @@ def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
         harness.store.db.close()
 
 
+def test_recovery_uses_committed_source_update_without_spending_codex_retries(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.root = tmp_path
+    harness.run = "c" * 32
+    harness.attempt = 4
+    harness.room = harness.objective = None
+    harness.store = Store(tmp_path)
+    folder = tmp_path / f"{harness.run}-4"
+    folder.mkdir()
+    runner.put(folder / "deployment.json", {"sha": "old-source"})
+    monkeypatch.setattr(runner, "git", lambda *args, **kwargs: "new-source" if args[0] == "rev-parse" else "")
+    monkeypatch.setattr(harness, "repair", lambda *args: pytest.fail("Codex repair should be skipped"))
+    try:
+        assert harness.recover_failed_attempt(
+            {"phase": "repair", "attempt": 4, "reason": "fixed", "room": None, "objective": None}, 5
+        ) == 0
+        assert runner.load(harness.recovery_path()) == {}
+        assert any(row["state"] == "SOURCE_UPDATED" for row in harness.store.latest())
+    finally:
+        harness.store.db.close()
+
+
 def make_codex_settings(tmp_path):
     cache = tmp_path / "mock-model-cache.json"
     runner.put(cache, {"models": [

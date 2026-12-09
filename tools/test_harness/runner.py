@@ -799,6 +799,19 @@ class Harness:
         if not folder.is_dir():
             raise Blocked("중단된 시도의 오류 증거 폴더를 찾을 수 없습니다.")
         self.room, self.objective = recovery["room"], recovery["objective"]
+        deployed = load(folder / "deployment.json", {}).get("sha")
+        current = git("rev-parse", "HEAD", root=self.root) if deployed else None
+        dirty = git("status", "--porcelain", "--untracked-files=no", root=self.root) if deployed else None
+        if deployed and current != deployed and not dirty:
+            self.record("SOURCE_UPDATED", "실행 이후 검증된 소스 커밋이 적용되어 Codex 재패치를 건너뜁니다.",
+                        artifact=folder.name, deployed=deployed, current=current)
+            if self.room:
+                self.save_recovery({**recovery, "phase": "verify"})
+            else:
+                self.record("CHECKPOINT_UNAVAILABLE", "저장 구역이 없어 수정된 소스에서 신규 탐사를 검증합니다.",
+                            artifact=folder.name)
+                self.save_recovery({})
+            return 0
         applied = load(folder / "repair-commit.json", {}).get("sha")
         calls = 0
         if not applied or git("rev-parse", "HEAD", root=self.root) != applied:

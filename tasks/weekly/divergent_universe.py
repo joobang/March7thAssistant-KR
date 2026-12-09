@@ -5263,11 +5263,6 @@ class DivergentUniverse:
 
         title, _ = found
         if korean:
-            if (du_observer.verify_saved() and title in {"mask", "equation"}
-                    and not frame.stage() and not self.current_stage):
-                raise RuntimeError(
-                    "저장 탐사 재검증 중 새 탐사 전용 화면이 열려 자동 진행을 중지합니다."
-                )
             if title != "event":
                 self._korean_event_choice = None
                 self._korean_event_progress = None

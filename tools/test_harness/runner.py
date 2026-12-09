@@ -175,13 +175,14 @@ def version(root, python):
 
 class Progress:
     def __init__(self, now, checkpoint=None):
+        self.takeover = checkpoint is not None
         self.checkpoint = tuple(checkpoint) if checkpoint else None
         if self.checkpoint and not (len(self.checkpoint) == 2
                                     and all(type(value) is int for value in self.checkpoint)
                                     and 1 <= self.checkpoint[0] <= self.checkpoint[1] == 13):
             raise CheckpointUnavailable("저장 구역 정보가 13구역 일반 연산과 일치하지 않습니다.")
         self.checkpoint_seen = False
-        self.checkpoint_advanced = False
+        self.takeover_room = None
         self.phase = "startup"
         self.last = self.sample = now
         self.first_combat = None
@@ -210,17 +211,12 @@ class Progress:
             self.phase = name
             room, goal = event.get("room"), event.get("objective")
             if not self.settled and room and 1 <= room[0] <= room[1]:
-                if self.checkpoint:
-                    previous, total = self.checkpoint
-                    if not self.checkpoint_seen:
-                        if room[1] != total or room[0] < previous:
-                            raise CheckpointUnavailable(f"저장 구역 {previous}/{total}보다 앞선 진행을 확인할 수 없습니다 ({room[0]}/{room[1]}).")
-                        self.checkpoint_seen = True
-                        self.visited.update(range(1, room[0]))
-                        self.checkpoint_advanced = room[0] > previous
-                        self.last = now
-                    elif room[1] == total and room[0] > previous:
-                        self.checkpoint_advanced = True
+                if self.takeover and not self.checkpoint_seen and room[1] == self.total:
+                    self.checkpoint_seen = True
+                    self.takeover_room = tuple(room)
+                    # The live HUD is the starting point for this takeover.
+                    self.visited.update(range(1, room[0]))
+                    self.last = now
                 if ((self.launched or self.checkpoint_seen)
                         and room[1] == self.total and room[0] == len(self.visited) + 1):
                     self.visited.add(room[0])
@@ -237,7 +233,8 @@ class Progress:
                             self.first_combat = None
         elif name == "settled":
             self.phase = name
-            self.settled = len(self.visited) == self.total and bool(event.get("frame"))
+            self.settled = bool(event.get("frame")) and (
+                len(self.visited) == self.total or (self.takeover and not self.checkpoint_seen))
             self.last = now
         elif name == "reward_received":
             self.reward = self.settled and not self.returned and bool(event.get("frame"))
@@ -245,14 +242,11 @@ class Progress:
             self.returned = self.reward and event["success"] and bool(event.get("frame"))
 
     def checkpoint_verified(self):
-        if not self.checkpoint_seen:
-            return False
-        previous, total = self.checkpoint
-        return self.checkpoint_advanced or (previous == total and self.returned)
+        return self.checkpoint_seen or (self.takeover and self.settled)
 
     def done(self):
         return ((self.launched or self.checkpoint_verified())
-                and self.visited == set(range(1, self.total + 1)) and self.settled
+                and (len(self.visited) == self.total or (self.takeover and not self.checkpoint_seen)) and self.settled
                 and self.reward and self.returned)
 
     def stalled(self, now, limits):
@@ -499,7 +493,7 @@ class Harness:
         try:
             self.observe_attempt(folder, status, progress)
         except Failure as error:
-            if (checkpoint and not progress.checkpoint_seen
+            if (progress.takeover and not progress.checkpoint_seen
                     and "이어갈 탐사 진도가 표시되지 않았습니다" in str(error)):
                 raise CheckpointUnavailable(str(error)) from error
             raise
@@ -548,8 +542,10 @@ class Harness:
             self.check()
             if progress.checkpoint_verified() and not verified:
                 verified = True
-                self.record("CHECKPOINT_VERIFIED", "저장 구역을 확인했습니다. 같은 탐사를 계속합니다.",
-                            room=progress.room, artifact=folder.name)
+                live_room = progress.takeover_room
+                message = (f"현재 {live_room[0]}/{live_room[1]} 구역에서 중간 인수"
+                           if live_room else "현재 성공 정산 화면에서 중간 인수")
+                self.record("CHECKPOINT_VERIFIED", message, room=live_room, artifact=folder.name)
             view = progress.phase, progress.room, progress.objective, progress.last
             if view != last_view:
                 self.record("RUNNING", "실제 GUI 탐사 진행", room=self.room, objective=self.objective,
@@ -558,24 +554,25 @@ class Harness:
                 if last_view is None or view[3] != last_view[3]:
                     self.last_progress = stamp()
                 last_view = view
+            tail = ""
             if run_log and run_log.is_file():
                 with run_log.open("rb") as stream:
                     stream.seek(max(0, run_log.stat().st_size - 65536))
                     tail = stream.read().decode("utf-8", "replace")
                 (folder / "task-tail.log").write_text(tail, encoding="utf-8")
-                if match := ERROR.search(tail):
-                    raise Failure(match.group(0)[-500:])
             if run and run.get("status") == "success":
                 if not progress.done():
                     raise Failure("13구역 완주 및 보상 수령 증거 불충분")
                 evidence = ("settled", "reward_received", "returned")
-                if not progress.checkpoint:
+                if not progress.takeover:
                     evidence += ("launch",)
                 if not all((folder / (file + ".png")).is_file() for file in evidence):
                     raise Failure("완주 확인 캡처 누락")
                 return
             if run and run.get("status") not in {"running", "success"}:
-                raise Failure(run.get("error") or f"작업 종료 ({run.get('status')})")
+                match = ERROR.search(tail)
+                diagnostic = match.group(0)[-500:] if match else f"작업 종료 ({run.get('status')})"
+                raise Failure(run.get("error") or diagnostic)
             if warning := progress.stalled(now, self.limits):
                 raise Failure(warning)
             time.sleep(1)
@@ -861,12 +858,7 @@ class Harness:
         if deployed and current != deployed and not dirty:
             self.record("SOURCE_UPDATED", "실행 이후 검증된 소스 커밋이 적용되어 Codex 재패치를 건너뜁니다.",
                         artifact=folder.name, deployed=deployed, current=current)
-            if self.room:
-                self.save_recovery({**recovery, "phase": "verify"})
-            else:
-                self.record("CHECKPOINT_UNAVAILABLE", "저장 구역이 없어 수정된 소스에서 신규 탐사를 검증합니다.",
-                            artifact=folder.name)
-                self.save_recovery({})
+            self.save_recovery({**recovery, "phase": "verify"})
             return 0
         applied = load(folder / "repair-commit.json", {}).get("sha")
         calls = 0
@@ -874,11 +866,7 @@ class Harness:
             if remaining <= 0:
                 raise Blocked("Codex 호출 한도 도달")
             calls = self.repair(folder, recovery["reason"], remaining)
-        if self.room:
-            self.save_recovery({**recovery, "phase": "verify"})
-        else:
-            self.record("CHECKPOINT_UNAVAILABLE", "실패 구역을 확인할 수 없어 새 탐사로 검증합니다.", artifact=folder.name)
-            self.save_recovery({})
+        self.save_recovery({**recovery, "phase": "verify"})
         return calls
 
     def run_attempt(self, folder, checkpoint):
@@ -888,14 +876,14 @@ class Harness:
         folder.mkdir()
         put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
                                         "state": "RUNNING", "at": stamp()})
-        if checkpoint:
-            self.record("VERIFYING", f"저장된 {checkpoint[0]}/{checkpoint[1]} 구역부터 재검증", artifact=folder.name)
+        if checkpoint is not None:
+            self.record("VERIFYING", "현재 게임 화면에서 중간 인수", artifact=folder.name)
         else:
             self.record("RUNNING", f"{TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
         first = version(self.root, self.python) if self.python.is_file() else None
         failure = None
         try:
-            status = self.launch(folder, verify_saved=bool(checkpoint))
+            status = self.launch(folder, verify_saved=checkpoint is not None)
             put(folder / "deployment.json", {**status, **first})
             self.record("RUNNING", "실제 GUI 실행 경로와 빌드 기준 확인", **first, artifact=folder.name)
             self.monitor(folder, status, checkpoint)
@@ -912,7 +900,7 @@ class Harness:
                 self.record("EVIDENCE_UNAVAILABLE", str(capture_error), artifact=folder.name)
             raise
         except InterruptedError:
-            if self.room:
+            if self.room or checkpoint is not None:
                 self.save_recovery({"phase": "verify", "attempt": self.attempt,
                                     "room": self.room, "objective": self.objective})
             raise
@@ -936,33 +924,30 @@ class Harness:
         self.room = self.objective = self.last_progress = None
         try:
             self.previous_recovery(previous)
-            paused = previous and previous[0]["state"] in {"PAUSED", "STOPPED"}
-            max_attempts = self.limits["max_attempts"]
-            if paused and load(self.recovery_path(), {}).get("room"):
-                max_attempts = max(max_attempts, self.attempt + 1)
-            while self.attempt < max_attempts:
+            max_attempts = self.attempt + self.limits["max_attempts"]
+            # The extra iteration can repair the last failure before applying
+            # the GUI launch limit. A manual resume can then take over again.
+            while self.attempt <= max_attempts:
                 self.check()
                 recovery = load(self.recovery_path(), {})
-                if recovery.get("phase") == "hold":
-                    raise Blocked(recovery["reason"])
                 if recovery.get("phase") == "repair":
                     artifact = f"{self.run}-{recovery['attempt']}"
                     used = retention.repair_calls(self.store.history(self.run), artifact)
                     remaining = max(0, self.limits["max_repairs"] - used)
                     self.recover_failed_attempt(recovery, remaining)
                     recovery = load(self.recovery_path(), {})
-                checkpoint = recovery.get("room") if recovery.get("phase") == "verify" else None
+                takeover = self.continuing or recovery.get("phase") == "verify"
+                checkpoint = (recovery.get("room") or ()) if takeover else None
+                if self.attempt >= max_attempts:
+                    break
                 self.attempt += 1
                 folder = self.data / f"{self.run}-{self.attempt}"
                 try:
                     self.run_attempt(folder, checkpoint)
                 except CheckpointUnavailable as error:
                     self.record("CHECKPOINT_UNAVAILABLE", f"{error} 새 탐사를 시작하지 않고 저장 위치 확인을 중단합니다.", artifact=folder.name)
-                    if checkpoint:
-                        self.save_recovery({"phase": "verify", "attempt": self.attempt,
-                                            "room": checkpoint, "objective": self.objective})
-                    else:
-                        self.save_recovery({})
+                    self.save_recovery({"phase": "verify", "attempt": self.attempt,
+                                        "room": self.room, "objective": self.objective})
                     raise Blocked(f"저장된 탐사 위치를 확인하지 못해 안전하게 중지했습니다: {error}") from error
                 except Failure as error:
                     failure = str(error)
@@ -975,13 +960,10 @@ class Harness:
                 errors[fingerprint] += 1
                 self.record("FAILED", failure, fingerprint=fingerprint, repeat=errors[fingerprint],
                             room=self.room, objective=self.objective, artifact=folder.name)
-                self.save_recovery({})
                 if not repairable(failure):
+                    self.save_recovery({"phase": "verify", "attempt": self.attempt,
+                                        "room": self.room, "objective": self.objective})
                     raise Blocked(failure)
-                if errors[fingerprint] >= self.limits["same_failure_limit"]:
-                    limit_reason = "동일 오류 반복 한도 도달"
-                    self.save_recovery({"phase": "hold", "reason": limit_reason})
-                    raise Blocked(limit_reason)
                 self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
                                     "room": self.room, "objective": self.objective})
         except InterruptedError:

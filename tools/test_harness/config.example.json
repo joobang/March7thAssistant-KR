@@ -8,7 +8,6 @@
   "combat_seconds": 1080,
   "total_seconds": 14400,
   "max_attempts": 14,
-  "same_failure_limit": 3,
   "max_repairs": 5,
   "codex_seconds": 1200,
   "validation_seconds": 1200

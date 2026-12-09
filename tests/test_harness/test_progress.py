@@ -268,37 +268,28 @@ def test_repair_blocks_after_remaining_budget_without_validating_missing_patch(t
     assert sorted(path.name for path in tmp_path.iterdir()) == ["repair-01", "repair-02"]
 
 
-def test_saved_room_requires_same_room_and_next_transition():
+@pytest.mark.parametrize("current", [1, 5, 11, 12, 13])
+def test_takeover_starts_at_live_room_and_requires_completion(current):
     progress = Progress(0, checkpoint=[11, 13])
     observe(progress, 1, "room", room=None)
-    observe(progress, 2, "room", room=[11, 13])
-    observe(progress, 3, "room", room=[11, 13])
     assert not progress.checkpoint_verified()
-    observe(progress, 4, "room", room=[12, 13])
+    observe(progress, 2, "room", room=[current, 13])
     assert progress.checkpoint_verified()
+    assert progress.takeover_room == (current, 13)
     assert not progress.done()
-
-    wrong_save = Progress(0, checkpoint=[11, 13])
-    with pytest.raises(runner.CheckpointUnavailable):
-        observe(wrong_save, 1, "room", room=[5, 13])
-
-
-def test_final_saved_room_requires_successful_return():
-    progress = Progress(0, checkpoint=[13, 13])
-    observe(progress, 1, "room", room=[13, 13])
-    observe(progress, 2, "settled", frame="settled.png")
-    assert not progress.checkpoint_verified()
-    observe(progress, 3, "returned", success=True, frame="returned.png")
+    for room in range(current + 1, 14):
+        observe(progress, room + 2, "room", room=[room, 13])
+    observe(progress, 20, "settled", frame="settled.png")
+    observe(progress, 21, "returned", success=True, frame="returned.png")
     assert not progress.done()
-    observe(progress, 4, "reward_received", frame="reward_received.png")
-    observe(progress, 5, "returned", success=True, frame="returned.png")
-    assert progress.checkpoint_verified()
+    observe(progress, 22, "reward_received", frame="reward_received.png")
+    observe(progress, 23, "returned", success=True, frame="returned.png")
     assert progress.done()
 
 
 def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_path):
     harness = runner.Harness.__new__(runner.Harness)
-    harness.data = tmp_path
+    harness.data = harness.root = tmp_path
     harness.run = "a" * 32
     harness.attempt = 0
     harness.continuing = False
@@ -318,8 +309,8 @@ def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_pat
     def repair(folder, reason, remaining):
         actions.append(("repair", folder.name, reason, remaining))
         if not harness.continuing:
-            harness.record("REPAIRING", "submitted")
-            harness.record("REPAIR_DEFERRED", "usage limit")
+            harness.record("REPAIRING", "submitted", artifact=folder.name)
+            harness.record("REPAIR_DEFERRED", "usage limit", artifact=folder.name)
             raise runner.Blocked("usage limit")
         return 1
 
@@ -374,7 +365,7 @@ def test_new_failed_attempt_gets_fresh_repair_budget(tmp_path):
         harness.store.db.close()
 
 
-def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
+def test_resume_does_not_start_fresh_if_no_exploration_is_available(tmp_path):
     harness = runner.Harness.__new__(runner.Harness)
     harness.data = tmp_path
     harness.run = "b" * 32
@@ -395,9 +386,9 @@ def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
     harness.run_attempt = run_attempt
     try:
         harness.campaign()
-        assert modes == [[11, 13], None]
-        assert harness.store.completed_runs() == 1
-        assert runner.load(tmp_path / "result.json")["attempt"] == 3
+        assert modes == [[11, 13]]
+        assert harness.store.completed_runs() == 0
+        assert runner.load(tmp_path / "result.json")["state"] == "BLOCKED"
     finally:
         harness.store.db.close()
 
@@ -416,10 +407,10 @@ def test_recovery_uses_committed_source_update_without_spending_codex_retries(tm
     monkeypatch.setattr(runner, "git", lambda *args, **kwargs: "new-source" if args[0] == "rev-parse" else "")
     monkeypatch.setattr(harness, "repair", lambda *args: pytest.fail("Codex repair should be skipped"))
     try:
-        assert harness.recover_failed_attempt(
-            {"phase": "repair", "attempt": 4, "reason": "fixed", "room": None, "objective": None}, 5
-        ) == 0
-        assert runner.load(harness.recovery_path()) == {}
+        recovery = {"phase": "repair", "attempt": 4, "reason": "fixed",
+                    "room": None, "objective": None}
+        assert harness.recover_failed_attempt(recovery, 5) == 0
+        assert runner.load(harness.recovery_path()) == {**recovery, "phase": "verify"}
         assert any(row["state"] == "SOURCE_UPDATED" for row in harness.store.latest())
     finally:
         harness.store.db.close()

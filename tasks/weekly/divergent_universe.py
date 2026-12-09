@@ -103,7 +103,7 @@ class DivergentUniverse:
     @staticmethod
     def korean_saved_battle_resume_action(stage, visible_enemy, sleeping_door, open_door):
         """Choose an exit only when the room shows an active door prompt."""
-        if not stage or stage.station != "battle":
+        if not stage or du.stage_route(stage.station) != "battle":
             return None
         if visible_enemy or sleeping_door or not open_door:
             return "combat"

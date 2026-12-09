@@ -46,6 +46,51 @@ class Blocked(Exception):
     pass
 
 
+class RepairRetry(Exception):
+    """A failed candidate that can be revised without restarting the GUI."""
+
+
+class CommandTimeout(Blocked):
+    pass
+
+
+def read_tail(path, limit=6000):
+    if not path.is_file():
+        return ""
+    with path.open("rb") as stream:
+        stream.seek(max(0, path.stat().st_size - limit))
+        return stream.read(limit).decode("utf-8", errors="replace")
+
+
+def repair_source(path, reason, retry):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if len(lines) <= 1800:
+        return "\n".join(lines)
+    message = reason.rsplit("|", 1)[-1].split("중지.", 1)[-1].strip().rstrip(".")
+    terms = set(re.findall(r"[가-힣]{2,}|[a-zA-Z_]{4,}", message.casefold()))
+    matches = [index for index, line in enumerate(lines) if message and message in line]
+    related = sorted(((sum(term in line.casefold() for term in terms), index)
+                      for index, line in enumerate(lines)), reverse=True)
+    matches.extend(index for score, index in related[:16] if score >= 2)
+    radius = min(180, 70 + 35 * retry)
+    selected = set(range(min(140, len(lines))))
+    for index in matches:
+        selected.update(range(max(0, index - radius), min(len(lines), index + radius + 1)))
+        if len(selected) >= 1500:
+            break
+    if not matches:
+        selected.update(range(140, min(850 + 140 * retry, len(lines))))
+    excerpts = []
+    previous = -1
+    for index in sorted(selected):
+        if index != previous + 1:
+            excerpts.append(f"[resumes at source line {index + 1}]")
+        excerpts.append(lines[index])
+        previous = index
+    excerpts.append("[End of excerpts. Omitted lines are unchanged.]")
+    return "\n".join(excerpts)
+
+
 def load(path, default=None):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -392,7 +437,7 @@ class Harness:
                 while process.poll() is None:
                     self.check()
                     if time.monotonic() >= deadline:
-                        raise Blocked(f"명령 제한 시간 초과 ({command[0]})")
+                        raise CommandTimeout(f"명령 제한 시간 초과 ({command[0]})")
                     time.sleep(1)
                 return process.returncode
             finally:
@@ -406,52 +451,112 @@ class Harness:
                     process.terminate()
                     process.wait(timeout=10)
 
-    def repair(self, folder, reason):
+    def repair_prompt(self, folder, reason, base, retry, feedback):
+        prompt = (ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
+        sections = [prompt, f"Failure: {reason}\nRoom: {self.room} Objective: {self.objective}\nBase: {base}"]
+        for name in ("task-tail.log", "gui.log", "progress.jsonl"):
+            if excerpt := read_tail(folder / name):
+                sections.append(f"--- {name} ---\n{excerpt}")
+        for name in sorted(REPAIR_FILES):
+            sections.append(f"--- {name} ---\n{repair_source(self.root / name, reason, retry)}")
+        if feedback:
+            sections.append(f"--- Previous candidate and validation feedback ---\n{feedback}")
+        return "\n\n".join(sections)
+
+    def repair(self, folder, reason, remaining):
         codex = shutil.which(self.limits.get("codex", "codex"))
         if not codex:
             raise Blocked("Codex CLI를 찾을 수 없습니다.")
-        before = git("status", "--porcelain", "--untracked-files=no", root=self.root)
-        if before:
-            raise Blocked("검증 기준에 미커밋 소스가 있어 자동 패치를 중지합니다.")
-        prompt = (ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
-        prompt += f"\nFailure: {reason}\nRoom: {self.room} Objective: {self.objective}\nEvidence: {folder}\n"
-        patch = folder / "repair.diff"
-        (folder / "repair-request.txt").write_text(prompt, encoding="utf-8")
-        self.record("REPAIRING", "Codex에 근본 원인과 패치 요청", artifact=folder.name)
-        with (folder / "repair-request.txt").open("rb") as input_file:
-            code = self.run_command([codex, "-a", "never", "exec", "--sandbox", "read-only",
-                                     "--ignore-user-config", "--ephemeral", "-C", str(self.root),
-                                     "-o", str(patch), "-"], folder / "codex.log",
-                                    self.limits["codex_seconds"], stdin=input_file)
-        if code or not patch.is_file() or not valid_patch(patch.read_text(encoding="utf-8")):
-            raise Blocked("Codex 패치가 없거나 허용된 수정 범위 검증에 실패했습니다.")
-        self.record("VALIDATING", "패치 및 회귀 테스트 검사", artifact=folder.name)
         base = git("rev-parse", "HEAD", root=self.root)
-        validator = Path.home() / ".codex/worktrees" / f"du-{folder.name}" / self.root.name
+        if git("status", "--porcelain", "--untracked-files=no", root=self.root):
+            raise Blocked("검증 기준에 미커밋 소스가 있어 자동 패치를 중지합니다.")
+        images = [folder / name for name in ("error.png", "sample-1.png", "sample-0.png", "fresh_ready.png", "launch.png")
+                  if (folder / name).is_file()][:2]
+        feedback = ""
+        failure = "남은 자동 수정 요청이 없습니다."
+        for retry in range(remaining):
+            self.check()
+            if git("rev-parse", "HEAD", root=self.root) != base or git("status", "--porcelain",
+                    "--untracked-files=no", root=self.root):
+                raise Blocked("자동 수정 도중 실제 소스가 바뀌었습니다.")
+            trial = folder / f"repair-{retry + 1:02d}"
+            trial.mkdir()
+            request = trial / "repair-request.txt"
+            request.write_text(self.repair_prompt(folder, reason, base, retry, feedback), encoding="utf-8")
+            patch = trial / "repair.diff"
+            command = [codex, "-a", "never", "exec", "--sandbox", "read-only", "--ignore-user-config",
+                       "--ephemeral", "-C", str(self.root), "-o", str(patch)]
+            if images:
+                command.extend(("--image", *map(str, images)))
+            command.extend(("--", "-"))
+            self.record("REPAIRING", f"Codex에 근본 원인과 패치 요청 ({retry + 1}/{remaining})", artifact=folder.name)
+            try:
+                with request.open("rb") as input_file:
+                    code = self.run_command(command, trial / "codex.log", self.limits["codex_seconds"], stdin=input_file)
+                if code:
+                    raise RepairRetry(f"Codex CLI 종료 코드 {code}")
+                candidate = patch.read_text(encoding="utf-8").strip() if patch.is_file() else ""
+                if not candidate:
+                    raise RepairRetry("Codex가 패치 파일을 반환하지 않았습니다.")
+                if candidate == "NO_PATCH" or candidate.startswith("NO_PATCH:"):
+                    detail = candidate.partition(":")[2].strip()[:500]
+                    raise RepairRetry(f"Codex가 NO_PATCH를 반환했습니다. {detail}".rstrip())
+                if not valid_patch(candidate):
+                    raise RepairRetry("diff 형식 또는 허용 수정 범위 검증 실패")
+                self.validate_repair(folder, trial, patch, base)
+                return retry + 1
+            except (RepairRetry, CommandTimeout) as error:
+                failure = str(error)
+                self.record("REPAIR_FAILED", failure, artifact=folder.name)
+                diagnostics = [f"Previous repair failed: {failure}"]
+                for name in ("repair.diff", "validation.log", "candidate.log"):
+                    if excerpt := read_tail(trial / name, 4500):
+                        diagnostics.append(f"{name}:\n{excerpt}")
+                feedback = "\n\n".join(diagnostics)
+        raise Blocked(f"Codex 복구 한도 도달: {failure}")
+
+    def validate_repair(self, folder, trial, patch, base):
+        self.record("VALIDATING", "패치 및 회귀 테스트 검사", artifact=folder.name)
+        validator = Path.home() / ".codex/worktrees" / f"du-{folder.name}-{trial.name}" / self.root.name
         git("worktree", "add", "--detach", str(validator), base, root=self.root)
-        baseline = folder / "baseline.xml"
+        try:
+            self.apply_validated_repair(folder, trial, patch, base, validator)
+        finally:
+            git("worktree", "remove", "--force", str(validator), root=self.root)
+
+    def apply_validated_repair(self, folder, trial, patch, base, validator):
+        baseline = trial / "baseline.xml"
         if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(baseline)],
-                            folder / "baseline.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
+                            trial / "baseline.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
             raise Blocked("OCR 재생 기준 검사가 실행되지 않았습니다.")
         old = replay_report(baseline)
-        git("apply", "--check", str(patch), root=validator)
-        git("apply", str(patch), root=validator)
+        for options in (("--check",), ()):
+            result = subprocess.run(["git", "apply", *options, str(patch)], cwd=validator,
+                                    capture_output=True, encoding="utf-8", errors="replace")
+            if result.returncode:
+                raise RepairRetry(f"git apply 검증 실패: {result.stderr.strip()}")
         files = git("diff", "--name-only", root=validator).splitlines()
         if not files or not set(files) <= REPAIR_FILES:
-            raise Blocked("패치의 실제 변경 파일이 허용 범위를 벗어났습니다.")
-        git("diff", "--check", root=validator)
+            raise RepairRetry("패치의 실제 변경 파일이 허용 범위를 벗어났습니다.")
+        try:
+            git("diff", "--check", root=validator)
+        except subprocess.CalledProcessError as error:
+            raise RepairRetry(f"git diff --check 실패: {error.output.decode('utf-8', errors='replace')}") from error
         if self.run_command([str(self.python), "-m", "pytest", "-q", *PYTEST],
-                            folder / "validation.log", self.limits["validation_seconds"], cwd=validator):
-            raise Blocked("후보 패치가 회귀 테스트를 통과하지 못했습니다.")
+                            trial / "validation.log", self.limits["validation_seconds"], cwd=validator):
+            raise RepairRetry("후보 패치가 회귀 테스트를 통과하지 못했습니다.")
         self.check()
-        candidate = folder / "candidate.xml"
+        candidate = trial / "candidate.xml"
         if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(candidate)],
-                            folder / "candidate.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
-            raise Blocked("후보 OCR 재생 검사가 실행되지 않았습니다.")
-        new = replay_report(candidate)
+                            trial / "candidate.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
+            raise RepairRetry("후보 OCR 재생 검사가 실행되지 않았습니다.")
+        try:
+            new = replay_report(candidate)
+        except (Blocked, ElementTree.ParseError, OSError) as error:
+            raise RepairRetry(f"후보 OCR 결과를 검증할 수 없습니다: {error}") from error
         if new.keys() != old.keys() or any(
                 new[key] != outcome and new[key] != "passed" for key, outcome in old.items()):
-            raise Blocked("후보 패치에 새 OCR 재생 회귀가 있습니다.")
+            raise RepairRetry("후보 패치에 새 OCR 재생 회귀가 있습니다.")
         if git("rev-parse", "HEAD", root=self.root) != base or git("status", "--porcelain",
                 "--untracked-files=no", root=self.root):
             raise Blocked("검증 도중 실제 소스가 바뀌었습니다.")
@@ -459,9 +564,25 @@ class Harness:
         git("-c", "user.name=Codex", "-c", "user.email=codex@users.noreply.github.com",
             "commit", "-m", f"Repair Korean DU after attempt {self.attempt}", root=validator)
         commit = git("rev-parse", "HEAD", root=validator)
+        self.check()
+        shutil.copyfile(patch, folder / "repair.diff")
         self.record("APPLYING", "검증된 패치를 실제 GUI 소스에 반영", artifact=folder.name)
         git("merge", "--ff-only", commit, root=self.root)
         self.record("RESTARTING", "수정 커밋 완료", files=files, **version(self.root, self.python))
+
+    def collect_error_image(self, folder):
+        record = load(folder / "run-record.json", {})
+        candidates = [record.get("error_screenshot"), record.get("screenshot")]
+        # The worker sometimes logs an error screenshot without setting the run-record field.
+        candidates.extend(reversed(re.findall(r"(?im)([a-z]:[^\r\n]*[\\/]error_[^\r\n]+\.png)\s*$",
+                                             read_tail(folder / "task-tail.log", 65536))))
+        directory = (self.root / "userdata/logs/screenshots").resolve()
+        for candidate in candidates:
+            if isinstance(candidate, str):
+                image = Path(candidate).resolve()
+                if image.is_relative_to(directory) and image.is_file():
+                    shutil.copyfile(image, folder / "error.png")
+                    return
 
     def campaign(self):
         self.deadline = time.monotonic() + self.limits["total_seconds"]
@@ -489,12 +610,7 @@ class Harness:
                         raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
                 except Failure as error:
                     reason = str(error)
-                    record = load(folder / "run-record.json", {})
-                    screenshot = record.get("error_screenshot") or record.get("screenshot")
-                    if isinstance(screenshot, str):
-                        image = Path(screenshot).resolve()
-                        if image.is_relative_to(self.root / "userdata/logs/screenshots") and image.is_file():
-                            shutil.copyfile(image, folder / "error.png")
+                    self.collect_error_image(folder)
                 else:
                     state, reason = "SUCCESS", "신규 탐사 전 구역 완료 및 보상 수령 확인"
                     break
@@ -513,8 +629,7 @@ class Harness:
                     raise Blocked("최대 시도 횟수에 도달했습니다.")
                 if any(word in reason for word in ("연결 끊", "로그인", "서버와", "보상 수령 증거 불충분")):
                     raise Blocked(reason)
-                repairs += 1
-                self.repair(folder, reason)
+                repairs += self.repair(folder, reason, self.limits["max_repairs"] - repairs)
         except InterruptedError:
             state, reason = ("PAUSED", "사용자가 일시정지했습니다.") if self.command == "pause" else (
                 "STOPPED", "사용자가 중지했습니다.")

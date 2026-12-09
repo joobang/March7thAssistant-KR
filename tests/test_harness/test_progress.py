@@ -1,3 +1,6 @@
+import pytest
+
+from tools.test_harness import runner
 from tools.test_harness.runner import Progress, Store, valid_patch
 
 
@@ -71,3 +74,66 @@ def test_repair_scope_guards_evidence_and_result_processing():
     header = "diff --git a/tasks/weekly/divergent_universe.py b/tasks/weekly/divergent_universe.py\n"
     assert not valid_patch(header + '+du_observer.emit("settled")')
     assert valid_patch(header + "-search_radius = 8\n+search_radius = 10")
+
+
+def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    harness.limits = {"codex_seconds": 30}
+    harness.room = harness.objective = None
+    harness.check = lambda: None
+    events = []
+    harness.record = lambda state, message, **_fields: events.append((state, message))
+    monkeypatch.setattr(runner.shutil, "which", lambda _name: "codex")
+    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "commit" if args[0] == "rev-parse" else "")
+    for name in runner.REPAIR_FILES:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("source context", encoding="utf-8")
+    folder = tmp_path / "first-attempt"
+    folder.mkdir()
+    (folder / "task-tail.log").write_text("observed error", encoding="utf-8")
+    (folder / "error.png").touch()
+    patch = ("diff --git a/tasks/weekly/divergent_universe.py b/tasks/weekly/divergent_universe.py\n"
+             "-search_radius = 8\n+search_radius = 10\n")
+    prompts = []
+
+    def generate(command, output, _timeout, *, stdin):
+        prompts.append(stdin.read().decode("utf-8"))
+        assert command[-4:] == ["--image", str(folder / "error.png"), "--", "-"]
+        (output.parent / "repair.diff").write_text(
+            "NO_PATCH: no mode evidence" if len(prompts) == 1 else patch, encoding="utf-8")
+        return 0
+
+    def validate(_folder, trial, _patch, _base):
+        if trial.name == "repair-02":
+            (trial / "validation.log").write_text("OCR regression detail", encoding="utf-8")
+            raise runner.RepairRetry("OCR regression")
+
+    harness.run_command = generate
+    harness.validate_repair = validate
+
+    assert harness.repair(folder, "failed to select mode", 3) == 3
+    assert all("observed error" in prompt and "source context" in prompt for prompt in prompts)
+    assert "no mode evidence" in prompts[1]
+    assert "OCR regression detail" in prompts[2]
+    assert [state for state, _ in events] == [
+        "REPAIRING", "REPAIR_FAILED", "REPAIRING", "REPAIR_FAILED", "REPAIRING"]
+    assert (folder / "repair-01/repair.diff").read_text(encoding="utf-8").startswith("NO_PATCH")
+
+
+def test_repair_blocks_after_remaining_budget_without_validating_missing_patch(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    harness.limits = {"codex_seconds": 30}
+    harness.check = lambda: None
+    harness.record = lambda *_args, **_kwargs: None
+    harness.repair_prompt = lambda *_args: "diagnose the failure"
+    monkeypatch.setattr(runner.shutil, "which", lambda _name: "codex")
+    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "commit" if args[0] == "rev-parse" else "")
+    harness.run_command = lambda *_args, **_kwargs: 0
+    harness.validate_repair = lambda *_args: pytest.fail("unexpected validation")
+
+    with pytest.raises(runner.Blocked, match="Codex 복구 한도 도달"):
+        harness.repair(tmp_path, "failed to select mode", 2)
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["repair-01", "repair-02"]

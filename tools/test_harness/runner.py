@@ -796,6 +796,36 @@ class Harness:
         if not self.continuing:
             return {}
         persisted = load(self.recovery_path(), {})
+        if persisted and persisted.get("phase") != "verify":
+            return persisted
+        # An earlier monitor may have rejected a forward room before writing it
+        # to dashboard history. Recover the newest room directly from attempt evidence.
+        observed_room = None
+        for attempt in range(self.attempt, 0, -1):
+            progress_path = self.data / f"{self.run}-{attempt}" / "progress.jsonl"
+            try:
+                lines = progress_path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                continue
+            for line in reversed(lines):
+                try:
+                    event = json.loads(line)
+                    room = event.get("room")
+                except (json.JSONDecodeError, AttributeError):
+                    continue
+                if (event.get("event") == "room" and isinstance(room, list) and len(room) == 2
+                        and all(type(value) is int for value in room)
+                        and room[1] == 13 and 1 <= room[0] <= 13):
+                    observed_room = event
+                    break
+            if observed_room:
+                break
+        if observed_room and (not persisted or
+                              observed_room["room"][0] >= persisted.get("room", [0])[0]):
+            recovery = {"phase": "verify", "attempt": self.attempt,
+                        "room": observed_room["room"], "objective": observed_room.get("objective")}
+            self.save_recovery(recovery)
+            return recovery
         if persisted:
             return persisted
         # Older campaigns persisted the failure only in the dashboard history.

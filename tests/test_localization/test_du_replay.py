@@ -618,6 +618,32 @@ def test_korean_start_uses_measured_menu_and_validates_difficulty(task, monkeypa
     ]
 
 
+def test_korean_start_recognizes_misread_normal_mode_label(task, monkeypatch):
+    from PIL import Image
+
+    obj, auto, _ = task
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    cfg = obj.start_korean_war.__func__.__globals__["cfg"]
+    monkeypatch.setattr(cfg, "weekly_divergent_level", 5, raising=False)
+    auto.find_element.return_value = None
+    auto.click_element.return_value = True
+    frames = iter([
+        [row("게임시작", x=810, y=677, width=74)],
+        [row("모드선택", x=51, y=51, width=57), row("-+일반연산", x=269, y=367, width=99)],
+        [row("[차분화우주]가동", x=842, y=681, width=113)],
+        [row("차분화우주:낙원만필|난이도V", x=584, y=87, width=197),
+         row("캐릭터다운로드", x=589, y=626, width=82),
+         row("[차분화우주]가동", x=842, y=681, width=113)],
+        [row("[차분화우주]가동", x=842, y=681, width=113)],
+    ])
+    auto.perform_ocr.side_effect = lambda: set_ocr(auto, *next(frames))
+
+    assert obj.start_korean_war("normal")
+    assert [call.args[0][0] for call in auto.click_element_with_pos.call_args_list] == [
+        [810, 677], [269, 367], [842, 681],
+    ]
+
+
 def test_korean_start_checks_the_selected_difficulty_when_ocr_drops_the_numeral(task):
     from PIL import Image
 

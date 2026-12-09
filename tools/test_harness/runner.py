@@ -621,6 +621,9 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.harness.request(action)
+        if self.headers.get("Accept") == "application/json":
+            self.respond(b'{"accepted":true}', "application/json; charset=utf-8")
+            return
         self.send_response(303)
         self.send_header("Location", "/")
         self.end_headers()

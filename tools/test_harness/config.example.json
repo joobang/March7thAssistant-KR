@@ -7,7 +7,7 @@
   "progress_seconds": 900,
   "combat_seconds": 1080,
   "total_seconds": 14400,
-  "max_attempts": 10,
+  "max_attempts": 12,
   "same_failure_limit": 3,
   "max_repairs": 5,
   "codex_seconds": 1200,

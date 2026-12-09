@@ -832,15 +832,23 @@ class KoreanFrame:
                for _, (text, score) in header):
             return True
 
-        # The upper action bar and the reroll counter identify this screen
-        # even when the title is clipped or a decorative icon is merged into it.
+        # The route-choice screen can have a clear instruction but a clipped
+        # heading/action label. Combine that instruction with either its action
+        # bar or reroll control so it is still handled instead of stalling in
+        # the previous room.
+        instruction = any(
+            compact(text) == "스테이션카드1장을선택하세요" and score >= MIN_CONFIDENCE
+            for _, (text, score) in self.in_area(n150_area(300, 150, 424, 95))
+        )
         actions = {compact(text) for _, (text, score) in self.in_area(n150_area(645, 0, 365, 120))
                    if score >= MIN_CONFIDENCE}
-        if not {"구역설명", "현재경로보기"} <= actions:
-            return False
         buttons = self.in_area(n150_area(300, 600, 410, 150))
-        return any(re.fullmatch(r"다시뽑기[0-9]+", compact(text)) and score >= MIN_CONFIDENCE
-                   for _, (text, score) in buttons)
+        reroll = any(re.fullmatch(r"다시뽑기[0-9]+", compact(text)) and score >= MIN_CONFIDENCE
+                     for _, (text, score) in buttons)
+        if instruction and (reroll or {"구역설명", "현재경로보기"} <= actions):
+            return True
+        # Keep the broader screen signature for clients whose prompt is clipped.
+        return {"구역설명", "현재경로보기"} <= actions and reroll
 
     def route_confirmation(self):
         if not self.is_route_selection():

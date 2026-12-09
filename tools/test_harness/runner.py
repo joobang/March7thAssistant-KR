@@ -213,12 +213,13 @@ class Progress:
                 if self.checkpoint:
                     previous, total = self.checkpoint
                     if not self.checkpoint_seen:
-                        if tuple(room) != self.checkpoint:
-                            raise CheckpointUnavailable(f"저장 구역이 {previous}/{total}에서 {room[0]}/{room[1]}로 달라졌습니다.")
+                        if room[1] != total or room[0] < previous:
+                            raise CheckpointUnavailable(f"저장 구역 {previous}/{total}보다 앞선 진행을 확인할 수 없습니다 ({room[0]}/{room[1]}).")
                         self.checkpoint_seen = True
-                        self.visited.update(range(1, previous + 1))
+                        self.visited.update(range(1, room[0]))
+                        self.checkpoint_advanced = room[0] > previous
                         self.last = now
-                    elif room[1] == total and room[0] == previous + 1:
+                    elif room[1] == total and room[0] > previous:
                         self.checkpoint_advanced = True
                 if ((self.launched or self.checkpoint_seen)
                         and room[1] == self.total and room[0] == len(self.visited) + 1):
@@ -807,7 +808,10 @@ class Harness:
             return recovery
         result = load(self.data / "result.json", {})
         if result.get("state") in {"RUNNING", "PAUSED", "STOPPED"}:
-            observed = next((event for event in previous if event["attempt"] == self.attempt
+            # A resumed GUI may advance beyond its checkpoint before the
+            # observer's first room sample. Keep the newest verified room from
+            # any prior attempt in this campaign instead of losing that progress.
+            observed = next((event for event in previous if event["attempt"] <= self.attempt
                              and event["state"] == "RUNNING" and event.get("room")), None)
             if observed:
                 recovery = {"phase": "verify", "attempt": self.attempt, "room": observed["room"],
@@ -923,9 +927,13 @@ class Harness:
                 try:
                     self.run_attempt(folder, checkpoint)
                 except CheckpointUnavailable as error:
-                    self.record("CHECKPOINT_UNAVAILABLE", f"{error} 신규 탐사로 다시 시도합니다.", artifact=folder.name)
-                    self.save_recovery({})
-                    continue
+                    self.record("CHECKPOINT_UNAVAILABLE", f"{error} 새 탐사를 시작하지 않고 저장 위치 확인을 중단합니다.", artifact=folder.name)
+                    if checkpoint:
+                        self.save_recovery({"phase": "verify", "attempt": self.attempt,
+                                            "room": checkpoint, "objective": self.objective})
+                    else:
+                        self.save_recovery({})
+                    raise Blocked(f"저장된 탐사 위치를 확인하지 못해 안전하게 중지했습니다: {error}") from error
                 except Failure as error:
                     failure = str(error)
                 else:

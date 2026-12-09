@@ -521,8 +521,8 @@ class Harness:
 
 
 class Dashboard(BaseHTTPRequestHandler):
-    def __init__(self, request, client_address, server, *, harness, token, networks):
-        self.harness, self.token, self.networks = harness, token, networks
+    def __init__(self, request, client_address, server, *, harness, credentials, networks):
+        self.harness, self.credentials, self.networks = harness, credentials, networks
         super().__init__(request, client_address, server)
 
     def allowed(self):
@@ -530,7 +530,9 @@ class Dashboard(BaseHTTPRequestHandler):
         if not any(address in network for network in self.networks):
             self.send_error(403)
             return False
-        expected = "Basic " + base64.b64encode(f"harness:{self.token}".encode()).decode()
+        username = self.credentials["username"]
+        password = self.credentials["token"]
+        expected = "Basic " + base64.b64encode(f"{username}:{password}".encode()).decode()
         if hmac.compare_digest(self.headers.get("Authorization", ""), expected):
             return True
         self.send_response(401)
@@ -596,7 +598,8 @@ class Dashboard(BaseHTTPRequestHandler):
                           'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}</style>'
                           f'<h1>{TITLE}</h1><p>{status} · {current.get("attempt", 0)}회차 · 경과 {elapsed // 60}분 · '
                           f'성공 {counts["SUCCESS"]} · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
-                          f'<form method="post" action="/control"><input type="hidden" name="csrf" value="{self.token}">'
+                          f'<form method="post" action="/control"><input type="hidden" name="csrf" '
+                          f'value="{html.escape(self.credentials["csrf"], quote=True)}">'
                           f'{actions}</form><table><thead><tr><th>시각</th><th>회차</th><th>상태</th><th>내역</th>'
                           f'</tr></thead><tbody>{"".join(rows)}</tbody></table></html>').encode(), "text/html; charset=utf-8")
             return
@@ -612,7 +615,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if self.path != "/control" or not 0 < size < 1024:
                 raise ValueError()
             fields = parse_qs(self.rfile.read(size).decode())
-            if not hmac.compare_digest(fields.get("csrf", [""])[0], self.token):
+            if not hmac.compare_digest(fields.get("csrf", [""])[0], self.credentials["csrf"]):
                 raise ValueError()
             action = fields["action"][0]
             if action not in {"start", "pause", "resume", "stop"}:
@@ -648,17 +651,22 @@ def main():
         parser.error("LAN 연결에는 TLS 인증서와 키가 필요합니다.")
     harness = Harness(limits)
     auth_file = harness.data / "dashboard-auth.json"
-    token = (load(auth_file) or {}).get("token") or secrets.token_urlsafe(32)
-    put(auth_file, {"token": token})
+    saved = load(auth_file) or {}
+    credentials = {
+        "username": saved.get("username") or "harness",
+        "token": saved.get("token") or secrets.token_urlsafe(32),
+        "csrf": saved.get("csrf") or secrets.token_urlsafe(32),
+    }
+    put(auth_file, credentials)
     server = ThreadingHTTPServer((str(bind), limits["port"]),
-                                 partial(Dashboard, harness=harness, token=token, networks=networks))
+                                 partial(Dashboard, harness=harness, credentials=credentials, networks=networks))
     scheme = "http"
     if not bind.is_loopback:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(limits["certificate"], limits["private_key"])
         server.socket = context.wrap_socket(server.socket, server_side=True)
         scheme = "https"
-    print(f"{scheme}://{bind}:{limits['port']} (harness / {auth_file})", flush=True)
+    print(f"{scheme}://{bind}:{limits['port']} ({credentials['username']} / {auth_file})", flush=True)
     if args.resume:
         harness.request("resume")
     elif args.start:

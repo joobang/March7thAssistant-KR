@@ -2,7 +2,7 @@
 
 Windows에서 평소 사용하는 삼칠이 소스 체크아웃과 해당 `.venv`를 사용한다. 스타레일을 한국어로 실행하고 현재 계정으로 접속한 상태에서 기존 삼칠이 GUI를 트레이에서도 종료한다. 관리자 PowerShell에서 `./tools/test_harness/start.ps1`을 실행한다. GUI의 기존 실행 절차에 관리자 토큰이 필요하다. GUI 문제 없이 대시보드만 시작하려면 `-DashboardOnly`를 사용한다.
 
-- 기본 대시보드는 `http://127.0.0.1:8765/`이다. 로그인 이름은 `harness`, 비밀번호는 `.harness/dashboard-auth.json`의 `token`이다.
+- 기본 대시보드는 `http://127.0.0.1:8765/`이다. 로그인 이름과 비밀번호는 `.harness/dashboard-auth.json`의 `username`과 `token`이다.
 - Mac에서 접근하려면 예제 설정을 `.harness` 아래에 복사하고 N150의 사설 IPv4 주소, 허용할 Mac의 IP/CIDR, TLS 인증서와 키 경로를 설정한다. `start.ps1 -Config <설정 경로>`로 실행한다. Mac에서 신뢰하는 인증서를 사용하고 Windows 방화벽에서 해당 사설 주소만 허용한다.
 - 중지는 대시보드 또는 `stop.ps1`에서 요청한다. 일시정지와 중지는 현재 시도를 마치고 GUI를 닫는다. 재개는 이전 기록과 횟수를 유지하며 신규 탐사를 시작한다. 같은 캠페인의 한도가 이미 소진됐다면 설정 한도를 조정하거나 새 캠페인을 시작한다.
 - 종료된 캠페인의 상태는 `.harness/result.json`, 타임라인은 `.harness/history.sqlite3`, 회차별 캡처와 로그는 `.harness/<캠페인>-<회차>/`에 보관한다. 대시보드 프로세스를 다시 시작한 뒤에도 조회할 수 있다. 화면 캡처와 게임 로그는 개인 정보가 포함될 수 있다.

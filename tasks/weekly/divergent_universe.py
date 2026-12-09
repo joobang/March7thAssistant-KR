@@ -581,11 +581,13 @@ class DivergentUniverse:
     def prepare_korean_fresh_exploration(self):
         """Settle an old exploration through the game's verified menus."""
         deadline = time.monotonic() + 90
+        return_deadline = None
         unknown = 0
-        while time.monotonic() < deadline:
+        while time.monotonic() < (deadline if return_deadline is None else return_deadline):
             frame = self.korean_frame()
             action = None
-            if frame.is_report():
+            returning_from_report = frame.is_report()
+            if returning_from_report:
                 action = frame.find("settlement_action", "return_main")
             elif frame.find("mode_page"):
                 action = frame.find("end_previous", "end_run")
@@ -624,8 +626,13 @@ class DivergentUniverse:
                     time.sleep(1)
                     continue
             unknown = 0
-            if action and not auto.click_element_with_pos(action[1]):
-                raise RuntimeError("이전 탐사를 정리하는 메뉴를 클릭하지 못했습니다.")
+            if action:
+                if not auto.click_element_with_pos(action[1]):
+                    raise RuntimeError("이전 탐사를 정리하는 메뉴를 클릭하지 못했습니다.")
+                if returning_from_report and return_deadline is None:
+                    # Give the verified report return its own bounded wait.
+                    # Further clicks cannot renew it.
+                    return_deadline = max(deadline, time.monotonic() + 30)
             time.sleep(2)
         else:
             raise RuntimeError("이전 탐사의 정리를 제한 시간 내 확인하지 못했습니다.")

@@ -644,7 +644,7 @@ class DivergentUniverse:
         """Require the saved-run warning as well as an explicit confirmation."""
         return "확인" in labels and any(
             "차분화우주" in text and "종료하면" in text
-            and "보상" in text and ("진도" in text or "리셋" in text)
+            and ("보상" in text or "보삼" in text) and ("진도" in text or "리셋" in text)
             for text in labels
         )
 

@@ -974,6 +974,9 @@ def test_saved_settlement_confirmation_requires_explicit_progress_reset(task):
     assert not match({"알림", warning, "8취소"})
     assert not match({"알림", "아이템구매", "확인"})
 
+    ocr_miss = "[차분화우주일반연산]을종료하면보삼을결산하고진도가리셋됩니다"
+    assert match({"알림", ocr_miss, "8취소", "확인"})
+
 
 def test_korean_entry_confirmation_requires_the_no_points_warning(task):
     from PIL import Image

@@ -322,3 +322,33 @@ def test_validation_progress_reports_active_test_and_freshness(tmp_path):
     assert "후보 패치 OCR 재생" in status and "프로세스 실행 중" in status and "56%" in status
     assert "test_two" in status and "마지막 테스트 출력" in status
     assert not dashboard.validation_progress({**event, "state": "REPAIRING"})
+
+
+def test_timeout_closing_gui_preserves_original_error_for_resume(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = harness.data = tmp_path
+    harness.run = "a" * 32
+    harness.attempt = 1
+    harness.python = tmp_path / "python.exe"
+    harness.python.touch()
+    events = []
+    harness.record = lambda state, message, **fields: events.append((state, message, fields))
+    harness.launch = lambda *_args, **_kwargs: {}
+    harness.collect_error_image = lambda _folder: None
+    monkeypatch.setattr(runner, "version", lambda *_args: {"sha": "tested"})
+
+    def observe_failure(*_args):
+        harness.room = [1, 13]
+        raise runner.Failure("battle progress stalled")
+
+    def close_timeout(_folder):
+        raise runner.Blocked("GUI exit timed out")
+
+    harness.monitor = observe_failure
+    harness.close_gui = close_timeout
+    with pytest.raises(runner.Blocked, match="battle progress stalled.*GUI exit timed out"):
+        harness.run_attempt(tmp_path / "attempt", None)
+    recovery = runner.load(harness.recovery_path())
+    assert recovery["phase"] == "repair" and recovery["room"] == [1, 13]
+    assert recovery["reason"] == "battle progress stalled"
+    assert events[-1][2]["original_error"] == "battle progress stalled"

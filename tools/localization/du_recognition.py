@@ -682,12 +682,19 @@ def korean_battle_controls(image):
     if pause is None or glyph is None:
         return False, None
 
-    def match(template, region, scales):
+    def highlights(values):
+        return cv2.subtract(values, cv2.GaussianBlur(values, (7, 7), 0))
+
+    def match(template, region, scales, *, contrast=False):
+        if contrast:
+            region = highlights(region)
         best = 0, (0, 0), template.shape, 1.0
         for scale in scales:
             scaled = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
             if scaled.shape[0] > region.shape[0] or scaled.shape[1] > region.shape[1]:
                 continue
+            if contrast:
+                scaled = highlights(scaled)
             _, score, _, point = cv2.minMaxLoc(cv2.matchTemplate(region, scaled, cv2.TM_CCOEFF_NORMED))
             if score > best[0]:
                 best = score, point, scaled.shape, scale
@@ -705,26 +712,50 @@ def korean_battle_controls(image):
     right = max(left, pause_x - int(22 * unit))
     top = max(0, pause_y - int(7 * unit))
     bottom = min(len(gray), pause_y + int(20 * unit))
-    score, (gx, gy), (gh, gw), _ = match(glyph, gray[top:bottom, left:right], tuple(scale * value for value in (0.85, 0.95, 1.05, 1.15, 1.25, 1.35)))
-    if score < 0.68:
-        return True, None
-    colors = strip[top + gy:top + gy + gh, left + gx:left + gx + gw]
-    hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
-    value = hsv[:, :, 2]
-    bright = value >= 155
-    if np.count_nonzero(bright) < gh * gw * 0.12 and score >= 0.75:
-        # In dark arenas even the disabled glyph can be below the fixed cutoff.
-        bright = value >= max(75, np.percentile(value, 85))
-    if np.count_nonzero(bright) < gh * gw * 0.12:
-        return True, None
-    hues = hsv[bright]
-    gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
-    neutral = np.mean(hues[:, 1] < 45)
-    blue = np.mean((hues[:, 0] >= 95) & (hues[:, 0] <= 115) & (hues[:, 1] >= 65))
-    if gold >= 0.32:
-        return True, True
-    if neutral >= 0.80 or (score >= 0.75 and gold < 0.10 and blue >= 0.78):
-        return True, False
+    region = gray[top:bottom, left:right]
+    scales = tuple(scale * value for value in (0.85, 0.95, 1.05, 1.15, 1.25, 1.35))
+
+    def classify(location, shape, score, *, contrast=False):
+        gx, gy = location
+        gh, gw = shape
+        colors = strip[top + gy:top + gy + gh, left + gx:left + gx + gw]
+        hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
+        value = hsv[:, :, 2]
+        if contrast:
+            raised = highlights(value)
+            bright = (raised >= max(12, np.percentile(raised, 85))) & (value >= 100)
+        else:
+            bright = value >= 155
+            if np.count_nonzero(bright) < gh * gw * 0.12 and score >= 0.75:
+                bright = value >= max(75, np.percentile(value, 85))
+        if np.count_nonzero(bright) < gh * gw * 0.12:
+            return None
+        hues = hsv[bright]
+        gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
+        if gold >= 0.32:
+            return True
+        if contrast:
+            # On a blue background the icon strokes are visible even when raw
+            # template correlation is low. Require both a strong shaped match
+            # and a predominantly neutral, non-gold stroke before toggling.
+            if gold < 0.10 and np.mean(hues[:, 1] < 55) >= 0.90:
+                return False
+        else:
+            neutral = np.mean(hues[:, 1] < 45)
+            blue = np.mean((hues[:, 0] >= 95) & (hues[:, 0] <= 115) & (hues[:, 1] >= 65))
+            if neutral >= 0.80 or (score >= 0.75 and gold < 0.10 and blue >= 0.78):
+                return False
+        return None
+
+    score, point, shape, _ = match(glyph, region, scales)
+    if score >= 0.68:
+        state = classify(point, shape, score)
+        if state is not None:
+            return True, state
+    if pause_score >= 0.92:
+        score, point, shape, _ = match(glyph, region, scales, contrast=True)
+        if score >= 0.75:
+            return True, classify(point, shape, score, contrast=True)
     return True, None
 
 

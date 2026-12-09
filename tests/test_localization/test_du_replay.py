@@ -5301,6 +5301,23 @@ def test_korean_door_follow_through_only_steps_towards_a_nearby_door(task, monke
     assert auto.press_key.call_args_list == [call("d", 0.20), call("w", 0.60)]
 
 
+@pytest.mark.parametrize("auto_state", [None, False])
+def test_korean_enemy_approach_hands_off_as_soon_as_combat_is_visible(task, monkeypatch, auto_state):
+    obj, auto, _ = task
+    cfg = obj.process_korean_battle_approach.__func__.__globals__["cfg"]
+    cfg.get_game_hotkey = lambda name, default: default
+    obj.current_stage = "1/13|1|battle"
+    obj.korean_frame = Mock(side_effect=AssertionError("World OCR should not run while combat is visible"))
+    monkeypatch.setattr(du, "korean_battle_controls", Mock(return_value=(True, auto_state)))
+    obj.process_korean_battle_approach(SimpleNamespace(_hWnd=42), Mock(), station="battle")
+    assert obj.process_stage
+    obj.korean_frame.assert_not_called()
+    if auto_state is False:
+        auto.press_key.assert_called_once_with("v")
+    else:
+        auto.press_key.assert_not_called()
+
+
 def test_korean_auto_battle_only_toggles_once_for_confirmed_off_state(task):
     obj, auto, _ = task
     cfg = obj.check_korean_auto_battle.__func__.__globals__["cfg"]

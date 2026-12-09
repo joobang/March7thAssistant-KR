@@ -842,13 +842,12 @@ class DivergentUniverse:
                         log.info("최종 보스 13/13 HUD는 남아 있지만 적 표식이 없어 전투 오인식을 풀고 출구 탐색을 재개합니다.")
                 if combat:
                     # Combat time does not count toward a stalled-zone timeout.
-                    du_observer.emit("combat", image=auto.screenshot, auto_battle=auto_enabled)
+                    self.observe_korean_combat(auto_enabled)
                     last_progress = time.monotonic()
                     self.process_stage = True
                     match = re.match(r"^(\d+)/(\d+)\|", self.current_stage)
                     if match:
                         self._korean_post_battle_progress = tuple(map(int, match.groups()))
-                    self.check_korean_auto_battle(auto_enabled)
                     time.sleep(0.6)
                     continue
                 if not getattr(self, "_korean_boss_hud_logged", False):
@@ -1029,7 +1028,7 @@ class DivergentUniverse:
                 )
                 if korean_stage_started_at is not None and not route_loading:
                     now = time.monotonic()
-                    in_combat, _ = du.korean_battle_controls(frame)
+                    in_combat, _ = du.korean_battle_controls(frame.image)
                     if in_combat:
                         if korean_combat_started_at is None:
                             korean_combat_started_at = now
@@ -1138,7 +1137,7 @@ class DivergentUniverse:
                     stage_key = f"{stage.current}/{stage.total}|第{'一二三'[stage.plane - 1]}位面|{stage_name}"
                     if (stage.station == "elite" and self.current_stage == stage_key
                             and incomplete_world_objective):
-                        combat, _ = du.korean_battle_controls(frame)
+                        combat, _ = du.korean_battle_controls(frame.image)
                         if not combat:
                             if time.monotonic() >= next_korean_battle_approach_at:
                                 next_korean_battle_approach_at = time.monotonic() + 90
@@ -1329,7 +1328,7 @@ class DivergentUniverse:
                     if (stage.station in {"battle", "elite"}
                             and self.current_stage == stage_key
                             and time.monotonic() >= next_korean_battle_approach_at):
-                        combat, _ = du.korean_battle_controls(frame)
+                        combat, _ = du.korean_battle_controls(frame.image)
                         if not combat and not frame.world_enemy():
                             next_korean_battle_approach_at = time.monotonic() + 90
                             log.info(
@@ -1407,7 +1406,9 @@ class DivergentUniverse:
         if stage_started_at is None:
             return
         now = time.monotonic()
-        combat, _ = du.korean_battle_controls(auto.screenshot)
+        combat, auto_state = du.korean_battle_controls(auto.screenshot)
+        if combat:
+            self.observe_korean_combat(auto_state)
         elapsed = now - stage_started_at
         log.debug(f"구역 watchdog: {elapsed:.0f}/{KOREAN_NAVIGATION_TIMEOUT}초, 전투={combat}")
         if self.korean_stage_stall_due(stage_started_at, now, in_combat=combat):
@@ -3265,8 +3266,9 @@ class DivergentUniverse:
             self.check_korean_navigation_watchdog()
             auto.take_screenshot()
             combat, auto_state = du.korean_battle_controls(auto.screenshot)
-            if combat and auto_state is not None:
+            if combat:
                 self.process_stage = True
+                self.observe_korean_combat(auto_state)
                 log.info(f"{target_name} 전투 진입 확인")
                 return
             frame = self.korean_frame(
@@ -6221,6 +6223,10 @@ class DivergentUniverse:
         time.sleep(1)
         auto.click_element('确定', 'text', None, 10, crop=(1105 / 1920, 94 / 1080, 702 / 1920, 858 / 1080), include=False)
         time.sleep(2)
+
+    def observe_korean_combat(self, auto_state):
+        du_observer.emit("combat", image=auto.screenshot, auto_battle=auto_state)
+        self.check_korean_auto_battle(auto_state)
 
     def check_korean_auto_battle(self, enabled):
         if enabled is True and self._korean_auto_request == "pending":

@@ -448,7 +448,7 @@ class Harness:
             return
         (folder / "shutdown").touch()
         try:
-            self.gui.wait(timeout=45)
+            self.gui.wait(timeout=self.limits.get("shutdown_seconds", 90))
         except subprocess.TimeoutExpired as error:
             raise Blocked("삼칠이 GUI의 정상 종료가 확인되지 않았습니다.") from error
         if self.gui_pid and self.psutil.pid_exists(self.gui_pid):
@@ -795,6 +795,7 @@ class Harness:
         else:
             self.record("RUNNING", f"{TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
         first = version(self.root, self.python) if self.python.is_file() else None
+        failure = None
         try:
             status = self.launch(folder, verify_saved=bool(checkpoint))
             put(folder / "deployment.json", {**status, **first})
@@ -802,7 +803,11 @@ class Harness:
             self.monitor(folder, status, checkpoint)
             if version(self.root, self.python) != first:
                 raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
-        except Failure:
+        except Failure as error:
+            failure = str(error)
+            if repairable(failure):
+                self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
+                                    "room": self.room, "objective": self.objective})
             self.collect_error_image(folder)
             raise
         except InterruptedError:
@@ -811,7 +816,14 @@ class Harness:
                                     "room": self.room, "objective": self.objective})
             raise
         finally:
-            self.close_gui(folder)
+            try:
+                self.close_gui(folder)
+            except Blocked as error:
+                if failure:
+                    self.record("CLEANUP_BLOCKED", "GUI 종료가 늦어 최초 오류를 저장했습니다.",
+                                original_error=failure, artifact=folder.name)
+                    raise Blocked(f"{failure} · {error}") from error
+                raise
 
     def campaign(self):
         self.deadline = time.monotonic() + self.limits["total_seconds"]
@@ -995,7 +1007,7 @@ updateEffort();
                                  ("task-tail.log", "작업 로그"), ("repair.diff", "수정"), ("deployment.json", "실행본"))
                                  for file in (self.harness.data / directory).glob(pattern)) if directory else ""
                 detail = " · ".join(str(event[key]) for key in ("room", "objective", "last_progress", "sha",
-                                  "runtime", "files", "repeat", "model", "reasoning_effort") if event.get(key) is not None)
+                                  "runtime", "files", "repeat", "model", "reasoning_effort", "original_error") if event.get(key) is not None)
                 message = re.sub(r"(\d+)회차 GUI 실행 준비$", r"\1번째 시도 준비", event["message"])
                 rows.append(f"<tr><td>{html.escape(event['at'][11:19])}</td><td>{event['attempt']}</td>"
                             f"<td>{html.escape(event['state'])}</td><td>{html.escape(message)} "

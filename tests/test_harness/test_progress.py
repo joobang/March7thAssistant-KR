@@ -85,6 +85,23 @@ def test_repair_scope_guards_evidence_and_result_processing():
     assert valid_patch(header + "-search_radius = 8\n+search_radius = 10")
 
 
+def test_git_apply_recounts_inaccurate_hunk_lengths(tmp_path):
+    target = tmp_path / "sample.txt"
+    target.write_text("before\nafter\n", encoding="utf-8")
+    patch = tmp_path / "repair.diff"
+    patch.write_text(
+        "diff --git a/sample.txt b/sample.txt\n"
+        "--- a/sample.txt\n"
+        "+++ b/sample.txt\n"
+        "@@ -2,4 +2,4 @@\n"
+        "-after\n"
+        "+fixed\n",
+        encoding="utf-8",
+    )
+
+    runner.Harness.git_apply(patch, tmp_path, "--check")
+
+
 def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, monkeypatch):
     harness = runner.Harness.__new__(runner.Harness)
     harness.root = tmp_path

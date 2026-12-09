@@ -700,7 +700,7 @@ class Harness:
 
     @staticmethod
     def git_apply(patch, validator, *options):
-        result = subprocess.run(["git", "apply", *options, str(patch)], cwd=validator,
+        result = subprocess.run(["git", "apply", "--recount", *options, str(patch)], cwd=validator,
                                 capture_output=True, encoding="utf-8", errors="replace")
         if result.returncode:
             raise RepairRetry(f"git apply 검증 실패: {result.stderr.strip()}")

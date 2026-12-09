@@ -2480,10 +2480,10 @@ def test_world_event_progress_reads_incomplete_and_complete_counts():
 
 def test_world_event_progress_crop_contains_visible_hud_counter():
     left, top, width, height = du.KOREAN_WORLD_EVENT_PROGRESS
-    hud_y = 267 / 768
+    hud_y = 177 / 768
     assert left <= 75 / 1024 <= left + width
     assert top <= hud_y <= top + height
-    assert not top <= 175 / 768 <= top + height
+    assert not top <= 267 / 768 <= top + height
 
 
 def test_unknown_event_marker_is_shared_by_event_and_forge_stages():

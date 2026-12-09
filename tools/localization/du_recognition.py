@@ -125,10 +125,10 @@ KOREAN_STAGE_AREA = n150_area(0, 0, 360, 65)
 KOREAN_WORLD_EVENT_LABEL = n150_area(642, 398, 222, 54)
 KOREAN_WORLD_DOOR_LABEL = n150_area(330, 105, 390, 360)
 KOREAN_UNKNOWN_EVENT_MARKER = n150_area(300, 0, 724, 420)
-# The live Korean HUD shows the room counter (for example 2/3) on the bottom
-# row of the left panel. The previous crop landed on the upper objective rows,
-# so the door guard never read the actual progress and fell back to 5/5.
-KOREAN_WORLD_EVENT_PROGRESS = n150_area(20, 245, 125, 44)
+# The Korean HUD shows objective progress (for example 0/1) near the bottom
+# of the upper-left panel. Keep the crop on that row so the door guard can read
+# the current objective instead of sampling the world below the panel.
+KOREAN_WORLD_EVENT_PROGRESS = n150_area(20, 158, 125, 42)
 KOREAN_WORLD_ENEMY_AREA = n150_area(175, 4, 690, 500)
 KOREAN_WORLD_INTERACTABLE_AREA = n150_area(0, 185, 1024, 465)
 KOREAN_WEEKLY_SCORE_AREA = n150_area(70, 673, 190, 60)

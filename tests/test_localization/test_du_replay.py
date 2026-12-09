@@ -5359,6 +5359,25 @@ def test_korean_auto_battle_only_toggles_once_for_confirmed_off_state(task):
     auto.press_key.assert_called_once_with("v")
 
 
+def test_korean_auto_battle_rechecks_off_state_after_stage_change(task):
+    obj, auto, _ = task
+    obj.current_stage = "8/13|第二位面|战斗"
+    obj._korean_auto_request_stage = "7/13|第二位面|战斗"
+    obj._korean_auto_request = "confirmed"
+    cfg = obj.check_korean_auto_battle.__func__.__globals__["cfg"]
+    cfg.get_game_hotkey = lambda name, default: default
+
+    obj.check_korean_auto_battle(False)
+    obj.check_korean_auto_battle(False)
+    assert obj._korean_auto_request == "pending"
+    auto.press_key.assert_called_once_with("v")
+
+    obj.check_korean_auto_battle(True)
+    obj.check_korean_auto_battle(False)
+    assert obj._korean_auto_request == "confirmed"
+    auto.press_key.assert_called_once_with("v")
+
+
 def test_clipped_korean_event_chooses_bottom_button_from_transcript(task):
     from PIL import Image
 

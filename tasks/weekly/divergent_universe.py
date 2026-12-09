@@ -69,6 +69,7 @@ class DivergentUniverse:
         self._korean_post_battle_door_rejected_progress = None
         self._korean_post_battle_objective_retry_at = 0.0
         self._korean_auto_request = None
+        self._korean_auto_request_stage = ""
         self._korean_event_choice = None
         self._korean_discard_selected = False
         self._korean_world_event = (0, 0.0)
@@ -793,6 +794,7 @@ class DivergentUniverse:
         next_stage_header_probe = 0.0
         self._korean_door_attempts = (None, 0)
         self._korean_auto_request = None
+        self._korean_auto_request_stage = ""
         self._korean_event_choice = None
         self._korean_world_event = (0, 0.0)
         self._korean_event_progress = None
@@ -6232,6 +6234,10 @@ class DivergentUniverse:
         self.check_korean_auto_battle(auto_state)
 
     def check_korean_auto_battle(self, enabled):
+        stage = self.current_stage
+        if stage != self._korean_auto_request_stage:
+            self._korean_auto_request_stage = stage
+            self._korean_auto_request = None
         if enabled is True and self._korean_auto_request == "pending":
             log.info("자동 전투 켜짐 확인")
             self._korean_auto_request = "confirmed"

@@ -272,6 +272,10 @@ class MainWindow(FluentWindow):
         self._finishStartup()
 
     def _finishStartup(self):
+        # Managed N150 sessions wait for the harness to request the task.
+        # Interactive startup dialogs can obstruct that unattended session.
+        if os.environ.get("M7A_N150_GUI_SESSION_DIR"):
+            return
         # 如果有启动任务，延迟执行
         if self.startup_task:
             QTimer.singleShot(1000, self._executeStartupTask)

@@ -456,7 +456,8 @@ class Harness:
         finally:
             outfile.close()
         self.gui_pid = None
-        deadline = time.monotonic() + self.limits["startup_seconds"]
+        ready_seconds = self.limits.get("gui_ready_seconds", self.limits["startup_seconds"])
+        deadline = time.monotonic() + ready_seconds
         while time.monotonic() < deadline:
             self.check()
             status = load(folder / "status.json", {})
@@ -471,10 +472,10 @@ class Harness:
                 status["command_line"] = process.cmdline()
                 status["process_cwd"] = process.cwd()
                 return status
-            if self.gui.poll() is not None:
-                break
+            if (code := self.gui.poll()) is not None:
+                raise Blocked(f"삼칠이 GUI가 시작 확인 전에 종료됐습니다 (종료 코드 {code}). gui.log를 확인하세요.")
             time.sleep(0.5)
-        raise Blocked("실제 삼칠이 GUI의 시작 확인을 받지 못했습니다. gui.log를 확인하세요.")
+        raise Blocked(f"삼칠이 GUI가 {ready_seconds}초 안에 시작 응답을 보내지 않았습니다. gui.log를 확인하세요.")
 
     def close_gui(self, folder):
         if not self.gui:

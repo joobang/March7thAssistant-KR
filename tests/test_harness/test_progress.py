@@ -302,3 +302,23 @@ def test_dashboard_saves_codex_model_and_reasoning(tmp_path):
         finally:
             server.shutdown()
             worker.join(timeout=3)
+
+
+def test_validation_progress_reports_active_test_and_freshness(tmp_path):
+    folder = tmp_path / f"{'a' * 32}-1" / "repair-02"
+    folder.mkdir(parents=True)
+    log = folder / "candidate.log"
+    log.write_text("tests/test_localization/test_du_replay.py::test_one PASSED [ 56%]\n"
+                   "tests/test_localization/test_du_replay.py::test_two ", encoding="utf-8")
+    length, percent, name = runner.validation_output(log)
+    assert length == len(log.read_bytes()) and percent == 56 and name.endswith("::test_two")
+    now = runner.time.time()
+    runner.put(folder / "validation-status.json", {"phase": "후보 패치 OCR 재생", "started_at": now - 120,
+               "timeout": 600, "heartbeat_at": now - 1, "output_at": now - 40, "percent": percent, "test": name})
+    dashboard = runner.Dashboard.__new__(runner.Dashboard)
+    dashboard.harness = SimpleNamespace(data=tmp_path)
+    event = {"state": "VALIDATING", "artifact": folder.parent.name, "validation_trial": folder.name}
+    status = dashboard.validation_progress(event)
+    assert "후보 패치 OCR 재생" in status and "프로세스 실행 중" in status and "56%" in status
+    assert "test_two" in status and "마지막 테스트 출력" in status
+    assert not dashboard.validation_progress({**event, "state": "REPAIRING"})

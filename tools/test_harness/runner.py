@@ -36,6 +36,11 @@ PYTEST = ["tests/test_tasks/test_divergent_stage_recovery.py",
           "tests/test_tasks/test_divergent_stale_cycle.py", "tests/test_harness"]
 REPLAY = "tests/test_localization/test_du_replay.py"
 TITLE = "차분화 우주 일반 연산"
+VALIDATION_PHASES = {
+    "baseline.log": "기준본 OCR 재생",
+    "validation.log": "하네스·구역 복구 테스트",
+    "candidate.log": "후보 패치 OCR 재생",
+}
 
 
 class Failure(Exception):
@@ -68,6 +73,19 @@ def read_tail(path, limit=6000):
     with path.open("rb") as stream:
         stream.seek(max(0, path.stat().st_size - limit))
         return stream.read(limit).decode("utf-8", errors="replace")
+
+
+def validation_output(path):
+    try:
+        with path.open("rb") as stream:
+            length = stream.seek(0, os.SEEK_END)
+            stream.seek(max(0, length - 8192))
+            tail = stream.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None, None, None
+    percentages = re.findall(r"\[\s*(\d{1,3})%\]", tail)
+    tests = re.findall(r"(?m)^(tests[\\/]\S+::\S+)", tail)
+    return length, int(percentages[-1]) if percentages else None, tests[-1] if tests else None
 
 
 def repair_source(path, reason, retry):
@@ -513,15 +531,38 @@ class Harness:
 
     def run_command(self, command, output, timeout, *, cwd=None, stdin=None):
         deadline = time.monotonic() + timeout
+        phase = VALIDATION_PHASES.get(output.name)
+        progress = {"phase": phase, "started_at": time.time(), "timeout": timeout}
+        heartbeat = 0
+        last_length = None
+        env = {**os.environ, "PYTHONUTF8": "1", "QT_QPA_PLATFORM": "offscreen"}
+        if phase:
+            env["PYTHONUNBUFFERED"] = "1"
         with output.open("wb") as destination:
             process = subprocess.Popen(command, cwd=cwd or self.root, stdout=destination,
-                                       stderr=subprocess.STDOUT, stdin=stdin, env={**os.environ,
-                                       "PYTHONUTF8": "1", "QT_QPA_PLATFORM": "offscreen"})
+                                       stderr=subprocess.STDOUT, stdin=stdin, env=env)
             try:
                 while process.poll() is None:
                     self.check()
-                    if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if now >= deadline:
                         raise CommandTimeout(f"명령 제한 시간 초과 ({command[0]})")
+                    if phase and now >= heartbeat:
+                        heartbeat = now + 5
+                        progress["heartbeat_at"] = time.time()
+                        length, percent, test = validation_output(output)
+                        if length is not None and length > 0 and length != last_length:
+                            last_length = length
+                            progress["output_at"] = progress["heartbeat_at"]
+                        if percent is not None:
+                            progress["percent"] = percent
+                        if test:
+                            progress["test"] = test
+                        try:
+                            put(output.parent / "validation-status.json", progress)
+                        except OSError:
+                            # Dashboard telemetry must not interrupt the running test.
+                            pass
                     time.sleep(1)
                 return process.returncode
             finally:
@@ -621,7 +662,7 @@ class Harness:
         raise Blocked(f"Codex 복구 한도 도달: {failure}")
 
     def validate_repair(self, folder, trial, patch, base):
-        self.record("VALIDATING", "패치 및 회귀 테스트 검사", artifact=folder.name)
+        self.record("VALIDATING", "패치 및 회귀 테스트 검사", artifact=folder.name, validation_trial=trial.name)
         validator = Path.home() / ".codex/worktrees" / f"du-{folder.name}-{trial.name}" / self.root.name
         git("worktree", "add", "--detach", str(validator), base, root=self.root)
         try:
@@ -639,7 +680,7 @@ class Harness:
     def apply_validated_repair(self, folder, trial, patch, base, validator):
         self.git_apply(patch, validator, "--check")
         baseline = trial / "baseline.xml"
-        if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(baseline)],
+        if self.run_command([str(self.python), "-m", "pytest", "-v", REPLAY, "--junitxml", str(baseline)],
                             trial / "baseline.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
             raise Blocked("OCR 재생 기준 검사가 실행되지 않았습니다.")
         old = replay_report(baseline)
@@ -651,12 +692,12 @@ class Harness:
             git("diff", "--check", root=validator)
         except subprocess.CalledProcessError as error:
             raise RepairRetry(f"git diff --check 실패: {error.output.decode('utf-8', errors='replace')}") from error
-        if self.run_command([str(self.python), "-m", "pytest", "-q", *PYTEST],
+        if self.run_command([str(self.python), "-m", "pytest", "-v", *PYTEST],
                             trial / "validation.log", self.limits["validation_seconds"], cwd=validator):
             raise RepairRetry("후보 패치가 회귀 테스트를 통과하지 못했습니다.")
         self.check()
         candidate = trial / "candidate.xml"
-        if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(candidate)],
+        if self.run_command([str(self.python), "-m", "pytest", "-v", REPLAY, "--junitxml", str(candidate)],
                             trial / "candidate.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
             raise RepairRetry("후보 OCR 재생 검사가 실행되지 않았습니다.")
         try:
@@ -863,6 +904,27 @@ class Dashboard(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def validation_progress(self, event):
+        directory, trial = event.get("artifact", ""), event.get("validation_trial", "")
+        if (event.get("state") != "VALIDATING" or not re.fullmatch(r"[a-f0-9]{32}-\d+", directory)
+                or not re.fullmatch(r"repair-\d+", trial)):
+            return ""
+        status = load(self.harness.data / directory / trial / "validation-status.json", {})
+        if not status:
+            return '<p role="status">패치 적용 여부 확인 및 검증용 작업 복사본 준비 중</p>'
+        now = time.time()
+        elapsed = max(0, int(now - status["started_at"]))
+        remaining = max(0, status["timeout"] - elapsed)
+        heartbeat_age = max(0, int(now - status["heartbeat_at"]))
+        output = status.get("output_at")
+        latest = f"마지막 테스트 출력 {max(0, int(now - output))}초 전" if output else "첫 테스트 출력 대기 중"
+        heartbeat = "프로세스 실행 중" if heartbeat_age <= 15 else f"상태 갱신 지연 ({heartbeat_age}초 전)"
+        meter = f' <progress value="{status["percent"]}" max="100"></progress> {status["percent"]}%' if "percent" in status else ""
+        test = f'<p><code>{html.escape(status["test"])}</code></p>' if status.get("test") else ""
+        return (f'<section aria-label="패치 검증 진행"><p><strong>{html.escape(status["phase"])}</strong>{meter}'
+                f' · {heartbeat}</p><p>경과 {elapsed // 60}분 {elapsed % 60}초 · 제한까지 '
+                f'{remaining // 60}분 {remaining % 60}초 · {latest}</p>{test}</section>')
+
     def codex_settings_page(self, *, saved=False, error=""):
         settings = self.harness.codex_settings
         model, effort = settings.current()
@@ -962,7 +1024,8 @@ updateEffort();
                           f'경과 {elapsed // 60}분 · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
                           f'<form method="post" action="/control"><input type="hidden" name="csrf" '
                           f'value="{html.escape(self.credentials["csrf"], quote=True)}">'
-                          f'{actions}</form><p><a href="/codex-settings">Codex 설정</a> · {configured}</p><table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
+                          f'{actions}</form><p><a href="/codex-settings">Codex 설정</a> · {configured}</p>'
+                          f'{self.validation_progress(current)}<table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
                           f'</tr></thead><tbody>{"".join(rows)}</tbody></table></html>').encode(), "text/html; charset=utf-8")
             return
         self.send_error(404)

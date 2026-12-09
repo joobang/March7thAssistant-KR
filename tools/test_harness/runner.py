@@ -26,6 +26,8 @@ import time
 import uuid
 from xml.etree import ElementTree
 
+from tools.test_harness import retention
+
 ROOT = Path(__file__).resolve().parents[2]
 RUN_ID = re.compile(r"\d{8}-\d{6}-[a-f0-9]{4}\Z")
 ERROR = re.compile(r"Traceback \(most recent call last\)|\| (?:ERROR|CRITICAL) \|.*|차분화 우주 중지[^\r\n]*")
@@ -155,6 +157,10 @@ def version(root, python):
 class Progress:
     def __init__(self, now, checkpoint=None):
         self.checkpoint = tuple(checkpoint) if checkpoint else None
+        if self.checkpoint and not (len(self.checkpoint) == 2
+                                    and all(type(value) is int for value in self.checkpoint)
+                                    and 1 <= self.checkpoint[0] <= self.checkpoint[1] == 13):
+            raise CheckpointUnavailable("저장 구역 정보가 13구역 일반 연산과 일치하지 않습니다.")
         self.checkpoint_seen = False
         self.checkpoint_advanced = False
         self.phase = "startup"
@@ -164,7 +170,7 @@ class Progress:
         self.fresh = self.launched = self.settled = self.reward = self.returned = False
         self.visited = set()
         self.goals = {}
-        self.total = None
+        self.total = 13
 
     def update(self, event, now):
         name = event["event"]
@@ -188,12 +194,12 @@ class Progress:
                         if tuple(room) != self.checkpoint:
                             raise CheckpointUnavailable(f"저장 구역이 {previous}/{total}에서 {room[0]}/{room[1]}로 달라졌습니다.")
                         self.checkpoint_seen = True
+                        self.visited.update(range(1, previous + 1))
                         self.last = now
                     elif room[1] == total and room[0] == previous + 1:
                         self.checkpoint_advanced = True
-                if self.total is None and room[0] == 1 and self.launched:
-                    self.total = room[1]
-                if room[1] == self.total and room[0] == len(self.visited) + 1:
+                if ((self.launched or self.checkpoint_seen)
+                        and room[1] == self.total and room[0] == len(self.visited) + 1):
                     self.visited.add(room[0])
                     self.last = now
                     self.first_combat = None
@@ -208,21 +214,21 @@ class Progress:
                             self.first_combat = None
         elif name == "settled":
             self.phase = name
-            self.settled = bool(event.get("frame"))
+            self.settled = len(self.visited) == self.total and bool(event.get("frame"))
             self.last = now
         elif name == "reward_received":
             self.reward = self.settled and not self.returned and bool(event.get("frame"))
         elif name == "returned":
-            self.returned = self.settled and event["success"] and bool(event.get("frame"))
+            self.returned = self.reward and event["success"] and bool(event.get("frame"))
 
     def checkpoint_verified(self):
         if not self.checkpoint_seen:
             return False
         previous, total = self.checkpoint
-        return self.checkpoint_advanced or (previous == total and self.settled and self.returned)
+        return self.checkpoint_advanced or (previous == total and self.returned)
 
     def done(self):
-        return (self.launched and self.total is not None
+        return ((self.launched or self.checkpoint_verified())
                 and self.visited == set(range(1, self.total + 1)) and self.settled
                 and self.reward and self.returned)
 
@@ -244,6 +250,8 @@ class Store:
         self.db = sqlite3.connect(root / "history.sqlite3", check_same_thread=False)
         self.db.execute("CREATE TABLE IF NOT EXISTS timeline "
                         "(id INTEGER PRIMARY KEY, run TEXT, attempt INTEGER, at TEXT, state TEXT, data TEXT)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS retention_count (id INTEGER PRIMARY KEY, value INTEGER)")
+        self.db.execute("INSERT OR IGNORE INTO retention_count VALUES (1, 0)")
         self.db.commit()
 
     def add(self, run, attempt, state, message, **info):
@@ -261,10 +269,18 @@ class Store:
         return [{"run": run, "attempt": attempt, "at": at, "state": state, **json.loads(data)}
                 for run, attempt, at, state, data in rows]
 
+    def history(self, run):
+        with self.lock:
+            rows = self.db.execute("SELECT attempt, at, state, data FROM timeline "
+                                   "WHERE run = ? ORDER BY id DESC", (run,)).fetchall()
+        return [{"run": run, "attempt": attempt, "at": at, "state": state, **json.loads(data)}
+                for attempt, at, state, data in rows]
+
     def completed_runs(self):
         with self.lock:
             return self.db.execute(
-                "SELECT COUNT(DISTINCT run) FROM timeline WHERE state = 'SUCCESS'"
+                "SELECT COUNT(DISTINCT run) + (SELECT value FROM retention_count WHERE id = 1) "
+                "FROM timeline WHERE state = 'SUCCESS'"
             ).fetchone()[0]
 
 
@@ -455,12 +471,13 @@ class Harness:
             raise Blocked("이전 실제 GUI 프로세스가 아직 실행 중입니다.")
 
     def monitor(self, folder, status, checkpoint=None):
-        put(folder / "request.json", {"session": status["session"], "task": "divergent"})
         progress = Progress(time.monotonic(), checkpoint)
+        put(folder / "request.json", {"session": status["session"], "task": "divergent"})
         try:
             self.observe_attempt(folder, status, progress)
         except Failure as error:
-            if checkpoint and not progress.checkpoint_seen and repairable(str(error)):
+            if (checkpoint and not progress.checkpoint_seen
+                    and "이어갈 탐사 진도가 표시되지 않았습니다" in str(error)):
                 raise CheckpointUnavailable(str(error)) from error
             raise
 
@@ -469,9 +486,9 @@ class Harness:
         offset = 0
         run_log = None
         last_view = None
+        verified = False
         self.room = self.objective = None
         while True:
-            self.check()
             now = time.monotonic()
             current = load(folder / "status.json", {})
             if self.gui.poll() is not None:
@@ -495,8 +512,21 @@ class Harness:
                         if event["event"] == "launch":
                             if Path(event["module"]).resolve() != self.root / "tasks/weekly/divergent_universe.py":
                                 raise Blocked("차분화 우주 작업 모듈의 로드 경로가 일치하지 않습니다.")
+                        before = (progress.room, progress.objective)
                         progress.update(event, now)
+                        if (event["event"] == "room" and progress.room
+                                and before != (progress.room, progress.objective)
+                                and event.get("frame") in {"sample-0.png", "sample-1.png"}):
+                            try:
+                                shutil.copyfile(folder / event["frame"], folder / "last-normal.png")
+                            except OSError:
+                                pass
             self.room, self.objective = progress.room, progress.objective
+            self.check()
+            if progress.checkpoint_verified() and not verified:
+                verified = True
+                self.record("CHECKPOINT_VERIFIED", "저장 구역을 확인했습니다. 같은 탐사를 계속합니다.",
+                            room=progress.room, artifact=folder.name)
             view = progress.phase, progress.room, progress.objective, progress.last
             if view != last_view:
                 self.record("RUNNING", "실제 GUI 탐사 진행", room=self.room, objective=self.objective,
@@ -512,15 +542,13 @@ class Harness:
                 (folder / "task-tail.log").write_text(tail, encoding="utf-8")
                 if match := ERROR.search(tail):
                     raise Failure(match.group(0)[-500:])
-            if progress.checkpoint_verified():
-                return
             if run and run.get("status") == "success":
-                if progress.checkpoint:
-                    raise CheckpointUnavailable("같은 구역에서 다음 구역으로 진행하는 장면을 확인하지 못했습니다.")
                 if not progress.done():
-                    raise Failure("신규 탐사 전 구역 및 보상 수령 증거 불충분")
-                if not all((folder / (file + ".png")).is_file()
-                           for file in ("launch", "settled", "reward_received", "returned")):
+                    raise Failure("13구역 완주 및 보상 수령 증거 불충분")
+                evidence = ("settled", "reward_received", "returned")
+                if not progress.checkpoint:
+                    evidence += ("launch",)
+                if not all((folder / (file + ".png")).is_file() for file in evidence):
                     raise Failure("완주 확인 캡처 누락")
                 return
             if run and run.get("status") not in {"running", "success"}:
@@ -786,6 +814,7 @@ class Harness:
 
     def run_attempt(self, folder, checkpoint):
         self.gui = self.gui_pid = None
+        self.cleanup_safe = False
         self.room = self.objective = None
         folder.mkdir()
         put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
@@ -808,16 +837,20 @@ class Harness:
             if repairable(failure):
                 self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
                                     "room": self.room, "objective": self.objective})
-            self.collect_error_image(folder)
+            try:
+                self.collect_error_image(folder)
+            except OSError as capture_error:
+                self.record("EVIDENCE_UNAVAILABLE", str(capture_error), artifact=folder.name)
             raise
         except InterruptedError:
-            if not checkpoint and self.room:
+            if self.room:
                 self.save_recovery({"phase": "verify", "attempt": self.attempt,
                                     "room": self.room, "objective": self.objective})
             raise
         finally:
             try:
                 self.close_gui(folder)
+                self.cleanup_safe = True
             except Blocked as error:
                 if failure:
                     self.record("CLEANUP_BLOCKED", "GUI 종료가 늦어 최초 오류를 저장했습니다.",
@@ -828,13 +861,17 @@ class Harness:
     def campaign(self):
         self.deadline = time.monotonic() + self.limits["total_seconds"]
         state, reason = "BLOCKED", "최대 시도 횟수에 도달했습니다."
-        previous = [event for event in self.store.latest(10000) if event["run"] == self.run]
-        errors = Counter(event["fingerprint"] for event in previous if "fingerprint" in event)
-        repairs = (sum(event["state"] == "REPAIRING" for event in previous)
-                   - sum(event["state"] == "REPAIR_DEFERRED" for event in previous))
+        previous = self.store.history(self.run)
+        errors, repairs = retention.retry_totals(previous)
+        self.cleanup_safe = True
+        self.room = self.objective = self.last_progress = None
         try:
             self.previous_recovery(previous)
-            while self.attempt < self.limits["max_attempts"]:
+            paused = previous and previous[0]["state"] in {"PAUSED", "STOPPED"}
+            max_attempts = self.limits["max_attempts"]
+            if paused and load(self.recovery_path(), {}).get("room"):
+                max_attempts = max(max_attempts, self.attempt + 1)
+            while self.attempt < max_attempts:
                 self.check()
                 recovery = load(self.recovery_path(), {})
                 if recovery.get("phase") == "hold":
@@ -855,11 +892,7 @@ class Harness:
                     failure = str(error)
                 else:
                     self.save_recovery({})
-                    if checkpoint:
-                        self.record("CHECKPOINT_VERIFIED", "저장 구역 재검증 완료. 신규 탐사에서 완주를 확인합니다.",
-                                    room=checkpoint, artifact=folder.name)
-                        continue
-                    state, reason = "SUCCESS", "신규 탐사 전 구역 완료 및 보상 수령 확인"
+                    state, reason = "SUCCESS", "13구역 완료, 정산, 보상 수령 및 복귀 확인"
                     break
                 normalized = re.sub(r"\d+(?=회|번째|초|분)", "#", failure)
                 fingerprint = hashlib.sha256(f"{normalized}|{self.room}|{self.objective}".encode()).hexdigest()[:16]
@@ -883,7 +916,16 @@ class Harness:
             state, reason = "BLOCKED", str(error)
         result = {"state": state, "reason": reason, "run": self.run, "attempt": self.attempt, "at": stamp()}
         put(self.data / "result.json", result)
-        self.record(state, reason)
+        self.record(state, reason, room=getattr(self, "room", None),
+                    objective=getattr(self, "objective", None),
+                    last_progress=getattr(self, "last_progress", None),
+                    cleanup_safe=self.cleanup_safe)
+        if self.cleanup_safe and state in {"SUCCESS", "BLOCKED"}:
+            try:
+                if not self.existing_gui():
+                    retention.clean(self.store, result)
+            except (OSError, sqlite3.Error, ValueError, self.psutil.Error) as error:
+                print(f"하네스 로그 정리 보류: {error}", file=sys.stderr, flush=True)
 
 
 class Dashboard(BaseHTTPRequestHandler):
@@ -987,12 +1029,16 @@ updateEffort();
             return
         events = self.harness.store.latest(250)
         artifact = re.fullmatch(r"/files/([a-f0-9]{32}-\d+)/(sample-[01]\.png|error\.png|"
-                                r"launch\.png|settled\.png|reward_received\.png|returned\.png|"
+                                r"last-normal\.png|launch\.png|settled\.png|reward_received\.png|returned\.png|"
                                 r"task-tail\.log|gui\.log|validation\.log|deployment\.json|repair\.diff)", self.path)
         if artifact:
             path = self.harness.data / artifact[1] / artifact[2]
-            if path.is_file():
-                self.respond(path.read_bytes(), "image/png" if path.suffix == ".png" else "text/plain; charset=utf-8")
+            try:
+                body = path.read_bytes()
+            except OSError:
+                pass
+            else:
+                self.respond(body, "image/png" if path.suffix == ".png" else "text/plain; charset=utf-8")
                 return
         elif self.path == "/api/status":
             self.respond(json.dumps(events, ensure_ascii=False).encode(), "application/json; charset=utf-8")
@@ -1002,7 +1048,7 @@ updateEffort();
             for event in events:
                 directory = event.get("artifact")
                 links = " ".join(f'<a href="/files/{directory}/{file.name}">{label}</a>'
-                                 for pattern, label in (("sample-*.png", "화면"), ("error.png", "오류 화면"), ("settled.png", "정산"),
+                                 for pattern, label in (("last-normal.png", "마지막 정상 화면"), ("sample-*.png", "화면"), ("error.png", "오류 화면"), ("settled.png", "정산"),
                                  ("reward_received.png", "보상"), ("gui.log", "GUI 로그"),
                                  ("task-tail.log", "작업 로그"), ("repair.diff", "수정"), ("deployment.json", "실행본"))
                                  for file in (self.harness.data / directory).glob(pattern)) if directory else ""
@@ -1083,6 +1129,7 @@ def main():
     parser.add_argument("--config", type=Path, default=ROOT / "tools/test_harness/config.example.json")
     parser.add_argument("--start", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--retention", choices=("report", "apply"))
     args = parser.parse_args()
     limits = load(ROOT / "tools/test_harness/config.example.json")
     limits.update(load(args.config) if args.config.is_file() else {})
@@ -1096,6 +1143,15 @@ def main():
     if not bind.is_loopback and not (limits.get("certificate") and limits.get("private_key")):
         parser.error("LAN 연결에는 TLS 인증서와 키가 필요합니다.")
     harness = Harness(limits)
+    if args.retention:
+        if args.start or args.resume or harness.existing_gui():
+            parser.error("정리는 게임 작업자가 없는 유휴 상태에서만 가능합니다.")
+        result = load(harness.data / "result.json", {})
+        if result.get("state") == "RUNNING":
+            parser.error("실행 중으로 기록된 작업은 정리할 수 없습니다.")
+        print(json.dumps(retention.clean(harness.store, result, report=args.retention == "report"),
+                         ensure_ascii=False, indent=2))
+        return
     auth_file = harness.data / "dashboard-auth.json"
     saved = load(auth_file) or {}
     credentials = {

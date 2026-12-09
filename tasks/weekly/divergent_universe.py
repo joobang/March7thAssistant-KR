@@ -6263,8 +6263,9 @@ class DivergentUniverse:
                 log.info("가면 레벨업 알림 닫기")
                 return True
             if first_clear := frame.find("first_clear_close"):
-                du_observer.emit("reward_received", image=auto.screenshot)
+                reward_screen = auto.screenshot
                 if auto.click_element_with_pos(first_clear[1]):
+                    du_observer.emit("reward_received", image=reward_screen)
                     log.info("첫 클리어 보상 팝업 닫기")
                     return True
             if frame.find("du_update_close"):

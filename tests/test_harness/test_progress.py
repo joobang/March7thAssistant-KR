@@ -65,11 +65,11 @@ def test_extended_combat_and_actual_objective_advancement():
 def test_success_requires_each_room_and_reward_evidence():
     progress = Progress(0)
     launch(progress)
-    observe(progress, 3, "room", room=[1, 3])
-    observe(progress, 4, "room", room=[3, 3])
+    observe(progress, 3, "room", room=[1, 13])
+    observe(progress, 4, "room", room=[3, 13])
     assert not progress.done()
-    observe(progress, 5, "room", room=[2, 3])
-    observe(progress, 6, "room", room=[3, 3])
+    for room in range(2, 14):
+        observe(progress, 6, "room", room=[room, 13])
     observe(progress, 7, "settled", frame="settled.png")
     assert not progress.done()
     observe(progress, 8, "reward_received", frame="reward_received.png")
@@ -179,8 +179,11 @@ def test_final_saved_room_requires_successful_return():
     observe(progress, 2, "settled", frame="settled.png")
     assert not progress.checkpoint_verified()
     observe(progress, 3, "returned", success=True, frame="returned.png")
-    assert progress.checkpoint_verified()
     assert not progress.done()
+    observe(progress, 4, "reward_received", frame="reward_received.png")
+    observe(progress, 5, "returned", success=True, frame="returned.png")
+    assert progress.checkpoint_verified()
+    assert progress.done()
 
 
 def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_path):
@@ -192,7 +195,7 @@ def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_pat
     harness.command = None
     harness.limits = {"total_seconds": 30, "max_attempts": 5, "max_repairs": 2, "same_failure_limit": 3}
     harness.store = Store(tmp_path)
-    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError})
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError, "process_iter": staticmethod(lambda *_: ())})
     actions = []
 
     def run_attempt(folder, checkpoint):
@@ -221,7 +224,7 @@ def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_pat
         artifact = f"{harness.run}-1"
         assert actions == [("gui", 1, None), ("repair", artifact, "stopped at exit", 2),
                            ("repair", artifact, "stopped at exit", 2),
-                           ("gui", 2, [11, 13]), ("gui", 3, None)]
+                           ("gui", 2, [11, 13])]
         assert harness.store.completed_runs() == 1
         assert runner.load(tmp_path / "result.json")["state"] == "SUCCESS"
     finally:
@@ -237,7 +240,7 @@ def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
     harness.command = None
     harness.limits = {"total_seconds": 30, "max_attempts": 4, "max_repairs": 2}
     harness.store = Store(tmp_path)
-    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError})
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError, "process_iter": staticmethod(lambda *_: ())})
     harness.save_recovery({"phase": "verify", "room": [11, 13]})
     modes = []
 
@@ -251,7 +254,7 @@ def test_resume_falls_back_to_fresh_if_saved_room_is_unavailable(tmp_path):
         harness.campaign()
         assert modes == [[11, 13], None]
         assert harness.store.completed_runs() == 1
-        assert any(row["state"] == "CHECKPOINT_UNAVAILABLE" for row in harness.store.latest())
+        assert runner.load(tmp_path / "result.json")["attempt"] == 3
     finally:
         harness.store.db.close()
 

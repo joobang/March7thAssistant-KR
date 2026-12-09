@@ -52,6 +52,7 @@ pypi_mirror_urls:
 
 # 本地运行配置
 game_title_name: 崩坏：星穹铁道 # 游戏窗口标题。
+game_language: zh_CN
 game_process_name: StarRail # 游戏进程名。
 game_path: C:\Program Files\Star Rail\Game\StarRail.exe # 游戏安装路径。
 game_launch_method: direct # 游戏启动方式：direct（直接启动）、epic（通过 Epic 启动）。路径仍指向 StarRail.exe。

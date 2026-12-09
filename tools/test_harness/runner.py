@@ -495,7 +495,8 @@ class Harness:
                     code = self.run_command(command, trial / "codex.log", self.limits["codex_seconds"], stdin=input_file)
                 if code:
                     raise RepairRetry(f"Codex CLI 종료 코드 {code}")
-                candidate = patch.read_text(encoding="utf-8").strip() if patch.is_file() else ""
+                response = patch.read_text(encoding="utf-8") if patch.is_file() else ""
+                candidate = response.strip()
                 if not candidate:
                     raise RepairRetry("Codex가 패치 파일을 반환하지 않았습니다.")
                 if candidate == "NO_PATCH" or candidate.startswith("NO_PATCH:"):
@@ -503,6 +504,9 @@ class Harness:
                     raise RepairRetry(f"Codex가 NO_PATCH를 반환했습니다. {detail}".rstrip())
                 if not valid_patch(candidate):
                     raise RepairRetry("diff 형식 또는 허용 수정 범위 검증 실패")
+                if not response.endswith("\n"):
+                    with patch.open("ab") as stream:
+                        stream.write(b"\n")
                 self.validate_repair(folder, trial, patch, base)
                 return retry + 1
             except (RepairRetry, CommandTimeout) as error:
@@ -524,17 +528,21 @@ class Harness:
         finally:
             git("worktree", "remove", "--force", str(validator), root=self.root)
 
+    @staticmethod
+    def git_apply(patch, validator, *options):
+        result = subprocess.run(["git", "apply", *options, str(patch)], cwd=validator,
+                                capture_output=True, encoding="utf-8", errors="replace")
+        if result.returncode:
+            raise RepairRetry(f"git apply 검증 실패: {result.stderr.strip()}")
+
     def apply_validated_repair(self, folder, trial, patch, base, validator):
+        self.git_apply(patch, validator, "--check")
         baseline = trial / "baseline.xml"
         if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(baseline)],
                             trial / "baseline.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
             raise Blocked("OCR 재생 기준 검사가 실행되지 않았습니다.")
         old = replay_report(baseline)
-        for options in (("--check",), ()):
-            result = subprocess.run(["git", "apply", *options, str(patch)], cwd=validator,
-                                    capture_output=True, encoding="utf-8", errors="replace")
-            if result.returncode:
-                raise RepairRetry(f"git apply 검증 실패: {result.stderr.strip()}")
+        self.git_apply(patch, validator)
         files = git("diff", "--name-only", root=validator).splitlines()
         if not files or not set(files) <= REPAIR_FILES:
             raise RepairRetry("패치의 실제 변경 파일이 허용 범위를 벗어났습니다.")

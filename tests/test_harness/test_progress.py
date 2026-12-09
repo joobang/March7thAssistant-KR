@@ -102,10 +102,11 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
         prompts.append(stdin.read().decode("utf-8"))
         assert command[-4:] == ["--image", str(folder / "error.png"), "--", "-"]
         (output.parent / "repair.diff").write_text(
-            "NO_PATCH: no mode evidence" if len(prompts) == 1 else patch, encoding="utf-8")
+            "NO_PATCH: no mode evidence" if len(prompts) == 1 else patch.rstrip("\n"), encoding="utf-8")
         return 0
 
-    def validate(_folder, trial, _patch, _base):
+    def validate(_folder, trial, patch_file, _base):
+        assert patch_file.read_bytes().endswith(b"\n")
         if trial.name == "repair-02":
             (trial / "validation.log").write_text("OCR regression detail", encoding="utf-8")
             raise runner.RepairRetry("OCR regression")

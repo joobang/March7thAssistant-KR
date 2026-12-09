@@ -3,6 +3,7 @@ import json
 import os
 import time
 import uuid
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QTimer
@@ -56,14 +57,25 @@ def install(window):
     session = uuid.uuid4().hex
     deadline = time.monotonic() + RUNTIME
     pending = None
+    closing = False
     timer = QTimer(window, interval=500)
 
     def publish(state, **details):
         report(status, session, state, pid=os.getpid(), **details)
 
     def tick():
-        nonlocal pending
+        nonlocal pending, closing
         now = time.monotonic()
+        if closing:
+            if not window.runController.isTaskRunning():
+                timer.stop()
+                window.quitApp()
+            return
+        if (control / "shutdown").exists():
+            closing = True
+            window.runController.stopTask(user_initiated=True)
+            publish("closing")
+            return
         if now >= deadline:
             publish("expired")
             timer.stop()
@@ -95,5 +107,7 @@ def install(window):
         publish("sent", task=task)
 
     timer.timeout.connect(tick)
-    publish("ready")
+    from app.task_interface import __file__ as task_interface
+    publish("ready", cwd=os.getcwd(), executable=sys.executable,
+            app=str(Path(sys.argv[0]).resolve()), task_interface=task_interface)
     timer.start()

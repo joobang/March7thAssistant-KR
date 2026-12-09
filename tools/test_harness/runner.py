@@ -1,0 +1,654 @@
+"""Supervise the real N150 GUI and validate each new normal exploration."""
+
+import argparse
+import base64
+from collections import Counter
+import ctypes
+from datetime import datetime
+from functools import partial
+import hashlib
+import hmac
+import html
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sqlite3
+import ssl
+import subprocess
+import sys
+from threading import Lock, Thread
+import time
+import uuid
+from xml.etree import ElementTree
+
+ROOT = Path(__file__).resolve().parents[2]
+RUN_ID = re.compile(r"\d{8}-\d{6}-[a-f0-9]{4}\Z")
+ERROR = re.compile(r"Traceback \(most recent call last\)|\| (?:ERROR|CRITICAL) \|.*|차분화 우주 중지[^\r\n]*")
+REPAIR_FILES = {"tasks/weekly/divergent_universe.py", "tools/localization/du_recognition.py"}
+PROTECTED = ("du_observer", "prepare_korean_fresh_exploration", "def check_korean_settlement",
+             "def finish_korean_run", "self.result =", "record_completed_run")
+PYTEST = ["tests/test_tasks/test_divergent_stage_recovery.py",
+          "tests/test_tasks/test_divergent_stale_cycle.py", "tests/test_harness"]
+REPLAY = "tests/test_localization/test_du_replay.py"
+TITLE = "차분화 우주 일반 연산"
+
+
+class Failure(Exception):
+    pass
+
+
+class Blocked(Exception):
+    pass
+
+
+def load(path, default=None):
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (FileNotFoundError, PermissionError, ValueError):
+        return default
+
+
+def put(path, value):
+    scratch = path.with_suffix(".tmp")
+    scratch.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    scratch.replace(path)
+
+
+def git(*args, root=ROOT):
+    return subprocess.check_output(["git", *args], cwd=root).decode("utf-8").strip()
+
+
+def stamp():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def version(root, python):
+    paths = git("ls-files", "-z", "--", "app.py", "main.py", "app", "module", "tasks",
+                "tools", "utils", "assets", "localization", root=root).split("\0")
+    fingerprint = hashlib.sha256()
+    for name in paths:
+        if name and (root / name).is_file():
+            fingerprint.update(name.encode() + b"\0")
+            with (root / name).open("rb") as stream:
+                fingerprint.update(hashlib.file_digest(stream, "sha256").digest())
+    with python.open("rb") as executable:
+        fingerprint.update(hashlib.file_digest(executable, "sha256").digest())
+    return {"sha": git("rev-parse", "HEAD", root=root), "runtime": fingerprint.hexdigest()}
+
+
+class Progress:
+    def __init__(self, now):
+        self.phase = "startup"
+        self.last = self.sample = now
+        self.first_combat = None
+        self.room = self.objective = None
+        self.fresh = self.launched = self.settled = self.reward = self.returned = False
+        self.visited = set()
+        self.goals = {}
+        self.total = None
+
+    def update(self, event, now):
+        name = event["event"]
+        self.sample = now
+        if name == "fresh_ready":
+            self.fresh = True
+        elif name == "launch":
+            self.launched = self.fresh and event["mode"] == "normal"
+            self.last = now
+        elif name == "combat":
+            if self.first_combat is None:
+                self.first_combat = now
+            self.phase = name
+        elif name == "room":
+            self.phase = name
+            room, goal = event.get("room"), event.get("objective")
+            if room and 1 <= room[0] <= room[1]:
+                if self.total is None and room[0] == 1 and self.launched:
+                    self.total = room[1]
+                if room[1] == self.total and room[0] not in self.visited:
+                    self.visited.add(room[0])
+                    self.last = now
+                    self.first_combat = None
+                self.room = room
+                self.objective = self.goals.get(tuple(room))
+                if goal and 0 <= goal[0] <= goal[1]:
+                    if self.objective is None or goal[0] > self.objective[0]:
+                        self.last = now if goal[0] > 0 else self.last
+                        self.objective = goal
+                        self.goals[tuple(room)] = goal
+                        if goal[0] > 0:
+                            self.first_combat = None
+        elif name == "settled":
+            self.phase = name
+            self.settled = bool(event.get("frame"))
+            self.last = now
+        elif name == "reward_received":
+            self.reward = self.settled and bool(event.get("frame"))
+        elif name == "returned":
+            self.returned = self.settled and event["success"] and bool(event.get("frame"))
+
+    def done(self):
+        return (self.launched and self.total is not None
+                and self.visited == set(range(1, self.total + 1)) and self.settled
+                and self.reward and self.returned)
+
+    def stalled(self, now, limits):
+        if now - self.sample >= limits["sample_seconds"]:
+            return "화면 관측 중단"
+        if self.phase == "combat" and self.first_combat is not None:
+            if now - self.first_combat >= limits["combat_seconds"]:
+                return "전투 목표 진행 정지"
+        elif now - self.last >= limits["progress_seconds"]:
+            return "구역 또는 전투 목표 진행 정지"
+        return None
+
+
+class Store:
+    def __init__(self, root):
+        self.root = root
+        self.lock = Lock()
+        self.db = sqlite3.connect(root / "history.sqlite3", check_same_thread=False)
+        self.db.execute("CREATE TABLE IF NOT EXISTS timeline "
+                        "(id INTEGER PRIMARY KEY, run TEXT, attempt INTEGER, at TEXT, state TEXT, data TEXT)")
+        self.db.commit()
+
+    def add(self, run, attempt, state, message, **info):
+        at = stamp()
+        row = {"message": message, **info}
+        with self.lock, self.db:
+            self.db.execute("INSERT INTO timeline(run, attempt, at, state, data) VALUES (?, ?, ?, ?, ?)",
+                            (run, attempt, at, state, json.dumps(row, ensure_ascii=False)))
+        print(f"{at} {state} {message}", flush=True)
+
+    def latest(self, limit=60):
+        with self.lock:
+            rows = self.db.execute("SELECT run, attempt, at, state, data FROM timeline "
+                                   "ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [{"run": run, "attempt": attempt, "at": at, "state": state, **json.loads(data)}
+                for run, attempt, at, state, data in rows]
+
+
+def valid_patch(patch):
+    names = set()
+    for line in patch.splitlines():
+        if line.startswith("diff --git "):
+            header = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", line)
+            if not header or header[1] != header[2] or header[1] not in REPAIR_FILES:
+                return False
+            names.add(header[1])
+        elif line.startswith(("new file mode", "deleted file mode", "rename ", "copy ", "GIT binary patch",
+                              "old mode", "new mode")):
+            return False
+        elif line[:1] in {"+", "-"} and not line.startswith(("+++", "---")):
+            if any(mark in line for mark in PROTECTED):
+                return False
+    return bool(names)
+
+
+def replay_report(report):
+    entries = {}
+    for case in ElementTree.parse(report).iter("testcase"):
+        key = case.attrib["classname"], case.attrib["name"]
+        if case.find("error") is not None:
+            raise Blocked("OCR 재생 테스트 수집 또는 실행 오류")
+        entries[key] = ("failed" if case.find("failure") is not None
+                        else "skipped" if case.find("skipped") is not None else "passed")
+    if not entries:
+        raise Blocked("OCR 재생 테스트 결과가 비어 있습니다.")
+    return entries
+
+
+class Harness:
+    def __init__(self, limits):
+        import psutil
+
+        self.psutil = psutil
+        self.limits = limits
+        self.root = Path(limits.get("install") or ROOT).resolve()
+        self.python = Path(limits.get("python") or self.root / ".venv/Scripts/python.exe").resolve()
+        self.data = self.root / ".harness"
+        self.data.mkdir(exist_ok=True)
+        self.lease = (self.data / "runner.lock").open("a+b")
+        if sys.platform == "win32":
+            import msvcrt
+            try:
+                self.lease.seek(0)
+                msvcrt.locking(self.lease.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise SystemExit("이 설치 경로에서 이미 하네스가 실행 중입니다.") from error
+        self.store = Store(self.data)
+        self.run = None
+        self.attempt = 0
+        self.control = Lock()
+        self.thread = None
+        self.command = None
+
+    def record(self, state, message, **fields):
+        self.store.add(self.run, self.attempt, state, message, **fields)
+
+    def request(self, action):
+        with self.control:
+            active = self.thread and self.thread.is_alive()
+            if action in {"start", "resume"} and not active:
+                previous = load(self.data / "result.json", {})
+                continuing = action == "resume" and previous.get("state") in {"PAUSED", "BLOCKED", "STOPPED"}
+                self.run = previous["run"] if continuing else uuid.uuid4().hex
+                self.attempt = previous["attempt"] if continuing else 0
+                self.command = None
+                self.thread = Thread(target=self.campaign, daemon=True)
+                self.thread.start()
+            elif active and action in {"pause", "stop"}:
+                self.command = action
+
+    def check(self):
+        if self.command:
+            raise InterruptedError(self.command)
+        if time.monotonic() >= self.deadline:
+            raise Blocked("전체 실행 시간 한도에 도달했습니다.")
+
+    def existing_gui(self):
+        for process in self.psutil.process_iter(["cmdline"]):
+            command = process.info["cmdline"] or []
+            if any(arg.lower() == str(self.root / "app.py").lower() for arg in command):
+                return process.pid
+        return None
+
+    def launch(self, folder):
+        if not self.python.is_file() or not (self.root / "app.py").is_file():
+            raise Blocked("실제 N150의 Python 또는 app.py 경로를 확인할 수 없습니다.")
+        if sys.platform == "win32" and not ctypes.windll.shell32.IsUserAnAdmin():
+            raise Blocked("실제 GUI 재시작에 Windows 관리자 토큰이 필요합니다. 관리자 권한으로 하네스를 실행해 주세요.")
+        if pid := self.existing_gui():
+            raise Blocked(f"기존 삼칠이 GUI(PID {pid})가 열려 있습니다. 종료한 뒤 재개해 주세요.")
+        outfile = (folder / "gui.log").open("wb")
+        try:
+            self.gui = subprocess.Popen([str(self.python), str(self.root / "app.py"), "--no-silent"],
+                                        cwd=self.root, stdout=outfile, stderr=subprocess.STDOUT,
+                                        env={**os.environ, "M7A_N150_GUI_SESSION_DIR": str(folder),
+                                             "PYTHONUTF8": "1"})
+        finally:
+            outfile.close()
+        self.gui_pid = None
+        deadline = time.monotonic() + self.limits["startup_seconds"]
+        while time.monotonic() < deadline:
+            self.check()
+            status = load(folder / "status.json", {})
+            if status.get("state") == "ready":
+                for key, path in {"cwd": self.root, "app": self.root / "app.py",
+                                  "executable": self.python,
+                                  "task_interface": self.root / "app/task_interface.py"}.items():
+                    if Path(status[key]).resolve() != path.resolve():
+                        raise Blocked(f"실제 GUI 로드 경로가 일치하지 않습니다 ({key}).")
+                self.gui_pid = status["pid"]
+                process = self.psutil.Process(self.gui_pid)
+                status["command_line"] = process.cmdline()
+                status["process_cwd"] = process.cwd()
+                return status
+            if self.gui.poll() is not None:
+                break
+            time.sleep(0.5)
+        raise Blocked("실제 삼칠이 GUI의 시작 확인을 받지 못했습니다. gui.log를 확인하세요.")
+
+    def close_gui(self, folder):
+        if not self.gui:
+            return
+        (folder / "shutdown").touch()
+        try:
+            self.gui.wait(timeout=45)
+        except subprocess.TimeoutExpired as error:
+            raise Blocked("삼칠이 GUI의 정상 종료가 확인되지 않았습니다.") from error
+        if self.gui_pid and self.psutil.pid_exists(self.gui_pid):
+            raise Blocked("이전 실제 GUI 프로세스가 아직 실행 중입니다.")
+
+    def monitor(self, folder, status):
+        put(folder / "request.json", {"session": status["session"], "task": "divergent"})
+        progress = Progress(time.monotonic())
+        history = folder / "progress.jsonl"
+        offset = 0
+        run_log = None
+        last_view = None
+        self.room = self.objective = None
+        while True:
+            self.check()
+            now = time.monotonic()
+            current = load(folder / "status.json", {})
+            if self.gui.poll() is not None:
+                raise Failure("GUI 비정상 종료")
+            if current.get("state") in {"busy", "unavailable", "no_run_record", "expired"}:
+                raise Blocked(f"GUI 단일 실행 요청 실패 ({current['state']}).")
+            run = None
+            if RUN_ID.fullmatch(current.get("run_id", "")):
+                run_log = self.root / "userdata/logs/runs" / (current["run_id"] + ".log")
+                run = load(run_log.with_suffix(".json"), {})
+                if run:
+                    put(folder / "run-record.json", run)
+            if run and history.exists():
+                with history.open("rb") as source:
+                    source.seek(offset)
+                    while (line := source.readline()).endswith(b"\n"):
+                        offset = source.tell()
+                        event = json.loads(line)
+                        if run and event["pid"] != run["pid"]:
+                            raise Blocked("GUI 작업자 PID와 탐사 관측 PID가 일치하지 않습니다.")
+                        if event["event"] == "launch":
+                            if Path(event["module"]).resolve() != self.root / "tasks/weekly/divergent_universe.py":
+                                raise Blocked("차분화 우주 작업 모듈의 로드 경로가 일치하지 않습니다.")
+                        progress.update(event, now)
+            self.room, self.objective = progress.room, progress.objective
+            view = progress.phase, progress.room, progress.objective, progress.last
+            if view != last_view:
+                self.record("RUNNING", "실제 GUI 탐사 진행", room=self.room, objective=self.objective,
+                            phase=progress.phase, last_progress=stamp() if last_view is None or view[3] != last_view[3]
+                            else self.last_progress, artifact=folder.name)
+                if last_view is None or view[3] != last_view[3]:
+                    self.last_progress = stamp()
+                last_view = view
+            if run_log and run_log.is_file():
+                with run_log.open("rb") as stream:
+                    stream.seek(max(0, run_log.stat().st_size - 65536))
+                    tail = stream.read().decode("utf-8", "replace")
+                (folder / "task-tail.log").write_text(tail, encoding="utf-8")
+                if match := ERROR.search(tail):
+                    raise Failure(match.group(0)[-500:])
+            if run and run.get("status") == "success":
+                if not progress.done():
+                    raise Failure("신규 탐사 전 구역 및 보상 수령 증거 불충분")
+                if not all((folder / (file + ".png")).is_file()
+                           for file in ("launch", "settled", "reward_received", "returned")):
+                    raise Failure("완주 확인 캡처 누락")
+                return
+            if run and run.get("status") not in {"running", "success"}:
+                raise Failure(run.get("error") or f"작업 종료 ({run.get('status')})")
+            if warning := progress.stalled(now, self.limits):
+                raise Failure(warning)
+            time.sleep(1)
+
+    def run_command(self, command, output, timeout, *, cwd=None, stdin=None):
+        deadline = time.monotonic() + timeout
+        with output.open("wb") as destination:
+            process = subprocess.Popen(command, cwd=cwd or self.root, stdout=destination,
+                                       stderr=subprocess.STDOUT, stdin=stdin, env={**os.environ,
+                                       "PYTHONUTF8": "1", "QT_QPA_PLATFORM": "offscreen"})
+            try:
+                while process.poll() is None:
+                    self.check()
+                    if time.monotonic() >= deadline:
+                        raise Blocked(f"명령 제한 시간 초과 ({command[0]})")
+                    time.sleep(1)
+                return process.returncode
+            finally:
+                if process.poll() is None:
+                    descendants = self.psutil.Process(process.pid).children(recursive=True)
+                    for child in reversed(descendants):
+                        try:
+                            child.terminate()
+                        except self.psutil.NoSuchProcess:
+                            pass
+                    process.terminate()
+                    process.wait(timeout=10)
+
+    def repair(self, folder, reason):
+        codex = shutil.which(self.limits.get("codex", "codex"))
+        if not codex:
+            raise Blocked("Codex CLI를 찾을 수 없습니다.")
+        before = git("status", "--porcelain", "--untracked-files=no", root=self.root)
+        if before:
+            raise Blocked("검증 기준에 미커밋 소스가 있어 자동 패치를 중지합니다.")
+        prompt = (ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
+        prompt += f"\nFailure: {reason}\nRoom: {self.room} Objective: {self.objective}\nEvidence: {folder}\n"
+        patch = folder / "repair.diff"
+        (folder / "repair-request.txt").write_text(prompt, encoding="utf-8")
+        self.record("REPAIRING", "Codex에 근본 원인과 패치 요청", artifact=folder.name)
+        with (folder / "repair-request.txt").open("rb") as input_file:
+            code = self.run_command([codex, "-a", "never", "exec", "--sandbox", "read-only",
+                                     "--ignore-user-config", "--ephemeral", "-C", str(self.root),
+                                     "-o", str(patch), "-"], folder / "codex.log",
+                                    self.limits["codex_seconds"], stdin=input_file)
+        if code or not patch.is_file() or not valid_patch(patch.read_text(encoding="utf-8")):
+            raise Blocked("Codex 패치가 없거나 허용된 수정 범위 검증에 실패했습니다.")
+        self.record("VALIDATING", "패치 및 회귀 테스트 검사", artifact=folder.name)
+        base = git("rev-parse", "HEAD", root=self.root)
+        validator = Path.home() / ".codex/worktrees" / f"du-{folder.name}" / self.root.name
+        git("worktree", "add", "--detach", str(validator), base, root=self.root)
+        baseline = folder / "baseline.xml"
+        if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(baseline)],
+                            folder / "baseline.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
+            raise Blocked("OCR 재생 기준 검사가 실행되지 않았습니다.")
+        old = replay_report(baseline)
+        git("apply", "--check", str(patch), root=validator)
+        git("apply", str(patch), root=validator)
+        files = git("diff", "--name-only", root=validator).splitlines()
+        if not files or not set(files) <= REPAIR_FILES:
+            raise Blocked("패치의 실제 변경 파일이 허용 범위를 벗어났습니다.")
+        git("diff", "--check", root=validator)
+        if self.run_command([str(self.python), "-m", "pytest", "-q", *PYTEST],
+                            folder / "validation.log", self.limits["validation_seconds"], cwd=validator):
+            raise Blocked("후보 패치가 회귀 테스트를 통과하지 못했습니다.")
+        self.check()
+        candidate = folder / "candidate.xml"
+        if self.run_command([str(self.python), "-m", "pytest", "-q", REPLAY, "--junitxml", str(candidate)],
+                            folder / "candidate.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
+            raise Blocked("후보 OCR 재생 검사가 실행되지 않았습니다.")
+        new = replay_report(candidate)
+        if new.keys() != old.keys() or any(
+                new[key] != outcome and new[key] != "passed" for key, outcome in old.items()):
+            raise Blocked("후보 패치에 새 OCR 재생 회귀가 있습니다.")
+        if git("rev-parse", "HEAD", root=self.root) != base or git("status", "--porcelain",
+                "--untracked-files=no", root=self.root):
+            raise Blocked("검증 도중 실제 소스가 바뀌었습니다.")
+        git("apply", "--check", "--index", str(patch), root=self.root)
+        self.record("APPLYING", "검증된 패치를 실제 GUI 소스에 반영", artifact=folder.name)
+        git("apply", "--index", str(patch), root=self.root)
+        git("-c", "user.name=Codex", "-c", "user.email=codex@users.noreply.github.com",
+            "commit", "-m", f"Repair Korean DU after attempt {self.attempt}", root=self.root)
+        self.record("RESTARTING", "수정 커밋 완료", files=files, **version(self.root, self.python))
+
+    def campaign(self):
+        self.deadline = time.monotonic() + self.limits["total_seconds"]
+        state, reason = "BLOCKED", "최대 시도 횟수에 도달했습니다."
+        previous = [event for event in self.store.latest(10000) if event["run"] == self.run]
+        errors = Counter(event["fingerprint"] for event in previous if "fingerprint" in event)
+        repairs = sum(event["state"] == "REPAIRING" for event in previous)
+        try:
+            while self.attempt < self.limits["max_attempts"]:
+                self.check()
+                self.attempt += 1
+                self.gui = self.gui_pid = None
+                folder = self.data / f"{self.run}-{self.attempt}"
+                folder.mkdir()
+                self.record("RUNNING", f"{TITLE} {self.attempt}회차 GUI 실행 준비", artifact=folder.name)
+                first = version(self.root, self.python) if self.python.is_file() else None
+                try:
+                    status = self.launch(folder)
+                    put(folder / "deployment.json", {**status, **first})
+                    self.record("RUNNING", "실제 GUI 실행 경로와 빌드 기준 확인", **first, artifact=folder.name)
+                    self.monitor(folder, status)
+                    if version(self.root, self.python) != first:
+                        raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
+                except Failure as error:
+                    reason = str(error)
+                    record = load(folder / "run-record.json", {})
+                    screenshot = record.get("error_screenshot") or record.get("screenshot")
+                    if isinstance(screenshot, str):
+                        image = Path(screenshot).resolve()
+                        if image.is_relative_to(self.root / "userdata/logs/screenshots") and image.is_file():
+                            shutil.copyfile(image, folder / "error.png")
+                else:
+                    state, reason = "SUCCESS", "신규 탐사 전 구역 완료 및 보상 수령 확인"
+                    break
+                finally:
+                    self.close_gui(folder)
+                normalized = re.sub(r"\d+(?=회|번째|초|분)", "#", reason)
+                fingerprint = hashlib.sha256(f"{normalized}|{self.room}|{self.objective}".encode()).hexdigest()[:16]
+                errors[fingerprint] += 1
+                self.record("FAILED", reason, fingerprint=fingerprint, repeat=errors[fingerprint],
+                            room=self.room, objective=self.objective, artifact=folder.name)
+                if errors[fingerprint] >= self.limits["same_failure_limit"]:
+                    raise Blocked("동일 오류 반복 한도 도달")
+                if repairs >= self.limits["max_repairs"]:
+                    raise Blocked("Codex 호출 한도 도달")
+                if self.attempt >= self.limits["max_attempts"]:
+                    raise Blocked("최대 시도 횟수에 도달했습니다.")
+                if any(word in reason for word in ("연결 끊", "로그인", "서버와", "보상 수령 증거 불충분")):
+                    raise Blocked(reason)
+                repairs += 1
+                self.repair(folder, reason)
+        except InterruptedError:
+            state, reason = ("PAUSED", "사용자가 일시정지했습니다.") if self.command == "pause" else (
+                "STOPPED", "사용자가 중지했습니다.")
+        except (Blocked, OSError, subprocess.SubprocessError, ValueError, KeyError,
+                ElementTree.ParseError, self.psutil.Error) as error:
+            state, reason = "BLOCKED", str(error)
+        result = {"state": state, "reason": reason, "run": self.run, "attempt": self.attempt, "at": stamp()}
+        put(self.data / "result.json", result)
+        self.record(state, reason)
+
+
+class Dashboard(BaseHTTPRequestHandler):
+    def __init__(self, request, client_address, server, *, harness, token, networks):
+        self.harness, self.token, self.networks = harness, token, networks
+        super().__init__(request, client_address, server)
+
+    def allowed(self):
+        address = ipaddress.ip_address(self.client_address[0])
+        if not any(address in network for network in self.networks):
+            self.send_error(403)
+            return False
+        expected = "Basic " + base64.b64encode(f"harness:{self.token}".encode()).decode()
+        if hmac.compare_digest(self.headers.get("Authorization", ""), expected):
+            return True
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="March7th N150"')
+        self.end_headers()
+        return False
+
+    def respond(self, body, mime):
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self.allowed():
+            return
+        events = self.harness.store.latest(250)
+        artifact = re.fullmatch(r"/files/([a-f0-9]{32}-\d+)/(sample-[01]\.png|error\.png|"
+                                r"launch\.png|settled\.png|reward_received\.png|returned\.png|"
+                                r"task-tail\.log|gui\.log|validation\.log|deployment\.json|repair\.diff)", self.path)
+        if artifact:
+            path = self.harness.data / artifact[1] / artifact[2]
+            if path.is_file():
+                self.respond(path.read_bytes(), "image/png" if path.suffix == ".png" else "text/plain; charset=utf-8")
+                return
+        elif self.path == "/api/status":
+            self.respond(json.dumps(events, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            return
+        elif self.path == "/":
+            rows = []
+            for event in events:
+                directory = event.get("artifact")
+                links = " ".join(f'<a href="/files/{directory}/{file.name}">{label}</a>'
+                                 for pattern, label in (("sample-*.png", "화면"), ("error.png", "오류 화면"), ("settled.png", "정산"),
+                                 ("reward_received.png", "보상"), ("gui.log", "GUI 로그"),
+                                 ("task-tail.log", "작업 로그"), ("repair.diff", "수정"), ("deployment.json", "실행본"))
+                                 for file in (self.harness.data / directory).glob(pattern)) if directory else ""
+                detail = " · ".join(str(event[key]) for key in ("room", "objective", "last_progress", "sha",
+                                  "runtime", "files", "repeat") if event.get(key) is not None)
+                rows.append(f"<tr><td>{html.escape(event['at'][11:19])}</td><td>{event['attempt']}</td>"
+                            f"<td>{html.escape(event['state'])}</td><td>{html.escape(event['message'])} "
+                            f"{html.escape(detail)} {links}</td></tr>")
+            actions = "".join(f'<button name="action" value="{action}">{label}</button>'
+                              for action, label in (("start", "시작"), ("pause", "일시정지"),
+                                                    ("resume", "재개"), ("stop", "중지")))
+            current = events[0] if events else {}
+            run = current.get("run")
+            counts = Counter(row["state"] for row in events if row["run"] == run)
+            status = html.escape(current.get("state", "대기"))
+            self.respond((f'<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta http-equiv="refresh" content="5">'
+                          f'<title>{TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
+                          'padding:0 1rem}td,th{padding:.45rem;text-align:left}button{margin-right:.5rem}'
+                          'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}</style>'
+                          f'<h1>{TITLE}</h1><p>{status} · {current.get("attempt", 0)}회차 · '
+                          f'성공 {counts["SUCCESS"]} · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
+                          f'<form method="post" action="/control"><input type="hidden" name="csrf" value="{self.token}">'
+                          f'{actions}</form><table><thead><tr><th>시각</th><th>회차</th><th>상태</th><th>내역</th>'
+                          f'</tr></thead><tbody>{"".join(rows)}</tbody></table></html>').encode(), "text/html; charset=utf-8")
+            return
+        self.send_error(404)
+
+    def do_POST(self):
+        from urllib.parse import parse_qs
+
+        if not self.allowed():
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.path != "/control" or not 0 < size < 1024:
+                raise ValueError()
+            fields = parse_qs(self.rfile.read(size).decode())
+            if not hmac.compare_digest(fields.get("csrf", [""])[0], self.token):
+                raise ValueError()
+            action = fields["action"][0]
+            if action not in {"start", "pause", "resume", "stop"}:
+                raise ValueError()
+        except (ValueError, KeyError):
+            self.send_error(400)
+            return
+        self.harness.request(action)
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.end_headers()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=TITLE)
+    parser.add_argument("--config", type=Path, default=ROOT / "tools/test_harness/config.example.json")
+    parser.add_argument("--start", action="store_true")
+    args = parser.parse_args()
+    limits = load(ROOT / "tools/test_harness/config.example.json")
+    limits.update(load(args.config) if args.config.is_file() else {})
+    bind = ipaddress.IPv4Address(limits["bind"])
+    networks = [ipaddress.ip_network(value) for value in limits["allow"]]
+    private = tuple(ipaddress.ip_network(value) for value in ("127.0.0.0/8", "10.0.0.0/8",
+                                                            "172.16.0.0/12", "192.168.0.0/16"))
+    if not any(bind in network for network in private) or any(
+            net.version != 4 or not any(net.subnet_of(space) for space in private) for net in networks):
+        parser.error("대시보드는 루프백 또는 사설 IPv4 주소에서만 실행할 수 있습니다.")
+    if not bind.is_loopback and not (limits.get("certificate") and limits.get("private_key")):
+        parser.error("LAN 연결에는 TLS 인증서와 키가 필요합니다.")
+    harness = Harness(limits)
+    auth_file = harness.data / "dashboard-auth.json"
+    token = (load(auth_file) or {}).get("token") or secrets.token_urlsafe(32)
+    put(auth_file, {"token": token})
+    server = ThreadingHTTPServer((str(bind), limits["port"]),
+                                 partial(Dashboard, harness=harness, token=token, networks=networks))
+    scheme = "http"
+    if not bind.is_loopback:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(limits["certificate"], limits["private_key"])
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
+    print(f"{scheme}://{bind}:{limits['port']} (harness / {auth_file})", flush=True)
+    if args.start:
+        harness.request("start")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        harness.request("stop")
+        if harness.thread:
+            harness.thread.join()
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

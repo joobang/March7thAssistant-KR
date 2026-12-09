@@ -233,3 +233,4 @@ CLAUDE.md
 
 # Telemetry server
 telemetry_server/
+/.harness/

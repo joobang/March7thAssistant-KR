@@ -23,6 +23,7 @@ from pathlib import Path
 from tasks.power.power import Power
 from tasks.weekly.weekly_reward import claim_weekly_reward
 from tools.localization import du_recognition as du
+from tools.test_harness import du_observer
 
 
 class KoreanDisconnect(RuntimeError):
@@ -323,6 +324,9 @@ class DivergentUniverse:
                 viewport = du.korean_viewport(auto.screenshot)
                 with capture_viewport(viewport):
                     log.info("차분화 우주 원본 이동 경로 사용")
+                    if du_observer.enabled():
+                        self.prepare_korean_fresh_exploration()
+                        return self.run("normal")
                     if not resume:
                         for attempt in range(3):
                             startup_frame = self.korean_frame(capture=attempt > 0)
@@ -568,7 +572,47 @@ class DivergentUniverse:
         if not du.click_text(auto, cfg, "launch", "start", max_retries=3):
             raise RuntimeError("차분화 우주 가동 버튼을 클릭하지 못했습니다.")
         log.info(f"차분화 우주 탐사를 시작합니다. 난이도 {level}")
+        du_observer.emit("launch", image=auto.screenshot, mode=mode, difficulty=level, module=__file__)
         return True
+
+    def prepare_korean_fresh_exploration(self):
+        """Settle an old exploration through the game's verified menus."""
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            frame = self.korean_frame()
+            action = None
+            if frame.is_report():
+                action = frame.find("settlement_action", "return_main")
+            elif frame.find("mode_page"):
+                action = frame.find("end_previous", "end_run")
+                if not action and not frame.find("continue_run"):
+                    break
+            elif frame.find("launch"):
+                break
+            elif frame.find("world_entry"):
+                auto.press_key(cfg.get_game_hotkey("hotkey_interact", "f"))
+            elif lobby := frame.find("lobby_start"):
+                action = lobby
+            else:
+                action = frame.find("settlement_action", "confirm_settlement")
+                action = action or frame.find("settlement_action", "abort_battle")
+                labels = {du.compact(text) for _, (text, score) in frame.rows
+                          if score >= du.MIN_CONFIDENCE}
+                if not action and {"나가기", "종료및결산"} <= labels:
+                    if not auto.click_element("종료및결산", "text", max_retries=1):
+                        raise RuntimeError("이전 탐사의 종료 및 결산을 클릭하지 못했습니다.")
+                elif not action and (frame.stage() or frame.leave_confirmation_buttons()):
+                    self.cancel_korean_leave_confirmation(frame)
+                    auto.press_key("esc", wait_time=0.5)
+                elif not action:
+                    raise RuntimeError("새 탐사 시작 전 화면을 식별하지 못했습니다.")
+            if action and not auto.click_element_with_pos(action[1]):
+                raise RuntimeError("이전 탐사를 정리하는 메뉴를 클릭하지 못했습니다.")
+            time.sleep(2)
+        else:
+            raise RuntimeError("이전 탐사의 정리를 제한 시간 내 확인하지 못했습니다.")
+        KOREAN_STAGE_TIMER_FILE.unlink(missing_ok=True)
+        du_observer.emit("fresh_ready", image=auto.screenshot)
 
     def get_reward(self):
         log.info("开始领取奖励")
@@ -763,6 +807,7 @@ class DivergentUniverse:
                         log.info("최종 보스 13/13 HUD는 남아 있지만 적 표식이 없어 전투 오인식을 풀고 출구 탐색을 재개합니다.")
                 if combat:
                     # Combat time does not count toward a stalled-zone timeout.
+                    du_observer.emit("combat", image=auto.screenshot, auto_battle=auto_enabled)
                     last_progress = time.monotonic()
                     self.process_stage = True
                     match = re.match(r"^(\d+)/(\d+)\|", self.current_stage)
@@ -817,6 +862,8 @@ class DivergentUniverse:
                     return self.finish_korean_run()
 
                 stage = self.read_korean_stage(frame)
+                if du_observer.enabled():
+                    du_observer.observe(frame, stage, auto.screenshot)
                 saved_final_boss = self.restore_saved_final_boss_stage(frame)
                 if not stage and not saved_final_boss and resume and not self.current_stage:
                     stage = self.restore_saved_boss_stage(frame)
@@ -6173,6 +6220,7 @@ class DivergentUniverse:
                 log.info("가면 레벨업 알림 닫기")
                 return True
             if first_clear := frame.find("first_clear_close"):
+                du_observer.emit("reward_received", image=auto.screenshot)
                 if auto.click_element_with_pos(first_clear[1]):
                     log.info("첫 클리어 보상 팝업 닫기")
                     return True
@@ -6268,6 +6316,7 @@ class DivergentUniverse:
                 if self.result is True:
                     self.record_completed_run()
                 self._korean_settlement_returned = True
+                du_observer.emit("returned", image=auto.screenshot, success=self.result is True)
                 log.info("정산 후 차분화 우주 메인 화면 또는 입구 복귀 확인")
                 return self.result is True
             self.check_click_close(frame)
@@ -6282,6 +6331,7 @@ class DivergentUniverse:
         self.result = result[0] == "success" if result else None
         self.screenshot = auto.screenshot
         if self.result is True:
+            du_observer.emit("settled", image=auto.screenshot)
             log.info("차분화 우주 탐사 성공 정산 확인")
         if self.result is None:
             from module.automation.automation import screenshot_retry_timeout

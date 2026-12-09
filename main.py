@@ -608,6 +608,9 @@ def run_sub_task(action, task_override=None):
     success = True
     from tools.localization.runtime import game_language
     korean_du = action in {"divergent", "divergentloop", "divergenttemp"} and game_language(cfg) == "ko_KR"
+    if os.environ.get("M7A_N150_GUI_SESSION_DIR") and (action != "divergent" or not korean_du):
+        log.error("하네스는 한국어 차분화 우주 단일 실행만 지원합니다.")
+        return False
     if korean_du:
         if get_control_backend(cfg) != "local":
             log.error("한국어 차분화 우주 테스트는 Windows PC 게임 창에서 실행해 주세요.")

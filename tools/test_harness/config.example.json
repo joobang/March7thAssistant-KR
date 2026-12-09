@@ -4,7 +4,7 @@
   "allow": ["127.0.0.1/32"],
   "startup_seconds": 120,
   "sample_seconds": 360,
-  "progress_seconds": 720,
+  "progress_seconds": 900,
   "combat_seconds": 1080,
   "total_seconds": 14400,
   "max_attempts": 8,

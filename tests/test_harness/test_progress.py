@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from tools.test_harness import runner
+from tools.test_harness import du_observer, runner
 from tools.test_harness.runner import Progress, Store, valid_patch
 
 
@@ -47,6 +47,36 @@ def test_reentering_room_without_objective_progress_expires():
     observe(progress, 70, "room", room=None)
     observe(progress, 121, "room", room=[5, 13], objective=[0, 3])
     assert progress.stalled(124, LIMITS) == "구역 또는 전투 목표 진행 정지"
+
+
+def test_navigation_heartbeat_prevents_false_screen_timeout_but_keeps_progress_bound():
+    progress = Progress(0)
+    limits = {"sample_seconds": 360, "combat_seconds": 1080, "progress_seconds": 900}
+    observe(progress, 720, "heartbeat")
+    assert progress.stalled(720, limits) is None
+    observe(progress, 899, "heartbeat")
+    assert progress.stalled(899, limits) is None
+    assert progress.stalled(900, limits) == "구역 또는 전투 목표 진행 정지"
+
+
+def test_navigation_heartbeat_is_rate_limited_and_nonfatal(tmp_path, monkeypatch):
+    monkeypatch.setenv("M7A_N150_GUI_SESSION_DIR", str(tmp_path))
+    monkeypatch.setattr(du_observer, "_last_heartbeat", -15)
+    moments = iter((100, 101, 105, 116, 117))
+    monkeypatch.setattr(du_observer.time, "monotonic", lambda: next(moments))
+    monkeypatch.setattr(du_observer.time, "time", lambda: 1000)
+
+    du_observer.heartbeat()
+    du_observer.heartbeat()
+    du_observer.heartbeat()
+
+    rows = [line for line in (tmp_path / "progress.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 2
+    assert all('"event": "heartbeat"' in row for row in rows)
+    monkeypatch.setattr(du_observer, "_last_heartbeat", 0)
+    monkeypatch.setattr(du_observer.time, "monotonic", lambda: 200)
+    monkeypatch.setattr(du_observer, "emit", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError()))
+    du_observer.heartbeat()
 
 
 def test_extended_combat_and_actual_objective_advancement():
@@ -100,6 +130,19 @@ def test_git_apply_recounts_inaccurate_hunk_lengths(tmp_path):
     )
 
     runner.Harness.git_apply(patch, tmp_path, "--check")
+
+
+def test_repair_source_includes_korean_navigation_context_with_line_numbers(tmp_path):
+    path = tmp_path / "divergent_universe.py"
+    lines = [f"line_{index}" for index in range(1801)]
+    lines[500] = "def check_korean_navigation_watchdog(self):"
+    lines[900] = "def process_event_stage(self):"
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    excerpt = runner.repair_source(path, "화면 관측 중단", 0, room=[3, 13])
+
+    assert "501: def check_korean_navigation_watchdog(self):" in excerpt
+    assert "901: def process_event_stage(self):" in excerpt
 
 
 def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, monkeypatch):

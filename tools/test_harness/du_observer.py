@@ -7,6 +7,7 @@ from pathlib import Path
 
 _state = None
 _last_sample = 0
+_last_heartbeat = 0
 _frames = 0
 
 
@@ -49,3 +50,19 @@ def observe(frame, stage, image):
     objective = frame.world_event_progress() if stage else None
     emit("room", image=image, room=stage.progress if stage else None,
          station=stage.station if stage else None, objective=objective)
+
+
+def heartbeat():
+    """Keep the supervisor informed during long synchronous navigation scans."""
+    global _last_heartbeat
+    if not enabled():
+        return
+    now = time.monotonic()
+    if now - _last_heartbeat < 15:
+        return
+    _last_heartbeat = now
+    try:
+        emit("heartbeat")
+    except OSError:
+        # Telemetry must never interrupt the game task.
+        pass

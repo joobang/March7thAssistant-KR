@@ -1402,6 +1402,7 @@ class DivergentUniverse:
 
     def check_korean_navigation_watchdog(self):
         """Interrupt long synchronous navigation scans before the 15-minute limit."""
+        du_observer.heartbeat()
         stage_started_at = getattr(self, "_korean_navigation_stage_started_at", None)
         if stage_started_at is None:
             return

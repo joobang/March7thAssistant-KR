@@ -90,13 +90,22 @@ def validation_output(path):
     return length, int(percentages[-1]) if percentages else None, tests[-1] if tests else None
 
 
-def repair_source(path, reason, retry):
+def repair_source(path, reason, retry, room=None):
     lines = path.read_text(encoding="utf-8").splitlines()
     if len(lines) <= 1800:
-        return "\n".join(lines)
+        return "\n".join(f"{index + 1}: {line}" for index, line in enumerate(lines))
     message = reason.rsplit("|", 1)[-1].split("중지.", 1)[-1].strip().rstrip(".")
     terms = set(re.findall(r"[가-힣]{2,}|[a-zA-Z_]{4,}", message.casefold()))
     matches = [index for index, line in enumerate(lines) if message and message in line]
+    if path.name == "divergent_universe.py" and room:
+        anchors = (
+            "def loop(", "du_observer.observe(frame, stage, auto.screenshot)",
+            "def check_korean_navigation_watchdog(", "def recover_korean_navigation(",
+            "def process_event_stage(", "open_korean_door(frame, stage)",
+            "process_event_stage(last_progress=last_progress)", "incomplete_world_objective",
+        )
+        matches.extend(index for index, line in enumerate(lines)
+                       if any(anchor in line for anchor in anchors))
     related = sorted(((sum(term in line.casefold() for term in terms), index)
                       for index, line in enumerate(lines)), reverse=True)
     matches.extend(index for score, index in related[:16] if score >= 2)
@@ -113,7 +122,7 @@ def repair_source(path, reason, retry):
     for index in sorted(selected):
         if index != previous + 1:
             excerpts.append(f"[resumes at source line {index + 1}]")
-        excerpts.append(lines[index])
+        excerpts.append(f"{index + 1}: {lines[index]}")
         previous = index
     excerpts.append("[End of excerpts. Omitted lines are unchanged.]")
     return "\n".join(excerpts)
@@ -611,7 +620,7 @@ class Harness:
             if excerpt := read_tail(folder / name):
                 sections.append(f"--- {name} ---\n{excerpt}")
         for name in sorted(REPAIR_FILES):
-            sections.append(f"--- {name} ---\n{repair_source(self.root / name, reason, retry)}")
+            sections.append(f"--- {name} ---\n{repair_source(self.root / name, reason, retry, self.room)}")
         if feedback:
             sections.append(f"--- Previous candidate and validation feedback ---\n{feedback}")
         return "\n\n".join(sections)

@@ -1,5 +1,4 @@
 """页面按需构建：启动时只建总览，其余页面在首次访问或点开时才构造。"""
-import sys
 from unittest.mock import Mock
 
 import pytest
@@ -117,11 +116,10 @@ def test_startup_schedules_remembered_autoplot(window, monkeypatch, qtbot):
     ('full', 'main', False), ('overview', 'power', False), ('shortcut', 'daily', False),
     ('tools', 'screen_test', False), ('tools', 'character_export', False),
     ('tools', 'redemption', False), ('special', 'kitchen', False),
-    pytest.param('tools', 'mobileui_update', False,
-                 marks=pytest.mark.skipif(sys.platform != 'win32', reason='触屏模式入口仅支持 Windows')),
+    ('tools', 'screen_test', True),
     ('notify', 'notify', False),
 ])
-def test_task_launch_signal_reaches_process_with_metadata(window, monkeypatch, qtbot, tmp_path, source, task_id, rotate):
+def test_task_launch_signal_reaches_process_with_metadata(window, monkeypatch, qtbot, source, task_id, rotate):
     """走各个启动入口和真实 Qt 信号，只拦截最终的子进程启动。"""
     from module.config import cfg
     from tasks.base.tasks import start_task
@@ -131,6 +129,7 @@ def test_task_launch_signal_reaches_process_with_metadata(window, monkeypatch, q
     process_start = Mock()
     monkeypatch.setattr(controller, 'startTask', launch)
     monkeypatch.setattr(window.accountModel, 'active', lambda: rotate)
+    monkeypatch.setattr(window.accountModel, 'current', lambda: 'test-account')
     monkeypatch.setattr(QProcess, 'start', process_start)
 
     if source == 'external':
@@ -156,14 +155,9 @@ def test_task_launch_signal_reaches_process_with_metadata(window, monkeypatch, q
             from app.card.messagebox_custom import MessageBoxEditCode
             cfg.config['redemption_code'] = ['TESTCODE']
             monkeypatch.setattr(MessageBoxEditCode, 'exec', lambda _: True)
-        elif task_id == 'mobileui_update':
-            game_path = tmp_path / 'game.exe'
-            game_path.touch()
-            cfg.config.update(game_path=str(game_path), genshin_starRail_fps_unlocker_allow=True,
-                              genshin_starRail_fps_unlocker_path=str(tmp_path / 'missing-unlocker'))
         page = window.toolsInterface
         card = {'screen_test': page.screenTestCard, 'character_export': page.characterExportCard,
-                'redemption': page.redemptionCodeCard, 'mobileui_update': page.cloudTouchCard}[task_id]
+                'redemption': page.redemptionCodeCard}[task_id]
         card.button.click()
 
     startup = source in ('startup', 'external')
@@ -176,7 +170,7 @@ def test_task_launch_signal_reaches_process_with_metadata(window, monkeypatch, q
     assert ('--startup-task' in arguments) == startup
     assert ('--account' in arguments) == rotate
     if rotate:
-        assert arguments[arguments.index('--account') + 1] == 'all'
+        assert arguments[arguments.index('--account') + 1] == ('all' if startup else 'test-account')
     assert controller.current_task == task_id
     assert not any('当前后端不支持' in entry.text for entry in controller.log_entries())
 

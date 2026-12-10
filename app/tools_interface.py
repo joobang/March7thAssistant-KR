@@ -3,8 +3,9 @@ import sys
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QVBoxLayout, QWidget
-from qfluentwidgets import (BodyLabel, FluentIcon as FIF, InfoBar, InfoBarPosition, MessageBox, PushButton, ScrollArea,
+from qfluentwidgets import (BodyLabel, FluentIcon as FIF, InfoBarPosition, MessageBox, PushButton, ScrollArea,
                             TitleLabel, qconfig)
+from app.components.notice_bar import InfoBar
 
 import tasks.tool as tool
 from app.tools.adb_service import display_connection

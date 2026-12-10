@@ -13,7 +13,7 @@
 <meta name="keywords" content="三月七小助手,March7thAssistant,M7A,崩坏星穹铁道,星穹铁道,星铁,崩铁,自动化,清体力,每日实训,差分宇宙,货币战争,锄大地,模拟宇宙,AI 助手,安卓版,手机,Shizuku">
 <link rel="canonical" href="https://m7a.top/">
 <meta name="theme-color" content="#fff7fb" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0e1124" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#1d1f20" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <meta property="og:type" content="website">
@@ -34,21 +34,22 @@
   color-scheme:light dark;
   --ink:#1e2547;--text:#4a5072;--muted:#5f6688;--line:#ece5ef;--line-2:#ddd4e4;
   --bg:#fff;--bg-soft:#fff7fb;--card:#fff;--nav:rgba(255,255,255,.86);
-  --pink:#c8337a;--pink-soft:#ffe6f2;--pink-line:#f5bcd8;
+  --pink:#c93a76;--pink-soft:#ffe6f2;--pink-line:#f5bcd8;
   --blue:#1d6fd8;--blue-soft:#e6efff;
-  --btn:#c8337a;--btn-hover:#b02a6b;
+  --btn:#c93a76;--btn-hover:#b8336b;
   --stage:radial-gradient(70% 60% at 72% 26%,#ffd3e8,transparent 70%),radial-gradient(60% 55% at 26% 88%,#d4e4ff,transparent 70%),linear-gradient(160deg,#fff5fa,#f0f4ff);
   --shadow:0 1px 2px rgba(30,37,71,.05),0 12px 32px -14px rgba(30,37,71,.2);
   --shadow-lg:0 2px 6px rgba(30,37,71,.05),0 32px 64px -24px rgba(30,37,71,.32);
   --font:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC","Source Han Sans SC",system-ui,sans-serif;
   --mono:"Cascadia Mono","Cascadia Code",Consolas,"SF Mono",Menlo,monospace,var(--font);
 }
+/* 深色用接近中性的灰阶（与 Google 深色模式同一档），不带蓝调；文档页、404 页用同一组值 */
 @media (prefers-color-scheme:dark){:root{
-  --ink:#f4f2fb;--text:#c7cae0;--muted:#a3a8c6;--line:#262b4a;--line-2:#353b60;
-  --bg:#0e1124;--bg-soft:#12162f;--card:#171c39;--nav:rgba(14,17,36,.84);
+  --ink:#f1f3f4;--text:#c6cacd;--muted:#9ea3a7;--line:#34373a;--line-2:#45494d;
+  --bg:#1d1f20;--bg-soft:#222426;--card:#282a2c;--nav:rgba(29,31,32,.84);
   --pink:#ff8cc6;--pink-soft:rgba(255,140,198,.12);--pink-line:rgba(255,140,198,.35);
   --blue:#8ab8ff;--blue-soft:rgba(138,184,255,.12);
-  --stage:radial-gradient(70% 60% at 72% 26%,rgba(255,120,190,.3),transparent 70%),radial-gradient(60% 55% at 26% 88%,rgba(110,160,255,.28),transparent 70%),linear-gradient(160deg,#1c2044,#141a3a);
+  --stage:radial-gradient(70% 60% at 72% 26%,rgba(255,120,190,.3),transparent 70%),radial-gradient(60% 55% at 26% 88%,rgba(110,160,255,.28),transparent 70%),linear-gradient(160deg,#2b2e31,#232527);
   --shadow:0 1px 2px rgba(0,0,0,.3),0 12px 32px -14px rgba(0,0,0,.7);
   --shadow-lg:0 32px 64px -24px rgba(0,0,0,.8);
 }}
@@ -95,7 +96,7 @@ code,kbd{font-family:var(--mono);font-size:.9em}
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:50px;padding:0 24px;border-radius:999px;border:1px solid transparent;font-weight:700;font-size:16px;line-height:1;white-space:nowrap;transition:transform .15s,background-color .15s,border-color .15s,box-shadow .15s}
 .btn:hover{text-decoration:none;transform:translateY(-1px)}
 .btn .i{width:19px;height:19px}
-.btn-primary{background:var(--btn);color:#fff;box-shadow:0 12px 26px -12px rgba(200,51,122,.75)}
+.btn-primary{background:var(--btn);color:#fff;box-shadow:0 12px 26px -12px rgba(201,58,118,.75)}
 .btn-primary:hover{background:var(--btn-hover)}
 .btn-ghost{background:var(--card);color:var(--ink);border-color:var(--line-2)}
 .btn-ghost:hover{border-color:var(--pink-line)}
@@ -113,7 +114,7 @@ code,kbd{font-family:var(--mono);font-size:.9em}
 .pill .i{width:15px;height:15px;color:var(--muted)}
 h1{margin:22px 0 18px;font-size:clamp(2.25rem,1.35rem + 3.3vw,3.85rem);line-height:1.18;letter-spacing:-.01em}
 .hl{color:var(--pink)}
-@supports (-webkit-background-clip:text){.hl{background:linear-gradient(110deg,#ef5fa5,#c8337a 55%,#7d6be6);-webkit-background-clip:text;background-clip:text;color:transparent}}
+@supports (-webkit-background-clip:text){.hl{background:linear-gradient(110deg,#c93a76 0%,#c93a76 48%,#7d6be6);-webkit-background-clip:text;background-clip:text;color:transparent}}
 @media (prefers-color-scheme:dark){@supports (-webkit-background-clip:text){.hl{background-image:linear-gradient(110deg,#ffb0d6,#ff7ab8 50%,#a9a0ff)}}}
 .lead{max-width:33em;font-size:clamp(1.04rem,.98rem + .3vw,1.18rem)}
 .cta{display:flex;flex-wrap:wrap;gap:12px;margin:30px 0 22px}
@@ -128,7 +129,7 @@ h1{margin:22px 0 18px;font-size:clamp(2.25rem,1.35rem + 3.3vw,3.85rem);line-heig
 .chibi.ok{transition:opacity .5s}
 @keyframes float{50%{transform:translateY(-8px)}}
 .spark{position:absolute;width:24px;height:24px;color:#7eb2f7;animation:twinkle 3.2s ease-in-out infinite}
-.spark.p{color:#f58fc3}
+.spark.p{color:#c93a76}
 @keyframes twinkle{50%{transform:scale(.7) rotate(15deg);opacity:.6}}
 .run,.toast{position:absolute;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow-lg)}
 .run{left:0;bottom:6%;width:min(56%,300px);padding:14px 16px 8px;border-radius:20px;font-size:13.5px;line-height:1.5}
@@ -198,7 +199,7 @@ h2{font-size:clamp(1.75rem,1.2rem + 1.9vw,2.6rem)}
 .meter div{display:flex;justify-content:space-between;font-size:14px;color:var(--ink)}
 .meter b{font-variant-numeric:tabular-nums}
 .bar{height:10px;margin-top:10px;border-radius:999px;background:var(--pink-soft);overflow:hidden}
-.bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#f58fc3,#c8337a)}
+.bar i{display:block;height:100%;border-radius:inherit;background:linear-gradient(90deg,#c93a76,#b8336b)}
 .week{display:grid;grid-template-columns:repeat(7,1fr);gap:6px;margin-top:20px;text-align:center;font-size:12px;color:var(--muted)}
 .week span{padding:8px 0;border-radius:10px;background:var(--bg-soft);border:1px solid var(--line)}
 .week .on{background:var(--btn);border-color:transparent;color:#fff;font-weight:700}
@@ -208,11 +209,11 @@ h2{font-size:clamp(1.75rem,1.2rem + 1.9vw,2.6rem)}
 /* 界面与流程 */
 .flow{background:var(--bg-soft);border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 .flow .wrap{display:grid;gap:48px;align-items:center}
-.shot{position:relative;padding:0 9% 13% 0}
+.shot{position:relative;padding:0 9% 23% 0}
 /* 截图自带 Windows 11 窗口圆角（透明像素），阴影用 drop-shadow 才能贴合圆角 */
 .shot img{width:100%;height:auto}
 .shot>picture img{filter:drop-shadow(0 2px 4px rgba(30,37,71,.08)) drop-shadow(0 28px 40px rgba(30,37,71,.22))}
-.shot .phone{position:absolute;right:0;bottom:0;width:26%;transform:rotate(5deg)}
+.shot .phone{position:absolute;right:0;bottom:0;width:22%;transform:rotate(5deg)}
 .shot .phone img{filter:drop-shadow(0 22px 30px rgba(30,37,71,.35))}
 .steps{display:grid;gap:26px;margin-top:32px;counter-reset:s}
 .steps li{display:grid;grid-template-columns:44px 1fr;gap:16px}
@@ -234,9 +235,9 @@ h2{font-size:clamp(1.75rem,1.2rem + 1.9vw,2.6rem)}
 .droid .cta{margin:28px 0 0}
 .droid-art{position:relative;width:100%;max-width:420px;margin:0 auto;padding:86px 0 0 44px}
 .droid-art::before{content:"";position:absolute;inset:24% -20px 4% 6%;border-radius:40px;background:var(--stage);border:1px solid var(--line)}
-.ph{--p-bg:#fff8fa;--p-card:#fff;--p-ink:#221a1e;--p-mut:#5a474f;--p-line:#efd9e0;--p-pri:#c2397b;--p-pc:#ffd9e7;--p-opc:#3e0424;--p-okc:#d5f3e0;--p-onok:#0b3a22;--p-hero:linear-gradient(135deg,#ffe0eb,#e2edff);--p-pill:rgba(255,255,255,.72);--p-track:rgba(194,57,123,.25);--p-off:rgba(34,26,30,.12);--p-nav:#fff1f5;--p-stop:#382e32;--p-onstop:#ffecf1;
+.ph{--p-bg:#fff8fa;--p-card:#fff;--p-ink:#221a1e;--p-mut:#5a474f;--p-line:#efd9e0;--p-pri:#c93a76;--p-pc:#ffd9e7;--p-opc:#3e0424;--p-okc:#d5f3e0;--p-onok:#0b3a22;--p-hero:linear-gradient(135deg,#ffe0eb,#e2edff);--p-pill:rgba(255,255,255,.72);--p-track:rgba(201,58,118,.25);--p-off:rgba(34,26,30,.12);--p-nav:#fff1f5;--p-stop:#382e32;--p-onstop:#ffecf1;
   position:relative;width:min(100%,300px);margin-left:auto;padding:9px;border-radius:46px;background:#1e2547;box-shadow:var(--shadow-lg)}
-@media (prefers-color-scheme:dark){.ph{--p-bg:#17131a;--p-card:#211b24;--p-ink:#f0dfe5;--p-mut:#d3bfc8;--p-line:#3e333a;--p-pri:#ffb0ce;--p-pc:#7b2850;--p-opc:#ffd9e7;--p-okc:#12492d;--p-onok:#c5f2d6;--p-hero:linear-gradient(135deg,#4b2139,#1f2f52);--p-pill:rgba(33,27,36,.72);--p-track:rgba(255,176,206,.25);--p-off:rgba(240,223,229,.12);--p-nav:#1e1921;--p-stop:#f0dfe5;--p-onstop:#382e32;background:#2b3157;box-shadow:0 0 0 1px rgba(255,255,255,.1),var(--shadow-lg)}}
+@media (prefers-color-scheme:dark){.ph{--p-bg:#17131a;--p-card:#211b24;--p-ink:#f0dfe5;--p-mut:#d3bfc8;--p-line:#3e333a;--p-pri:#ffb0ce;--p-pc:#7b2850;--p-opc:#ffd9e7;--p-okc:#12492d;--p-onok:#c5f2d6;--p-hero:linear-gradient(135deg,#4b2139,#1f2f52);--p-pill:rgba(33,27,36,.72);--p-track:rgba(255,176,206,.25);--p-off:rgba(240,223,229,.12);--p-nav:#1e1921;--p-stop:#f0dfe5;--p-onstop:#382e32;background:#3a3d41;box-shadow:0 0 0 1px rgba(255,255,255,.1),var(--shadow-lg)}}
 .ph-scr{position:relative;display:flex;flex-direction:column;gap:9px;padding:32px 11px 0;border-radius:37px;background:var(--p-bg);color:var(--p-ink);font-size:11.5px;line-height:1.45;overflow:hidden}
 .ph-scr::before{content:"";position:absolute;top:11px;left:50%;width:10px;height:10px;margin-left:-5px;border-radius:50%;background:#0b0f22}
 .ph-app{display:flex;align-items:center;gap:8px;padding:0 3px;font-size:14px;font-weight:800}
@@ -355,7 +356,7 @@ html:not(.js) .tablist{display:none}
 .dl-meta b{color:var(--ink)}
 .chans{display:grid;gap:20px}
 .chan{display:flex;flex-direction:column;padding:30px;border-radius:26px;background:var(--card);border:1px solid var(--line);box-shadow:var(--shadow)}
-.chan.rec{border:2px solid transparent;background:linear-gradient(var(--card),var(--card)) padding-box,linear-gradient(135deg,#f590c5,#9ec0f8) border-box}
+.chan.rec{border:2px solid transparent;background:linear-gradient(var(--card),var(--card)) padding-box,linear-gradient(135deg,#c93a76,#9ec0f8) border-box}
 .chan-hd{display:flex;align-items:center;gap:14px}
 .chan-hd h3{font-size:21px}
 .chan-hd p{font-size:14px;color:var(--muted)}
@@ -609,7 +610,7 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
       <article class="card">
         <span class="ic"><svg class="i"><use href="#i-clock"/></svg></span>
         <h3>定时开工，做完收工</h3>
-        <p>任务刷新或体力回满时自动启动，也能开机自启；完成后可以声音提醒、关闭游戏或者关机。</p>
+        <p>任务刷新或体力回满时自动启动，也能开机自启，本地客户端的多个账号还能按顺序轮流。完成后可以声音提醒、关闭游戏或者关机。</p>
       </article>
       <article class="card">
         <span class="ic"><svg class="i"><use href="#i-bell"/></svg></span>
@@ -629,7 +630,7 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
       <article class="card">
         <span class="ic"><svg class="i"><use href="#i-tool"/></svg></span>
         <h3>实用工具箱</h3>
-        <p>抽卡记录导出（UIGF / SRGF）、自动对话、解锁帧率、触屏模式，以及多账号切换。</p>
+        <p>抽卡记录导出（UIGF / SRGF）、自动对话、解锁帧率和触屏模式。</p>
       </article>
     </div>
   </div>
@@ -639,14 +640,18 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
   <div class="wrap">
     <figure class="shot">
       <picture>
+        <source type="image/avif" media="(prefers-color-scheme: dark)" srcset="/website/img/app-home-dark-800.avif 800w, /website/img/app-home-dark-1200.avif 1200w" sizes="(min-width: 1160px) 560px, (min-width: 960px) 48vw, 88vw">
+        <source type="image/webp" media="(prefers-color-scheme: dark)" srcset="/website/img/app-home-dark-800.webp 800w, /website/img/app-home-dark-1200.webp 1200w" sizes="(min-width: 1160px) 560px, (min-width: 960px) 48vw, 88vw">
         <source type="image/avif" srcset="/website/img/app-home-800.avif 800w, /website/img/app-home-1200.avif 1200w" sizes="(min-width: 1160px) 560px, (min-width: 960px) 48vw, 88vw">
         <source type="image/webp" srcset="/website/img/app-home-800.webp 800w, /website/img/app-home-1200.webp 1200w" sizes="(min-width: 1160px) 560px, (min-width: 960px) 48vw, 88vw">
-        <img src="/website/img/app-home-800.webp" width="1920" height="1280" alt="三月七小助手的图形界面：首页列出完整运行、日常、货币战争、差分宇宙、锄大地、逐光捡金等任务" loading="lazy" decoding="async">
+        <img src="/website/img/app-home-800.webp" width="1320" height="758" alt="三月七小助手的总览页：开拓力、每日实训、本周周常和下次定时运行一目了然，下方列出完整运行将执行的任务" loading="lazy" decoding="async">
       </picture>
       <picture class="phone">
-        <source type="image/avif" srcset="/website/img/app-phone-360.avif 360w, /website/img/app-phone-480.avif 480w" sizes="(min-width: 960px) 160px, 24vw">
-        <source type="image/webp" srcset="/website/img/app-phone-360.webp 360w, /website/img/app-phone-480.webp 480w" sizes="(min-width: 960px) 160px, 24vw">
-        <img src="/website/img/app-phone-360.webp" width="860" height="1714" alt="手机 QQ 收到的推送：每日实训已完成、货币战争奖励已领取、开拓力剩余 37/240" loading="lazy" decoding="async">
+        <source type="image/avif" media="(prefers-color-scheme: dark)" srcset="/website/img/app-phone-dark-360.avif 360w, /website/img/app-phone-dark-480.avif 480w" sizes="(min-width: 960px) 130px, 20vw">
+        <source type="image/webp" media="(prefers-color-scheme: dark)" srcset="/website/img/app-phone-dark-360.webp 360w, /website/img/app-phone-dark-480.webp 480w" sizes="(min-width: 960px) 130px, 20vw">
+        <source type="image/avif" srcset="/website/img/app-phone-360.avif 360w, /website/img/app-phone-480.avif 480w" sizes="(min-width: 960px) 130px, 20vw">
+        <source type="image/webp" srcset="/website/img/app-phone-360.webp 360w, /website/img/app-phone-480.webp 480w" sizes="(min-width: 960px) 130px, 20vw">
+        <img src="/website/img/app-phone-360.webp" width="962" height="1985" alt="手机 QQ 收到的推送：每日实训已完成、货币战争奖励已领取、开拓力剩余 37/300" loading="lazy" decoding="async">
       </picture>
     </figure>
     <div>
@@ -675,10 +680,11 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
         <li><span class="ic b"><svg class="i"><use href="#i-shield"/></svg></span><div><strong>不需要 Root</strong>借助 Shizuku 授权，App 内置安装包和一步步的权限引导；已经 Root 的手机也能直接用。</div></li>
         <li><span class="ic"><svg class="i"><use href="#i-wifi"/></svg></span><div><strong>Android 11 起不用电脑</strong>用系统自带的「无线调试」在手机上完成授权；Android 10 需要用数据线连一次电脑。</div></li>
       </ul>
-      <p class="req"><svg class="i"><use href="#i-info"/></svg><span>需要 Android 10 及以上的 64 位手机，并安装国服《崩坏：星穹铁道》官服。目前支持日常、每日实训和清体力，货币战争、差分宇宙等其他任务请使用电脑版。</span></p>
+      <p class="req"><svg class="i"><use href="#i-info"/></svg><span>需要 Android 10 及以上的 64 位手机，支持《崩坏：星穹铁道》官服、B 服、国际服和云·星穹铁道（游戏语言需为简体中文）。目前支持日常、每日实训和清体力，货币战争、差分宇宙等其他任务请使用电脑版。</span></p>
       <div class="cta">
         <a class="btn btn-primary" href="#download" data-tab="t-and"><svg class="i"><use href="#i-down"/></svg>下载安卓版</a>
         <a class="btn btn-ghost" href="/docs/#/assets/docs/Android"><svg class="i"><use href="#i-book"/></svg>安卓版教程</a>
+        <a class="btn btn-ghost" href="/docs/#/assets/docs/Shizuku"><svg class="i"><use href="#i-shield"/></svg>Shizuku 激活教程</a>
       </div>
     </div>
 
@@ -739,13 +745,14 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
 <pre><code>.\m7a.exe --status                    <i># 安装、配置与运行状态（JSON）</i>
 .\m7a.exe --list --json               <i># 全部任务</i>
 .\m7a.exe daily --after-finish None   <i># 运行每日实训</i>
+.\m7a.exe main --account all          <i># 多个账号轮流完整运行</i>
 .\m7a.exe --follow latest             <i># 查看最近一次运行</i></code></pre>
         </div>
       </div>
 
       <ul class="caps">
         <li><svg class="i"><use href="#i-box"/></svg><div><strong>安装与更新</strong>下载官方版本并校验 SHA-256，已有安装会直接复用</div></li>
-        <li><svg class="i"><use href="#i-term"/></svg><div><strong>运行任务</strong>完整运行、每日实训、清体力、差分宇宙……实时回传输出</div></li>
+        <li><svg class="i"><use href="#i-term"/></svg><div><strong>运行任务</strong>完整运行、每日实训、清体力……可以指定账号或多账号轮流，实时回传输出</div></li>
         <li><svg class="i"><use href="#i-gear"/></svg><div><strong>修改设置</strong>按配置说明改体力计划、定时任务与消息推送</div></li>
         <li><svg class="i"><use href="#i-info"/></svg><div><strong>排查问题</strong>读取运行记录、日志与失败截图，对照常见问题处理</div></li>
       </ul>
@@ -913,7 +920,7 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
       <div class="card"><span class="n">3</span><h3>开始</h3><p>在「任务」页选好要做的事，回到首页点「开始日常」，剩下的交给三月七。</p></div>
     </div>
     <div class="env">
-      <span>需要 <strong>Android 10 及以上</strong>的 64 位手机，并安装<strong>国服《崩坏：星穹铁道》官服</strong>、手动登录过一次。运行时请保持手机解锁，不要按电源键。</span>
+      <span>需要 <strong>Android 10 及以上</strong>的 64 位手机，并安装<strong>《崩坏：星穹铁道》（官服、B 服、国际服或云·星穹铁道）</strong>、将游戏语言设为简体中文并手动登录过一次。运行时请保持手机解锁，不要按电源键。</span>
       <a class="more" href="/docs/#/assets/docs/Android">安卓版使用教程<svg class="i"><use href="#i-arrow"/></svg></a>
     </div>
     <div class="env" style="margin-top:8px">
@@ -945,7 +952,7 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
       </details>
       <details>
         <summary>手机上能用吗？安卓版和电脑版有什么不同？</summary>
-        <div><p>安卓手机可以直接安装安卓版（Android 10 及以上的 64 位手机），游戏在后台虚拟屏里运行，运行期间手机可以照常使用。目前支持日常、每日实训和清体力，游戏需要是国服官服。</p><p>货币战争、差分宇宙、锄大地、逐光捡金等任务，以及定时启动和消息推送，暂时只有电脑版支持。iPhone 暂不支持。</p></div>
+        <div><p>安卓手机可以直接安装安卓版（Android 10 及以上的 64 位手机），游戏在后台虚拟屏里运行，运行期间手机可以照常使用。目前支持日常、每日实训和清体力，支持官服、B 服、国际服和云·星穹铁道（游戏语言需为简体中文）。</p><p>货币战争、差分宇宙、锄大地、逐光捡金等任务，以及定时启动和消息推送，暂时只有电脑版支持。iPhone 暂不支持。</p></div>
       </details>
       <details>
         <summary>安卓版需要 Root 或者电脑吗？</summary>
@@ -953,7 +960,7 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
       </details>
       <details>
         <summary>运行的时候还能用电脑吗？</summary>
-        <div><p>可以。本地游戏默认使用前台模式，运行期间请不要动电脑；在「设置 → 杂项 → 本地操作模式」切换为后台后，游戏窗口留在其他窗口后面也能运行（点击时会短暂借用鼠标，游戏窗口不能最小化）。也可以开启云·星穹铁道的无窗口模式（锄大地、模拟宇宙除外），或者使用远程本地多用户桌面。详见 <a href="/docs/#/assets/docs/Background">后台运行</a>。</p></div>
+        <div><p>可以。本地游戏默认使用前台模式，运行期间请不要动电脑；在「设置 → 运行方式 → 本地操作模式」切换为后台后，游戏窗口留在其他窗口后面也能运行（点击时会短暂借用鼠标，游戏窗口不能最小化）。Windows 专业版、企业版还可以使用<a href="/docs/#/assets/docs/DesktopTwin">桌面分身</a>（实验性），让游戏和小助手在独立的 Windows 桌面里运行，完全不占用键鼠。也可以开启云·星穹铁道的无窗口模式（锄大地、模拟宇宙除外），或者使用远程本地多用户桌面。详见 <a href="/docs/#/assets/docs/Background">后台运行</a>。</p></div>
       </details>
       <details>
         <summary>以后怎么更新？</summary>
@@ -1004,7 +1011,7 @@ html:not(.js) .dl-panel+.dl-panel{margin-top:64px}
         <p>日常交给三月七，开拓留给你。免费开源的《崩坏：星穹铁道》自动化助手。</p>
       </div>
       <div><h4>产品</h4><ul><li><a href="#download">下载</a></li><li><a href="#android">安卓版</a></li><li><a href="/docs/#/assets/docs/Changelog">更新日志</a></li><li><a href="/docs/#/assets/docs/TasksTable">每日实训支持表</a></li><li><a href="https://github.com/moesnow/March7thAssistant/releases" target="_blank" rel="noopener">历史版本</a></li></ul></div>
-      <div><h4>文档</h4><ul><li><a href="/docs/#/assets/docs/Tutorial">使用教程</a></li><li><a href="/docs/#/assets/docs/Android">安卓版教程</a></li><li><a href="/docs/#/assets/docs/FAQ">常见问题</a></li><li><a href="/docs/#/assets/docs/Workflow">流程编排</a></li><li><a href="/docs/#/assets/docs/Background">后台运行</a></li></ul></div>
+      <div><h4>文档</h4><ul><li><a href="/docs/#/assets/docs/Tutorial">使用教程</a></li><li><a href="/docs/#/assets/docs/Reference">功能与设置详解</a></li><li><a href="/docs/#/assets/docs/Android">安卓版教程</a></li><li><a href="/docs/#/assets/docs/FAQ">常见问题</a></li><li><a href="/docs/#/assets/docs/Workflow">流程编排</a></li><li><a href="/docs/#/assets/docs/Background">后台运行</a></li></ul></div>
       <div><h4>AI 助手</h4><ul><li><a href="/docs/#/assets/docs/Agent">使用说明</a></li><li><a href="/assets/agent/skills/march7th-assistant/SKILL.md">SKILL.md</a></li><li><a href="https://github.com/moesnow/March7thAssistant/tree/main/assets/agent/skills/march7th-assistant" target="_blank" rel="noopener">Skill 源文件</a></li></ul></div>
       <div><h4>Language</h4><ul><li><a href="/docs/#/README_TW">繁體中文</a></li><li><a href="/docs/#/README_EN">English</a></li><li><a href="/docs/#/README_JA">日本語</a></li><li><a href="/docs/#/README_KR">한국어</a></li></ul></div>
     </div>

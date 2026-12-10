@@ -1,10 +1,10 @@
 """总览页的配色、时间文字和几个小工具。颜色取自 app.common.design_tokens。"""
 import sys
 
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QLinearGradient
 from qfluentwidgets import FluentIcon, isDarkTheme
 
-from app.common.design_tokens import DARK, LIGHT
+from app.common.design_tokens import DARK, EVERNIGHT_HOVER, EVERNIGHT_LAVENDER, EVERNIGHT_PRESSED, EVERNIGHT_RED, LIGHT
 from app.common.icon import UiIcon
 from module.localization import tr
 from module.overview.labels import format_duration
@@ -12,7 +12,7 @@ from module.overview.labels import format_duration
 GREETING_TONES = {"ready": "success", "running": "accent", "completed": "success", "failed": "error",
                   "setup": "warning", "stopped": "neutral"}
 PLAN_TONES = {"pending": "accent", "running": "accent", "claim_only": "accent",
-              "done_day": "success", "done_week": "success", "done_month": "success"}
+              "done_day": "success", "done_week": "success", "done_month": "success", "done_repeat": "success"}
 RESULT_TONES = {"success": "success", "failed": "error", "partial": "error", "aborted": "error",
                 "interrupted": "warning", "blocked": "warning", "running": "accent"}
 CHECK_TONES = {"error": "error", "warning": "warning", "info": "info"}
@@ -33,14 +33,21 @@ def css(color):
     return f"rgba({color.red()}, {color.green()}, {color.blue()}, {color.alphaF():.3f})"
 
 
-def accent(evernight=False):
-    """链接和强调文字的颜色。浅色下用深粉，白底上的对比度才够。"""
-    colors = palette()
-    return QColor(colors.evernight_accent if evernight else colors.deep_pink)
+def accent(evernight=False, *, colors=None):
+    """链接、胶囊文字和细线条强调色。浅色下比实心按钮再压深一档，避免细笔画抗锯齿发浅。"""
+    colors = colors or palette()
+    return QColor(colors.evernight_accent if evernight else colors.accent_ink)
+
+
+def accent_tone(*, dark, evernight=False):
+    """强调色胶囊和角标共用的 (底色, 前景色)。"""
+    foreground = accent(evernight, colors=DARK if dark else LIGHT)
+    background = LIGHT.brand_pink if not dark and not evernight else foreground
+    return with_alpha(background, 0.18 if dark else 0.14), foreground
 
 
 def brand(evernight=False):
-    """进度条、插画等非文字元素用的品牌色。"""
+    """实心进度条、选中条、图标底块等图形元素用的品牌主色。"""
     colors = palette()
     return QColor(colors.evernight_accent if evernight else colors.brand_pink)
 
@@ -62,16 +69,32 @@ def track_color():
 def tone(kind, evernight=False):
     """胶囊和提示块的 (底色, 前景色)。kind 取 success、accent、warning、error、info、neutral。"""
     dark = isDarkTheme()
-    colors = palette()
     if kind == "accent":
-        color = accent(evernight)
-        return with_alpha(color, 0.18 if dark else 0.10), color
+        return accent_tone(dark=dark, evernight=evernight)
+    colors = palette()
     named = {"success": (colors.success, "#dff6dd"), "warning": (colors.warning, "#fff4ce"),
              "error": (colors.error, "#fde7e9"), "info": (colors.info, "#e5f1fb")}
     if kind in named:
         color, light_background = named[kind]
         return (with_alpha(color, 0.16) if dark else QColor(light_background)), QColor(color)
     return (QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 12)), text_color(secondary=True)
+
+
+def hint_gradient(rect, evernight):
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    alpha = 0.16 if (evernight or isDarkTheme()) else 0.11
+    gradient.setColorAt(0, with_alpha(brand(evernight), alpha))
+    end = QColor(EVERNIGHT_LAVENDER if evernight else palette().sky_blue)
+    end.setAlpha(34 if isDarkTheme() else 40)
+    gradient.setColorAt(1, end)
+    return gradient
+
+
+def notice_colors(kind, evernight, rect):
+    background, foreground = tone(kind, evernight)
+    if evernight and kind == "info":
+        return hint_gradient(rect, evernight), accent(evernight)
+    return background, foreground
 
 
 def resolve_icon(name, default=FluentIcon.APPLICATION):
@@ -123,8 +146,8 @@ def _button_qss(selector, background, hover, pressed, foreground, pressed_foregr
 def primary_button_qss(evernight=False):
     """实心主按钮：浅色深粉配白字，深色亮粉配深色字。返回 (浅色, 深色) 两份 QSS。"""
     if evernight:
-        return (_button_qss("PrimaryPushButton", "#ba3032", "#a92b2d", "#962628", "#ffffff", "#f3d6d6"),
-                _button_qss("PrimaryPushButton", "#ec8087", "#f0959b", "#df7078", "#1b1b1b", "#3a2224"))
+        style = _button_qss("PrimaryPushButton", EVERNIGHT_RED, EVERNIGHT_HOVER, EVERNIGHT_PRESSED, "#1b1b1b", "#3a2224")
+        return style, style
     return (_button_qss("PrimaryPushButton", "#c93a76", "#b8336b", "#a42d5f", "#ffffff", "#f6d9e6"),
             _button_qss("PrimaryPushButton", "#f5a3c7", "#f7b4d2", "#e894b9", "#1b1b1b", "#3a2430"))
 
@@ -138,5 +161,6 @@ def tinted_button_qss(evernight=False):
                 f"PushButton:hover {{ background-color: rgba({r}, {g}, {b}, 0.18); }}"
                 f"PushButton:pressed {{ background-color: rgba({r}, {g}, {b}, 0.24); }}")
     if evernight:
-        return build((186, 48, 50), "#ba3032"), build((224, 101, 109), "#e0656d")
-    return build((201, 58, 118), "#c93a76"), build((245, 163, 199), "#f5a3c7")
+        style = build(QColor(EVERNIGHT_RED).getRgb()[:3], EVERNIGHT_RED)
+        return style, style
+    return build((201, 58, 118), "#9e2459"), build((245, 163, 199), "#f5a3c7")

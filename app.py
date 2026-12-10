@@ -1,11 +1,12 @@
 import os
 import sys
+from utils.paths import init_process_paths
 # 将当前工作目录设置为程序所在的目录，确保无论从哪里执行，其工作目录都正确设置为程序本身的位置，避免路径错误。
-os.chdir(os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)else os.path.dirname(os.path.abspath(__file__)))
+init_process_paths(__file__)
 
 import ctypes
 import argparse
-from utils.console import ensure_utf8_output
+from utils.console import connect_launcher_console, ensure_utf8_output
 from utils.dpi import configure_dpi_awareness
 from utils.tasks import AVAILABLE_TASKS
 
@@ -14,17 +15,20 @@ ensure_utf8_output()
 configure_dpi_awareness()
 
 
-def hide_console():
-    """隐藏控制台窗口（仅 Windows）"""
-    if sys.platform == 'win32':
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE = 0
+class LauncherArgumentParser(argparse.ArgumentParser):
+    # argparse 会在 parse_args 返回前直接输出帮助或参数错误。
+    def print_help(self, file=None):
+        connect_launcher_console()
+        super().print_help(file)
+
+    def error(self, message):
+        connect_launcher_console()
+        super().error(message)
 
 
 def parse_args():
     """解析命令行参数"""
-    parser = argparse.ArgumentParser(
+    parser = LauncherArgumentParser(
         prog='March7th Launcher',
         description='三月七小助手 - 崩坏：星穹铁道自动化工具',
         epilog='更多信息请访问: https://m7a.top',
@@ -61,7 +65,7 @@ def parse_args():
     optional.add_argument(
         "-S", "--no-silent",
         action="store_true",
-        help="不隐藏控制台窗口，显示命令行输出（仅 Windows）"
+        help="在终端显示启动日志和错误（仅 Windows）"
     )
     optional.add_argument(
         "--start-minimized-to-tray",
@@ -78,6 +82,8 @@ def parse_args():
     optional.add_argument("--data-dir", help="指定数据文件夹（直接使用，不迁移）")
     optional.add_argument("--data-session", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.no_silent or args.list:
+        connect_launcher_console(create=args.no_silent)
     if args.desktop_twin_session and (sys.platform != "win32" or args.task or args.autostart):
         parser.error("桌面分身入口只用于打开分身内的小助手界面")
 
@@ -116,11 +122,13 @@ _desktop_twin_context = None
 os.environ.pop("MARCH7TH_DESKTOP_TWIN", None)
 if args.desktop_twin_session:
     from utils.desktop_twin import SESSION_ENV, SessionContext
+    from utils.desktop_twin_diagnostics import record_startup_error
 
     try:
         _desktop_twin_context = SessionContext.from_args(args.desktop_twin_session)
         _desktop_twin_context.check()
     except Exception as error:
+        record_startup_error(args, "校验分身启动会话", error)
         print(f"桌面分身校验失败：{error}", flush=True)
         sys.exit(1)
     os.environ[SESSION_ENV] = " ".join(_desktop_twin_context.as_args())
@@ -132,14 +140,17 @@ if args.autostart and sys.platform == "win32":
     if connection_reserved():
         sys.exit(0)
 
-# 如果不需要命令行输出，隐藏控制台窗口
-if not args.no_silent:
-    hide_console()
+# 源码通过 python.exe 启动时沿用原有的隐藏行为；打包版默认没有控制台。
+if sys.platform == 'win32' and not getattr(sys, 'frozen', False) and not args.no_silent:
+    hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+    if hwnd:
+        ctypes.windll.user32.ShowWindow(hwnd, 0)
 
 if sys.platform == 'win32':
     from utils.admin import is_user_admin, run_as_admin
     if not is_user_admin():
         if _desktop_twin_context:
+            record_startup_error(args, "分身启动缺少管理员权限")
             print("桌面分身中的小助手需要管理员权限", flush=True)
             sys.exit(1)
         try:
@@ -389,17 +400,24 @@ if __name__ == "__main__":
         _pending_messages.clear()
 
     if _desktop_twin_context:
+        from utils.desktop_twin_diagnostics import record_error
+
         # 宿主通过此端点判断分身界面已经初始化完成。
         _server = start_local_server(_key)
         if _server is None:
+            record_error("分身中的小助手无法启动本地通信服务")
             w.quitApp()
             sys.exit(1)
+        from app.common.desktop_twin_log import TwinLogPublisher, log_server_key
+        _log_publisher = TwinLogPublisher(
+            log_server_key(_desktop_twin_context.session, _desktop_twin_context.host_pid), w.runController)
         _session_timer = QTimer(w, interval=1000)
 
         def check_desktop_twin_host():
             try:
                 info = _desktop_twin_context.check(require_active=False)
-            except Exception:
+            except Exception as error:
+                record_error("分身中的小助手校验宿主和会话", error)
                 _session_timer.stop()
                 w.quitApp()
             else:

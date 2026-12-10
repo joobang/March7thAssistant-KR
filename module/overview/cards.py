@@ -1,6 +1,8 @@
 from pathlib import Path
 
-from module.localization import get_current_language, tr
+from module.connection_values import build_target_supported
+from module.instance_limits import ECHO
+from module.localization import get_current_language, get_raw_instance_names, tr
 from module.settings_registry import SETTINGS
 from module.task_catalog import step_page
 from utils.tasks import TASK_NAMES
@@ -12,6 +14,7 @@ from .types import Check, PlanItem, ScheduledRun, WeeklyItem
 STATUS_TEXT = {
     "pending": "将执行", "running": "进行中", "done_day": "今日已完成", "done_week": "本周已完成",
     "done_month": "本月已完成", "disabled": "未开启", "not_due": "未到执行日",
+    "done_repeat": "今日已完成", "suspended": "已停用",
     "unsupported": "当前环境不支持", "claim_only": "仅检查奖励", "zero_count": "计划次数为零",
 }
 SUMMARY_TEXT = {
@@ -28,11 +31,15 @@ OPTIONS = {
                  "activity_journey_highlights_notification_enable": "活动热点通知"},
     "reward": {"reward_dispatch_enable": "委托", "reward_mail_enable": "邮件", "reward_assist_enable": "支援礼盒",
                "reward_srpass_enable": "无名勋礼", "reward_message_enable": "短信", "reward_achievement_enable": "成就"},
-    "daily": {"daily_material_enable": "合成材料", "daily_memory_one_enable": "回忆一", "daily_himeko_try_enable": "试用姬子"},
+    "daily": {"daily_material_enable": "合成材料", "daily_memory_one_enable": "回忆一"},
 }
 
 
 def summary(key, cfg, touch=False):
+    if key == "wrap_up":
+        names = {"daily": tr("每日实训"), "srpass": tr("无名勋礼")}
+        parts = plan.wrap_up_claims(cfg) or plan.wrap_up_parts(plan.unit_order(cfg))
+        return " · ".join(names[part] for part in parts)
     if key in OPTIONS:
         selected = [tr(label) for switch, label in OPTIONS[key].items() if cfg.get_value(switch, False)]
         if selected:
@@ -42,15 +49,25 @@ def summary(key, cfg, touch=False):
     if key == "power":
         if cfg.power_plan:
             return tr("体力计划 · {count} 项").format(count=len(cfg.power_plan))
-        if cfg.build_target_enable and not touch:
+        if cfg.build_target_enable and build_target_supported(cfg, touch=touch):
             return tr("培养目标")
         name = cfg.instance_names.get(cfg.instance_type, "")
         return tr(name) if name else tr(cfg.instance_type)
-    if key in ("echo", "relic_cleanup"):
-        day = cfg.echo_of_war_start_day_of_week if key == "echo" else cfg.weekly_relic_cleanup_day_of_week
-        return tr("周{day}起执行").format(day=day)
-    if key == "currencywars":
-        return tr("速通模式") if cfg.currencywars_fast_mode else tr("每周积分奖励")
+    if key == "echo":
+        # 开了培养目标时按培养目标选，所选副本只是后备。
+        when = tr("周{day}起执行").format(day=cfg.echo_of_war_start_day_of_week)
+        if cfg.build_target_enable and build_target_supported(cfg, touch=touch):
+            return f"{tr('培养目标')} · {when}"
+        name = (cfg.instance_names or {}).get(ECHO)
+        chosen = name != "无" and name in get_raw_instance_names().get(ECHO, {})
+        return f"{tr(name) if chosen else tr('未选择')} · {when}"
+    if key == "relic_cleanup":
+        return tr("周{day}起执行").format(day=cfg.weekly_relic_cleanup_day_of_week)
+    if key == "weekly_currencywars":
+        # 显示模式和职级难度，三种快捷配置正好在这两项上各不相同。
+        from module.search.setting_text import CHOICES
+        texts = (CHOICES[name].get(getattr(cfg, name)) for name in ("currencywars_type", "currencywars_rank_difficulty"))
+        return " · ".join(tr(text) for text in texts if text)
     if key == "weekly_divergent":
         return tr("难度 {level} · 周积分").format(level=cfg.weekly_divergent_level)
     if key in ("divergent_count", "universe"):
@@ -60,7 +77,7 @@ def summary(key, cfg, touch=False):
     return tr("挑战第 {level} 层").format(level="–".join(map(str, levels)) if isinstance(levels, (tuple, list)) else levels)
 
 
-def preview(config, now, *, touch=False, backend="local", current_step=None):
+def preview(config, now, *, touch=False, backend="local", current_step=None, completed_steps=()):
     rows = []
     for key in plan.plan_order(config, touch):
         step = plan.STEPS[key]
@@ -69,6 +86,8 @@ def preview(config, now, *, touch=False, backend="local", current_step=None):
             state = plan.detail_state(key, config, now=now, backend=backend, headless=lambda: config.browser_headless_enable)
         if key == current_step:
             state = "running"
+        elif state == "pending" and key in completed_steps and plan.rechecks_each_run(key):
+            state = "done_repeat"
         detail = summary(key, config, touch)
         if get_current_language() in ("zh_CN", "zh_TW") and len(detail) > 16:
             detail = detail[:15] + "…"

@@ -1,10 +1,12 @@
-"""总览页的小控件：胶囊、文字链接、进度条、图标底块、可省略的文字和运行阶段条。"""
+"""总览页的小控件：胶囊、胶囊按钮、文字链接、进度条、图标底块、可省略的文字和运行阶段条。"""
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QLabel, QPushButton, QSizePolicy, QWidget
-from qfluentwidgets import BodyLabel, TitleLabel, getFont, isDarkTheme, setFont
+from qfluentwidgets import BodyLabel, InfoBadge, TitleLabel, getFont, isDarkTheme, setCustomStyleSheet, setFont
 
-from .style import accent, bar_success, css, text_color, tone, track_color, with_alpha
+from app.common.icon import paint_tinted_icon
+from module.localization import tr
+from .style import accent, accent_tone, bar_success, brand, css, text_color, tone, track_color, with_alpha
 
 PHASES = ("prepare", "launch", "execute", "finish")
 
@@ -34,9 +36,11 @@ class Pill(QWidget):
     def _padding(self):
         return 10 if self.height() <= 22 else 12
 
+    def widthForText(self, text):
+        return QFontMetrics(self._font).horizontalAdvance(text) + self._padding() * 2 + (12 if self._dot else 0)
+
     def sizeHint(self):
-        width = QFontMetrics(self._font).horizontalAdvance(self._text) + self._padding() * 2 + (12 if self._dot else 0)
-        return QSize(width, self.height())
+        return QSize(self.widthForText(self._text), self.height())
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -45,10 +49,12 @@ class Pill(QWidget):
         if self._surface is not None:
             background = self._surface
         rect = QRectF(self.rect())
+        inset = self._padding() + (rect.width() - self.sizeHint().width()) / 2
         painter.setPen(Qt.PenStyle.NoPen)
+        radius = rect.height() / 2
         painter.setBrush(background)
-        painter.drawRoundedRect(rect, rect.height() / 2, rect.height() / 2)
-        x = self._padding()
+        painter.drawRoundedRect(rect, radius, radius)
+        x = inset
         if self._dot:
             painter.setBrush(foreground)
             painter.drawEllipse(QPointF(x + 3, rect.center().y()), 3.2, 3.2)
@@ -57,6 +63,34 @@ class Pill(QWidget):
         painter.setFont(self._font)
         painter.drawText(QRectF(x, 0, rect.width() - x, rect.height()),
                          Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, self._text)
+
+
+class TaskStatusPill(Pill):
+    """总览清单和任务页共用的状态标签，重复执行角标位于标签右上角。"""
+
+    def __init__(self, parent, *, dot=False):
+        super().__init__(parent, dot=dot)
+        self.repeatBadge = None
+
+    def setStatus(self, text, kind, *, repeat, evernight):
+        self.setPill(text, kind, evernight=evernight)
+        hint = tr("今日已完成，将再次执行") if repeat else ""
+        self.setAccessibleName(hint or text)
+        self.setToolTip(hint)
+        if repeat:
+            if self.repeatBadge is None:
+                badge = self.repeatBadge = InfoBadge.make("↻", parent=self.parentWidget(), target=self)
+                badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                badge.setFixedSize(16, 16)
+                badge.move(badge.manager.position())
+            dark_bg, dark_fg = accent_tone(dark=True, evernight=evernight)
+            if self.repeatBadge.darkBackgroundColor != dark_bg:
+                light_bg, light_fg = accent_tone(dark=False)
+                self.repeatBadge.setCustomBackgroundColor(light_bg, dark_bg)
+                setCustomStyleSheet(self.repeatBadge, f"InfoBadge {{ color: {light_fg.name()}; }}",
+                                    f"InfoBadge {{ color: {dark_fg.name()}; }}")
+        if self.repeatBadge is not None:
+            self.repeatBadge.setVisible(repeat)
 
 
 class RecoveryBadge(QWidget):
@@ -117,9 +151,10 @@ class RecoveryBadge(QWidget):
 class LinkButton(QPushButton):
     """强调色的文字链接。"""
 
-    def __init__(self, text="", parent=None, *, size=13):
+    def __init__(self, text="", parent=None, *, size=13, regular_color=None):
         super().__init__(text, parent)
         self._evernight = False
+        self._regular_color = regular_color
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
         setFont(self, size)
@@ -130,11 +165,47 @@ class LinkButton(QPushButton):
         self.refreshStyle()
 
     def refreshStyle(self):
-        color = accent(self._evernight)
+        color = self._regular_color if self._regular_color and not self._evernight else accent(self._evernight)
         self.setStyleSheet(
             f"QPushButton {{ background: transparent; border: none; padding: 0px; color: {css(color)}; }}"
             f"QPushButton:hover {{ text-decoration: underline; }}"
             f"QPushButton:pressed {{ color: {css(with_alpha(color, 0.7))}; }}")
+
+
+class ChipButton(QPushButton):
+    """和状态胶囊一样高的小按钮：图标加文字，深色实底加一圈强调色描边，悬停、按下时加深。"""
+
+    def __init__(self, icon, parent=None, *, height=24):
+        super().__init__(parent)
+        self._icon = icon
+        self._evernight = False
+        self._style_key = None
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(height)
+        self.setIconSize(QSize(14, 14))
+        setFont(self, 12, QFont.Weight.DemiBold)
+        self.refreshStyle()
+
+    def setEvernight(self, evernight):
+        self._evernight = evernight
+        self.refreshStyle()
+
+    def refreshStyle(self):
+        dark = isDarkTheme() or self._evernight
+        if (self._evernight, dark) == self._style_key:
+            return
+        self._style_key = (self._evernight, dark)
+        color = accent(self._evernight)
+        self.setIcon(self._icon.icon(color=color))
+        # 按钮在问候区右侧，自选背景在那里几乎不被遮罩，底色要够实才看得清字。
+        surface = QColor(24, 22, 30) if dark else QColor(255, 255, 255)
+        rest, hover, pressed = (0.74, 0.86, 0.94) if dark else (0.92, 0.98, 0.82)
+        self.setStyleSheet(
+            f"QPushButton {{ background: {css(with_alpha(surface, rest))}; border: 1px solid {css(with_alpha(color, 0.45))};"
+            f" border-radius: {self.height() // 2}px; padding: 0px 12px 0px 10px; color: {css(color)}; }}"
+            f"QPushButton:hover {{ background: {css(with_alpha(surface, hover))}; }}"
+            f"QPushButton:pressed {{ background: {css(with_alpha(surface, pressed))};"
+            f" color: {css(with_alpha(color, 0.75))}; }}")
 
 
 class MeterBar(QWidget):
@@ -210,16 +281,21 @@ class IconTile(QWidget):
         painter = QPainter(self)
         painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
         painter.setPen(Qt.PenStyle.NoPen)
+        radius = 8 if self.width() >= 40 else 6
         if self._kind == "accent":
-            color = accent(self._evernight)
-            painter.setBrush(with_alpha(color, 0.18 if isDarkTheme() else 0.10))
+            if not isDarkTheme() and not self._evernight:
+                painter.setBrush(brand(False))
+                color = QColor(255, 255, 255)
+            else:
+                color = accent(self._evernight)
+                painter.setBrush(with_alpha(color, 0.18 if isDarkTheme() else 0.14))
         else:
             color = text_color(secondary=True)
             painter.setBrush(QColor(255, 255, 255, 16) if isDarkTheme() else QColor(0, 0, 0, 10))
-        painter.drawRoundedRect(QRectF(self.rect()), 6, 6)
+        painter.drawRoundedRect(QRectF(self.rect()), radius, radius)
         if self._icon is not None:
             offset = (self.width() - self._icon_size) // 2
-            self._icon.icon(color=color).paint(painter, QRect(offset, offset, self._icon_size, self._icon_size))
+            paint_tinted_icon(self._icon, painter, QRect(offset, offset, self._icon_size, self._icon_size), color)
 
 
 class _Elided:

@@ -10,6 +10,7 @@ from PIL import Image
 from .background_input import GameWindowLost
 from .screenshot import Screenshot
 from .debug_overlay import get_debug_overlay, DebugOverlay
+from .input_base import input_deadline, input_deadline_reached
 from utils.logger.logger import Logger
 from typing import Optional
 from utils.singleton import SingletonMeta
@@ -25,6 +26,8 @@ from module.config.platform import InvalidGameConnection, TouchProfileInputError
 
 _screenshot_retry_timeout = ContextVar("screenshot_retry_timeout", default=60.0)
 _capture_viewport = ContextVar("capture_viewport", default=None)
+_STALE_CLICK_SCREENSHOT_AGE = 15.0
+_FOCUS_RECOVERY_GRACE_SECONDS = 6.0
 _TOUCH_UNSUPPORTED_INPUTS = (
     "press_key", "press_key_down", "press_key_up", "secretly_press_key", "press_mouse", "mouse_scroll",
 )
@@ -72,6 +75,9 @@ class Automation(metaclass=SingletonMeta):
         self.window_title = window_title
         self.logger = logger
         self.screenshot = None
+        self._last_screenshot_at = None
+        self._screenshot_seq = 0
+        self.last_click_status = None
         self.input_handler = None
         self.connection = None
         try:
@@ -234,26 +240,46 @@ class Automation(metaclass=SingletonMeta):
             crop = (left + crop[0] * width, top + crop[1] * height, crop[2] * width, crop[3] * height)
         start_time = time.monotonic()
         timeout = _screenshot_retry_timeout.get()
+        deadline = start_time + timeout
         adb = get_control_backend(cfg) == "adb"
+        controller = None
+        recovery_epoch = None
+        if adb and timeout > 0:
+            try:
+                controller = get_game_controller("adb")
+            except Exception:
+                controller = None
+            epoch = getattr(controller, "focus_recovery_epoch", None)
+            if type(epoch) is int:
+                recovery_epoch = epoch
+        recovery_grace_applied = False
+        stale_retry_applied = False
+        stale_retry_pending = False
         while True:
             if adb:
                 pause_ctl.checkpoint()
+            epoch = getattr(controller, "stale_frame_discard_epoch", None)
+            attempt_stale_epoch = epoch if type(epoch) is int else None
             handler = getattr(self, 'input_handler', None)
             background = getattr(handler, 'is_background', False) is True
             if background:
                 # 窗口暂时不可用（最小化、重建等）时等待恢复，与前台截图找不到窗口时的重试时限一致；
                 # 游戏进程已退出或超时则抛出写明原因的异常。
-                handler.wait_for_window(max(0.0, timeout - (time.monotonic() - start_time)))
+                handler.wait_for_window(max(0.0, deadline - time.monotonic()))
             try:
+                options = {"capture_deadline": deadline} if adb else {}
                 result = Screenshot.take_screenshot(
                     self.window_title,
                     crop=crop,
                     use_background_screenshot=use_background_screenshot,
                     prefer_frame_screenshot=prefer_frame_screenshot,
                     require_background=background,
+                    **options,
                 )
                 if result:
                     self.screenshot, self.screenshot_pos, self.screenshot_scale_factor = result
+                    self._last_screenshot_at = time.monotonic()
+                    self._screenshot_seq = getattr(self, "_screenshot_seq", 0) + 1
                     # 调试模式：清除上一帧的矩形框，并显示裁剪区域
                     if self._is_debug_enabled():
                         self._ensure_debug_overlay()
@@ -269,8 +295,29 @@ class Automation(metaclass=SingletonMeta):
                 if timeout <= 0:
                     raise RuntimeError(f"截图失败：{e}") from e
                 self.logger.error(f"截图失败：{e}")
-            remaining = timeout - (time.monotonic() - start_time)
-            if remaining <= 0:
+            now = time.monotonic()
+            remaining = deadline - now
+            if (not recovery_grace_applied and recovery_epoch is not None
+                    and getattr(controller, "focus_recovery_epoch", None) != recovery_epoch):
+                recovery_grace_applied = True
+                grace_deadline = now + _FOCUS_RECOVERY_GRACE_SECONDS
+                from .input_base import input_deadline
+                op_deadline = input_deadline.get()
+                if op_deadline is not None:
+                    grace_deadline = min(grace_deadline, op_deadline)
+                if grace_deadline > deadline:
+                    deadline = grace_deadline
+                    # 补采期间发生焦点恢复时，也保留完整的接帧窗口。
+                    stale_retry_pending = False
+                    continue
+            if (remaining <= 0 and not stale_retry_applied and attempt_stale_epoch is not None
+                    and getattr(controller, "stale_frame_discard_epoch", None) != attempt_stale_epoch):
+                # 本轮冻结前的缓冲帧已被丢弃，只即时补采一次，再次失败便结束本次截图。
+                stale_retry_applied = True
+                stale_retry_pending = True
+                deadline = now + min(timeout, 2.0)
+                continue
+            if stale_retry_pending or remaining <= 0:
                 if adb:
                     raise AdbError("frame_timeout", tr("ADB 截图超时，未取得可用的游戏画面"))
                 raise RuntimeError("截图超时")
@@ -1061,6 +1108,96 @@ class Automation(metaclass=SingletonMeta):
 
         return click_text(self, cfg, group, action, max_retries=10)
 
+    @property
+    def screenshot_age(self):
+        """当前识别帧的年龄；没有采图时间的调用方沿用原有行为。"""
+        captured_at = getattr(self, "_last_screenshot_at", None)
+        return None if captured_at is None else max(0.0, time.monotonic() - captured_at)
+
+    def _recheck_stale_text_click(self, coordinates, crop, relative, use_background_screenshot, prefer_frame_screenshot):
+        """仅比较新旧帧的像素，确认慢 OCR 的坐标仍在原处，不再运行 OCR。"""
+        ocr_frame = getattr(self, "screenshot", None)
+        ocr_pos = getattr(self, "screenshot_pos", None)
+        ocr_scale = getattr(self, "screenshot_scale_factor", None)
+        capture = getattr(self, "take_screenshot", None)
+        if not isinstance(ocr_frame, Image.Image) or not callable(capture):
+            return None
+        try:
+            if (len(crop) != 4 or not all(math.isfinite(value) and 0 <= value <= 1 for value in crop)
+                    or crop[2] <= 0 or crop[3] <= 0 or crop[0] + crop[2] > 1 or crop[1] + crop[3] > 1
+                    or len(ocr_pos) != 4 or not all(math.isfinite(value) for value in ocr_pos)
+                    or not math.isfinite(ocr_scale) or ocr_scale <= 0):
+                return None
+            ocr_pos = tuple(ocr_pos)
+            offset_x, offset_y = (0, 0) if relative else ocr_pos[:2]
+            (left, top), (right, bottom) = coordinates
+            left, right = (left - offset_x) * ocr_scale, (right - offset_x) * ocr_scale
+            top, bottom = (top - offset_y) * ocr_scale, (bottom - offset_y) * ocr_scale
+            width, height = ocr_frame.size
+            if (not all(math.isfinite(value) for value in (left, top, right, bottom))
+                    or right <= left or bottom <= top or right <= 0 or bottom <= 0
+                    or left >= width or top >= height):
+                return None
+            region = (max(0, math.floor(left) - 3), max(0, math.floor(top) - 3),
+                      min(width, math.ceil(right) + 3), min(height, math.ceil(bottom) + 3))
+        except (TypeError, ValueError):
+            return None
+        if input_deadline_reached(time.monotonic()):
+            return None
+        ocr_frame = ocr_frame.copy()
+        controller = getattr(getattr(self, "input_handler", None), "_controller", None)
+        if controller is None and get_control_backend(cfg) == "adb":
+            controller = get_game_controller("adb")
+        state_fields = ("focus_recovery_epoch", "stale_frame_discard_epoch",
+                        "_focus_recovery_epoch", "_stale_frame_discard_epoch", "_interactive")
+        state = tuple(getattr(controller, field, None) for field in state_fields)
+        if getattr(controller, "_interactive", None) is False:
+            return None
+        pause_ctl.checkpoint()
+        if input_deadline_reached(time.monotonic()):
+            return None
+        remaining = 3.0
+        if (deadline := input_deadline.get()) is not None:
+            remaining = min(remaining, max(0.0, deadline - time.monotonic()))
+        try:
+            with screenshot_retry_timeout(remaining):
+                result = capture(crop, use_background_screenshot, prefer_frame_screenshot)
+        except AdbError as error:
+            if error.code not in ("frame_clock_unavailable", "frame_timeout"):
+                raise
+            return None
+        except GameWindowLost:
+            raise
+        except RuntimeError:
+            return None
+        pause_ctl.checkpoint()
+        if (input_deadline_reached(time.monotonic()) or not isinstance(result, (tuple, list))
+                or len(result) != 3):
+            return None
+        fresh_frame, fresh_pos, fresh_scale = result
+        fresh_age = self.screenshot_age
+        if (not isinstance(fresh_frame, Image.Image) or fresh_frame.size != ocr_frame.size
+                or fresh_pos is None or tuple(fresh_pos) != ocr_pos or fresh_scale != ocr_scale
+                or fresh_age is None or fresh_age >= _STALE_CLICK_SCREENSHOT_AGE
+                or tuple(getattr(controller, field, None) for field in state_fields) != state):
+            return None
+        before = np.asarray(ocr_frame.convert("L"), dtype=np.int16)
+        after = np.asarray(fresh_frame.convert("L"), dtype=np.int16)
+        if after.size == 0 or after.max() <= 16:
+            return None
+        changed = np.abs(after - before) > 24
+        changed_ratio = float(changed.mean())
+        left, top, right, bottom = region
+        local_ratio = float(changed[top:bottom, left:right].mean())
+        pause_ctl.checkpoint()
+        fresh_age = self.screenshot_age
+        if (input_deadline_reached(time.monotonic()) or fresh_age is None
+                or fresh_age >= _STALE_CLICK_SCREENSHOT_AGE
+                or tuple(getattr(controller, field, None) for field in state_fields) != state
+                or changed_ratio > 0.01 or local_ratio > 0.01):
+            return None
+        return changed_ratio, local_ratio
+
     def click_element(self, target, find_type, threshold=None, max_retries=1, crop=(0, 0, 1, 1), take_screenshot=True, relative=False, scale_range=None, include=None, need_ocr=True, source=None, source_type=None, pixel_bgr=None, position="bottom_right", offset=(0, 0), action="click", retry_delay: float = 1.0, use_background_screenshot=None, press_duration: float = 0.0, prefer_frame_screenshot=True):
         """
         查找并点击屏幕上的元素。
@@ -1075,11 +1212,77 @@ class Automation(metaclass=SingletonMeta):
         返回:
         如果找到元素并点击成功，则返回True；否则返回False。
         """
+        self.last_click_status = "not_found"
+        prev_seq = getattr(self, "_screenshot_seq", 0)
+        prev_screenshot_at = getattr(self, "_last_screenshot_at", None)
         coordinates = self.find_element(target, find_type, threshold, max_retries, crop, take_screenshot, relative, scale_range, include,
                                         need_ocr, source, source_type, pixel_bgr, position, retry_delay, use_background_screenshot, prefer_frame_screenshot)
-        if coordinates:
-            return self.click_element_with_pos(coordinates, offset, action, press_duration=press_duration)
-        return False
+        last_screenshot_at = getattr(self, "_last_screenshot_at", None)
+        last_seq = getattr(self, "_screenshot_seq", 0)
+        check_age = (take_screenshot and need_ocr and last_screenshot_at is not None
+                     and (last_seq != prev_seq or last_screenshot_at != prev_screenshot_at))
+        refreshes = min(max(max_retries - 1, 0), 2)
+        recovering = False
+        while True:
+            pause_ctl.checkpoint()
+            if input_deadline_reached(time.monotonic()):
+                self.last_click_status = "deadline_reached"
+                return False
+            if coordinates:
+                age = self.screenshot_age
+                stale = check_age and age is not None and age >= _STALE_CLICK_SCREENSHOT_AGE
+                if stale and find_type in ("text", "min_distance_text"):
+                    ratios = self._recheck_stale_text_click(
+                        coordinates, crop, relative if find_type == "text" else False,
+                        use_background_screenshot, prefer_frame_screenshot,
+                    )
+                    if input_deadline_reached(time.monotonic()):
+                        self.last_click_status = "deadline_reached"
+                        return False
+                    if ratios is not None:
+                        stale = False
+                        if getattr(self, "logger", None) is not None:
+                            self.logger.info(
+                                f"点击目标 {target}：慢识别后已通过新帧一致性复核，放行点击"
+                                f"（旧帧年龄={age:.2f}s，整体变化率={ratios[0]:.4%}，局部变化率={ratios[1]:.4%}）"
+                            )
+                if stale:
+                    self.last_click_status = "stale_screenshot"
+                    if getattr(self, "logger", None) is not None:
+                        self.logger.warning(
+                            f"点击目标 {target} 时截图已过期（{age:.2f}s >= "
+                            f"{_STALE_CLICK_SCREENSHOT_AGE:.0f}s），放弃本次点击等待重新识别"
+                        )
+                    recovering = True
+                else:
+                    self.last_click_status = "dispatch_failed"
+                    delivered = self.click_element_with_pos(coordinates, offset, action, press_duration=press_duration)
+                    self.last_click_status = ("clicked" if delivered else "deadline_reached"
+                                              if input_deadline_reached(time.monotonic()) else "dispatch_failed")
+                    return delivered
+            else:
+                self.last_click_status = "not_found"
+                return False
+            if not recovering or refreshes <= 0:
+                return False
+            delay = min(0.3, max(0.0, retry_delay))
+            if (deadline := input_deadline.get()) is not None:
+                delay = min(delay, max(0.0, deadline - time.monotonic()))
+            time.sleep(delay)
+            pause_ctl.checkpoint()
+            if input_deadline_reached(time.monotonic()):
+                self.last_click_status = "deadline_reached"
+                return False
+            prev_seq = getattr(self, "_screenshot_seq", 0)
+            prev_screenshot_at = getattr(self, "_last_screenshot_at", None)
+            coordinates = self.find_element(target, find_type, threshold, 1, crop, True, relative, scale_range, include,
+                                            need_ocr, source, source_type, pixel_bgr, position, retry_delay,
+                                            use_background_screenshot, prefer_frame_screenshot)
+            refreshes -= 1
+            last_screenshot_at = getattr(self, "_last_screenshot_at", None)
+            last_seq = getattr(self, "_screenshot_seq", 0)
+            check_age = (take_screenshot and need_ocr and last_screenshot_at is not None
+                         and (last_seq != prev_seq or last_screenshot_at != prev_screenshot_at))
 
     @pause_guard
     def get_single_line_text(self, crop=(0, 0, 1, 1), blacklist=None, max_retries=3, retry_delay=0.0):

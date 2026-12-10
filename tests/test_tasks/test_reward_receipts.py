@@ -149,7 +149,7 @@ def test_touch_srpass_keeps_the_claim_when_the_popup_is_only_read_once(monkeypat
 
     claim_button.assert_called_once()
     auto.click_element_with_pos.assert_called_once_with(BUTTON)
-    auto.click_element.assert_any_call(daily.REWARD_CLOSE_CROP, "crop")
+    rewards.screen.close_item_reward.assert_called_once_with()
     rewards.screen.change_to.assert_any_call("pass1", max_recursion=1)
 
 
@@ -176,7 +176,7 @@ def test_touch_sms_counts_reward_from_the_first_detected_popup(monkeypatch):
     rewards.claim_messages()
 
     assert popup.call_count == 3  # 到账一次，点关闭后确认已离开弹窗。
-    auto.click_element.assert_called_once_with(daily.REWARD_CLOSE_CROP, "crop")
+    rewards.screen.close_item_reward.assert_called_once_with()
     notify.assert_called_once_with(auto, "处理了 1 个短信会话，领取 1 次奖励")
 
 
@@ -189,8 +189,9 @@ def test_sms_does_not_count_an_unclosed_popup_again(monkeypatch, touch):
     monkeypatch.setattr(module, "screen", Mock())
     monkeypatch.setattr(module, "notify_reward", notify)
     if touch:
+        module.screen.close_item_reward.return_value = False
         rewards.claim_messages()
-        auto.click_element.assert_called_once_with(daily.REWARD_CLOSE_CROP, "crop")
+        rewards.screen.close_item_reward.assert_called_once_with()
     else:
         close = Mock(return_value=False)
         monkeypatch.setattr(message, "close_item_reward", close)
@@ -454,10 +455,10 @@ def test_pc_training_does_not_rescan_after_the_last_action_when_collection_is_di
     quest.screen.change_to.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["milestone", "action_error", "next_action", "return_failed"])
+@pytest.mark.parametrize("case", ["milestone", "action_error", "next_action", "still_pending", "return_failed"])
 def test_pc_training_returns_to_guide_after_an_action_leaves_the_page(monkeypatch, case):
     config = SimpleNamespace(
-        daily_enable=True, daily_material_enable=True, daily_memory_one_enable=False, daily_himeko_try_enable=False,
+        daily_enable=True, daily_material_enable=True, daily_memory_one_enable=False,
         reward_enable=True, reward_quest_enable=True, save_timestamp=Mock(),
         notify_template={"DailyPracticeCompleted": "每日实训已完成"},
     )
@@ -488,7 +489,10 @@ def test_pc_training_returns_to_guide_after_an_action_leaves_the_page(monkeypatc
     auto = Mock(find_element=Mock(side_effect=milestone), click_element_with_pos=Mock(return_value=True))
     screen = Mock(change_to=Mock(side_effect=change_page))
     cards = quest.TrainingCards({pc_daily.MATERIAL_TASK: True, "拍照1次": case in ("next_action", "return_failed")})
-    scan = Mock(side_effect=[(400, cards, 1), (500, quest.TrainingCards({}), 1)])
+    after_action = (400, quest.TrainingCards({"拍照1次": True}), 0) if case == "next_action" else (
+        (400, quest.TrainingCards({}), 0) if case == "still_pending" else (500, quest.TrainingCards({}), 1)
+    )
+    scan = Mock(side_effect=[(400, cards, 1), after_action, (500, quest.TrainingCards({}), 1)])
     synthesize = Mock(side_effect=synthesize)
     photograph = Mock(side_effect=photograph)
     confirm = Mock()
@@ -505,20 +509,26 @@ def test_pc_training_returns_to_guide_after_an_action_leaves_the_page(monkeypatc
     monkeypatch.setattr(quest, "notify_reward", notify)
     monkeypatch.setattr(quest, "time", SimpleNamespace(sleep=Mock()))
 
-    assert pc_daily.Daily.run() is (case == "next_action")
+    assert pc_daily.Daily.run() is (case not in ("return_failed", "still_pending"))
 
     synthesize.assert_called_once_with()
     screen.change_to.assert_called_once_with("guide2", max_recursion=1)
     if case == "next_action":
         photograph.assert_called_once_with()
+        assert scan.call_args_list == [call(True, read_tasks=True), call(True, read_tasks=True),
+                                       call(True, read_tasks=False)]
+        config.save_timestamp.assert_called_once_with("last_run_timestamp")
+        notify.assert_called_once_with(auto, "每日实训已完成")
+    elif case in ("return_failed", "still_pending"):
+        photograph.assert_not_called()
+        assert scan.call_count == (1 if case == "return_failed" else 2)
+        config.save_timestamp.assert_not_called()
+        notify.assert_called_once_with(auto, "已领取实训奖励，活跃度 400/500")
+    else:
+        photograph.assert_not_called()
         assert scan.call_args_list == [call(True, read_tasks=True), call(True, read_tasks=False)]
         config.save_timestamp.assert_called_once_with("last_run_timestamp")
         notify.assert_called_once_with(auto, "每日实训已完成")
-    else:
-        photograph.assert_not_called()
-        scan.assert_called_once_with(True, read_tasks=True)
-        config.save_timestamp.assert_not_called()
-        notify.assert_called_once_with(auto, "已领取实训奖励，活跃度 400/500")
     if case == "return_failed":
         auto.find_element.assert_not_called()
         auto.click_element_with_pos.assert_not_called()
@@ -551,13 +561,14 @@ def test_pc_training_recipe_checks_amount_without_reading_the_already_selected_t
 
 def test_redemption_keeps_confirmed_success_when_mail_fails(monkeypatch):
     auto = Mock(matched_text="兑换成功")
-    cfg = Mock(already_used_codes=[])
+    cfg = Mock(already_used_codes=[], control_backend="local")
     monkeypatch.setattr(redemption, "cfg", cfg)
     monkeypatch.setattr(redemption, "auto", auto)
     monkeypatch.setattr(redemption, "get_game_controller", Mock())
     monkeypatch.setattr(redemption, "screen", Mock())
     monkeypatch.setattr(redemption, "time", SimpleNamespace(sleep=Mock()))
-    monkeypatch.setattr(redemption.reward, "start_specific", Mock(side_effect=receipt.RewardError("邮件待领取")))
+    monkeypatch.setattr(redemption, "_resolve_redemption_server", lambda: "cn")
+    monkeypatch.setattr("tasks.reward.start_specific", Mock(side_effect=receipt.RewardError("邮件待领取")))
 
     assert redemption.Redemption.start(codes=["TEST_REDEMPTION"])
     cfg.set_value.assert_called_once_with("already_used_codes", ["TEST_REDEMPTION"])
@@ -578,7 +589,14 @@ def test_headless_desktop_extra_is_skipped_in_full_run(monkeypatch):
 def test_visible_support_gift_is_used_with_unreadable_title(monkeypatch, touch):
     popup = daily.REWARD_POPUP if touch else "获得物品"
     gift = "./assets/images/share/reward/assist/gift.png"
-    auto = Mock(find_element=Mock(side_effect=lambda target, *_args, **_kwargs: BUTTON if target in (gift, popup) else None))
+
+    def find(target, *_args, **_kwargs):
+        # 支援礼盒的到账标题按 tuple 传入（支援奖励/获得物品），接受其中任意一个。
+        if isinstance(target, tuple):
+            return BUTTON if popup in target else None
+        return BUTTON if target in (gift, popup) else None
+
+    auto = Mock(find_element=Mock(side_effect=find))
     if touch:
         monkeypatch.setattr(rewards, "auto", auto)
         monkeypatch.setattr(rewards, "screen", Mock())
@@ -610,7 +628,6 @@ def test_training_collects_visible_milestones_without_card_name_ocr(monkeypatch,
     monkeypatch.setattr(module, "auto", auto)
     monkeypatch.setattr(module, "cfg", SimpleNamespace(reward_enable=True, reward_quest_enable=True))
     monkeypatch.setattr(module, "screen", Mock())
-    monkeypatch.setattr(module, "drag_to_edge", Mock(return_value=True))
     monkeypatch.setattr(module, "drag_list", Mock(return_value=True))
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock()))
     ocr = Mock()
@@ -639,6 +656,7 @@ def test_training_collects_visible_milestones_without_card_name_ocr(monkeypatch,
         claim.assert_called_once_with("实训档位奖励")
 
     auto.click_element_with_pos.assert_called_once_with(BUTTON)
+    module.drag_list.assert_not_called()
     if badge_error is not None:
         module.screen.change_to.assert_called_with("guide2", max_recursion=1)
     ocr.recognize_multi_lines.assert_not_called()
@@ -655,6 +673,8 @@ def test_training_waits_for_initial_milestone_after_activity_is_full(monkeypatch
     budgets = []
 
     def find(target, kind, threshold, *, max_retries, crop, **_kwargs):
+        if target == module.RECEIVE_CARD:
+            return None
         if touch and target == daily.REWARD_POPUP:
             return BUTTON
         assert (target, kind, threshold) == (module.RECEIVE_MILESTONE, "image", 0.9)
@@ -691,11 +711,17 @@ def test_training_waits_for_initial_milestone_after_activity_is_full(monkeypatch
 def test_training_retains_completed_activity_after_missing_reward_receipt(monkeypatch, touch):
     module = daily if touch else quest
     config = SimpleNamespace(reward_enable=True, reward_quest_enable=True, save_timestamp=Mock())
-    auto = Mock(find_element=Mock(side_effect=[BUTTON, None]), click_element_with_pos=Mock(return_value=True))
+    milestones = iter([BUTTON, None])
+    auto = Mock(
+        find_element=Mock(side_effect=lambda target, *_args, **_kwargs: next(milestones, None)
+                          if target == module.RECEIVE_MILESTONE else None),
+        click_element_with_pos=Mock(return_value=True),
+    )
     warning = Mock()
     monkeypatch.setattr(module, "cfg", config)
     monkeypatch.setattr(module, "auto", auto)
     monkeypatch.setattr(module, "screen", Mock())
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock()))
     monkeypatch.setattr(task_steps.log, "warning", warning)
 
     if touch:

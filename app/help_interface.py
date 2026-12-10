@@ -6,8 +6,9 @@
 from PySide6.QtCore import QTimer, QUrl, Qt
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QHBoxLayout, QStackedWidget, QVBoxLayout, QWidget
-from qfluentwidgets import CaptionLabel, ScrollArea, SearchLineEdit, TitleLabel, qconfig
+from qfluentwidgets import CaptionLabel, SearchLineEdit, TitleLabel, qconfig
 
+from app.common.scroll_area import PageScrollArea
 from app.content.help_state import ChangelogBadge, open_link
 from app.help.page import DocPage
 from app.help.search import HelpSearchPage
@@ -42,7 +43,7 @@ class HelpInterface(QWidget):
         self.docList = DocList(SIDEBAR, self.sidePanel)
         self.tocLabel = secondary(CaptionLabel(tr("本页目录"), self.sidePanel))
         self.toc = TocView()
-        self.tocScroll = ScrollArea(self.sidePanel)
+        self.tocScroll = PageScrollArea(self.sidePanel)
         self.tocScroll.setWidget(self.toc)
         self.tocScroll.setWidgetResizable(True)
         self.tocScroll.enableTransparentBackground()
@@ -85,8 +86,7 @@ class HelpInterface(QWidget):
         self.toc.entryClicked.connect(self._tocClicked)
         self.toc.currentMoved.connect(self._ensureTocVisible)
         self.supportCard.faqClicked.connect(lambda: self.showDocument("FAQ", remember=True))
-        self.supportCard.qqClicked.connect(self._openQQ)
-        self.supportCard.logsClicked.connect(self._openLogs)
+        self.supportCard.reportClicked.connect(self._report)
         self.searchPage.hitClicked.connect(self.openHit)
         self.searchPage.suggestionClicked.connect(self.searchBox.setText)
         self.badge.changed.connect(self._refreshBadge)
@@ -203,18 +203,9 @@ class HelpInterface(QWidget):
         except Exception as exc:
             log.warning(f"帮助文档的链接无法打开：{target}，{exc}")
 
-    def _openQQ(self):
-        from module.docs.support import QQ_GROUP_URL
-        QDesktopServices.openUrl(QUrl(QQ_GROUP_URL))
-
-    def _openLogs(self):
-        try:
-            from module.docs.support import support_actions
-            folder = support_actions().log_folder
-        except Exception as exc:
-            log.warning(f"找不到日志文件夹：{exc}")
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+    def _report(self):
+        from app.run.report import open_report
+        open_report(self._window())
 
     # 搜索 ---------------------------------------------------------------
 

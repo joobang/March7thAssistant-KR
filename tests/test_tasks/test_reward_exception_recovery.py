@@ -49,13 +49,13 @@ def test_touch_reward_capture_faults_continue_only_with_a_usable_session(monkeyp
         return png.getvalue()
 
     config = SimpleNamespace(
-        control_backend="adb", ui_profile="touch_720", power_enable=False, reward_enable=True,
+        control_backend="adb", ui_profile="touch_720", power_enable=False, build_target_enable=False, reward_enable=True,
         reward_dispatch_enable=True, reward_assist_enable=True, reward_mail_enable=False,
-        reward_srpass_enable=False, reward_message_enable=False,
+        reward_srpass_enable=False, reward_message_enable=False, reward_redemption_code_enable=False,
     )
     controller = AdbGameController(config)
     controller._display_id = 0
-    controller._service = SimpleNamespace(adb=SimpleNamespace(run=screencap))
+    controller._service = SimpleNamespace(adb=SimpleNamespace(run=screencap), client=SimpleNamespace(hello={}))
     monkeypatch.setattr(game, "get_game_controller", lambda *_args: controller)
     monkeypatch.setattr(screenshot, "cfg", config)
     monkeypatch.setattr(automation, "cfg", config)
@@ -117,9 +117,90 @@ def _ocr_line(text):
 
 
 @pytest.mark.parametrize("touch", [False, True])
-@pytest.mark.parametrize("full_notice, previous_page", [(True, False), (False, False), (False, True)])
+def test_training_claims_cards_directly_from_left_without_swiping(monkeypatch, touch):
+    module = daily if touch else quest
+    assert not hasattr(module, "drag_to_edge")
+    buttons = [BUTTON, BUTTON, BUTTON, None]
+    clicks = [True, False, True]
+    auto = Mock(find_element=Mock(side_effect=buttons), click_element_with_pos=Mock(side_effect=clicks))
+    drag = Mock()
+    monkeypatch.setattr(module, "auto", auto)
+    monkeypatch.setattr(module, "screen", Mock())
+    monkeypatch.setattr(module, "drag_list", drag)
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock()))
+    if touch:
+        monkeypatch.setattr(daily, "read_activity", Mock(return_value=500))
+        activity, available, claimed, tasks = daily.scan_cards(300, True, read_tasks=False)
+        assert available is True
+    else:
+        monkeypatch.setattr(quest.Quest, "activity", Mock(return_value=500))
+        activity, tasks, claimed = quest.Quest.scan(True, read_tasks=False)
+
+    assert (activity, claimed, dict(tasks)) == (500, 2, {})
+    assert auto.click_element_with_pos.call_args_list == [call(BUTTON), call(BUTTON), call(BUTTON)]
+    drag.assert_not_called()
+
+
+@pytest.mark.parametrize("touch", [False, True])
+def test_training_reads_tasks_by_swiping_left_only_and_recovers_from_interrupted_drag(monkeypatch, touch):
+    module = daily if touch else quest
+    left_frame = Image.new("RGB", (600, 240), color=(20, 20, 20))
+    right_frame = Image.new("RGB", (600, 240), color=(220, 220, 220))
+    auto = Mock(
+        screenshot=left_frame,
+        take_screenshot=Mock(return_value=(left_frame, None, 1)),
+        find_element=Mock(return_value=None),
+    )
+    drag_calls = []
+
+    def fake_drag(automation, start, end, **_kwargs):
+        drag_calls.append((start, end))
+        if len(drag_calls) == 1:
+            # 模拟后台鼠标手势首次被中断且画面未移动。
+            automation.screenshot = left_frame
+            return False
+        automation.screenshot = right_frame
+        return True
+
+    def fake_ocr(frame):
+        if frame is left_frame:
+            return _ocr_line("进度 0/1 使用1次「万能合成机」")
+        return _ocr_line("进度 0/1 拍照1次")
+
+    monkeypatch.setattr(module, "auto", auto)
+    monkeypatch.setattr(module, "screen", Mock())
+    monkeypatch.setattr(module, "ocr", SimpleNamespace(recognize_multi_lines=fake_ocr))
+    monkeypatch.setattr(module, "drag_list", fake_drag)
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock()))
+    if touch:
+        activity, available, claimed, tasks = daily.scan_cards(200, False, read_tasks=True)
+        expected_drag = (daily.DRAG_RIGHT, daily.DRAG_LEFT)
+        assert available is False
+    else:
+        monkeypatch.setattr(quest.Quest, "activity", Mock(return_value=200))
+        activity, tasks, claimed = quest.Quest.scan(False, read_tasks=True)
+        expected_drag = (quest.RIGHT, quest.LEFT)
+
+    assert (activity, claimed) == (200, 0)
+    assert tasks == {"使用1次「万能合成机」": True, "拍照1次": True}
+    assert drag_calls == [expected_drag, expected_drag, expected_drag]
+
+
+@pytest.mark.parametrize("touch", [False, True])
+def test_training_card_collection_is_bounded(monkeypatch, touch):
+    module = daily if touch else quest
+    auto = Mock(find_element=Mock(return_value=BUTTON), click_element_with_pos=Mock(return_value=True))
+    monkeypatch.setattr(module, "auto", auto)
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock()))
+
+    assert (daily._collect_cards() if touch else quest.Quest._collect_cards()) == module.MAX_CARD_CLAIMS
+    assert auto.click_element_with_pos.call_count == module.MAX_CARD_CLAIMS
+
+
+@pytest.mark.parametrize("touch", [False, True])
+@pytest.mark.parametrize("full_notice", [True, False])
 def test_delayed_training_badge_checks_the_card_once_and_keeps_confirmed_progress(
-    monkeypatch, touch, full_notice, previous_page,
+    monkeypatch, touch, full_notice,
 ):
     module = daily if touch else quest
     badge_crop = daily.ACTIVITY_CROP if touch else quest.ACTIVITY
@@ -131,16 +212,12 @@ def test_delayed_training_badge_checks_the_card_once_and_keeps_confirmed_progres
     def take_screenshot(crop):
         frames.append(crop)
         if crop == card_crop and not full_notice:
-            if previous_page and frames.count(card_crop) == 1:
-                return cards, None, 1
             raise RuntimeError("复核回执时截图失败")
         return (badge if crop == badge_crop else cards), None, 1
 
     def recognize(frame):
         if frame is not cards:
             return _ocr_line("400")
-        if previous_page:
-            return _ocr_line("万能合成 0/1" if touch else "拍照 0/1")
         return _ocr_line("本日活跃度已满")
 
     config = SimpleNamespace(
@@ -148,21 +225,23 @@ def test_delayed_training_badge_checks_the_card_once_and_keeps_confirmed_progres
         save_timestamp=Mock(), notify_template={"DailyPracticeCompleted": "实训完成通知"},
     )
     milestone = ((40, 50), (60, 70))
-    matches = [BUTTON, None]
-    if previous_page:
-        matches = [None, BUTTON, milestone]
-        if touch:
-            matches.append(BUTTON)
-        matches.append(None)
+    card_matches = iter([BUTTON, None])
+    milestone_matches = iter([milestone, None])
+
+    def find_element(target, *_args, **_kwargs):
+        if target == module.RECEIVE_CARD:
+            return next(card_matches, None)
+        if target == module.RECEIVE_MILESTONE:
+            return next(milestone_matches, None)
+        return BUTTON if touch and target == daily.REWARD_POPUP else None
+
     auto = Mock(take_screenshot=Mock(side_effect=take_screenshot), screenshot=cards,
-                find_element=Mock(side_effect=matches), click_element_with_pos=Mock(return_value=True))
+                find_element=Mock(side_effect=find_element), click_element_with_pos=Mock(return_value=True))
     monkeypatch.setattr(module, "cfg", config)
     monkeypatch.setattr(module, "auto", auto)
     monkeypatch.setattr(module, "ocr", SimpleNamespace(recognize_multi_lines=recognize))
     monkeypatch.setattr(module, "screen", Mock())
-    monkeypatch.setattr(module, "drag_to_edge", Mock(return_value=True))
     monkeypatch.setattr(module, "drag_list", Mock(return_value=True))
-    monkeypatch.setattr(module, "changed_ratio", Mock(return_value=1))
     monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock()))
     monkeypatch.setattr(readout, "ocr", SimpleNamespace(recognize_multi_lines=recognize))
     monkeypatch.setattr(readout, "time", SimpleNamespace(sleep=Mock()))
@@ -171,26 +250,25 @@ def test_delayed_training_badge_checks_the_card_once_and_keeps_confirmed_progres
     monkeypatch.setattr(module, "notify_reward", notify)
     if touch:
         monkeypatch.setattr(synthesis, "material", action)
-        assert daily.run(complete_training=True)
+        assert daily.run(complete_training=True) is full_notice
     else:
         monkeypatch.setattr(quest, "confirm_item_reward", Mock())
         monkeypatch.setattr(quest, "close_item_reward", Mock(return_value=True))
-        assert quest.Quest.settle(complete=True, actions=(("拍照1次", action),))
+        assert quest.Quest.settle(complete=True, actions=(("拍照1次", action),)) is full_notice
 
-    assert frames == [badge_crop] + [card_crop] * previous_page + [badge_crop] * (8 if touch else 6) + [card_crop]
+    assert frames == [badge_crop] * (2 if touch else 1) + [card_crop]
     action.assert_not_called()
-    assert module.drag_list.call_count == previous_page
-    assert auto.find_element.call_args.args[0] == module.RECEIVE_MILESTONE
-    assert auto.click_element_with_pos.call_args_list == [call(BUTTON)] + [call(milestone)] * previous_page
+    module.drag_list.assert_not_called()
+    assert auto.click_element_with_pos.call_args_list == [call(BUTTON), call(milestone)]
     if full_notice:
         config.save_timestamp.assert_called_once_with("last_run_timestamp")
-        assert notify.call_args.args == (auto, "实训完成通知")
+        assert notify.call_args.args[:2] == (auto, "实训完成通知")
     else:
         config.save_timestamp.assert_not_called()
-        if previous_page:
-            assert notify.call_args.args == (auto, "已领取实训奖励，活跃度 400/500")
+        if touch:
+            assert notify.call_args.args[:2] == (auto, "已领取实训奖励，活跃度 400/500")
         else:
-            notify.assert_not_called()
+            assert notify.call_args.args[:2] == (auto, "已领取实训奖励")
 
 
 def test_closed_stderr_does_not_replace_the_optional_cleanup_error(monkeypatch):

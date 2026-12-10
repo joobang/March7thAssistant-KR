@@ -1,5 +1,6 @@
 package org.march7th.deviceservice;
 
+import android.os.Looper;
 import android.util.Log;
 
 import org.march7th.deviceservice.core.GameAudio;
@@ -45,8 +46,11 @@ public final class Cleanup {
     private Cleanup() {
     }
 
+    @SuppressWarnings("deprecation") // 独立 app_process 初始化音频 Context 也需要主 Looper。
     public static void main(String[] args) {
+        Looper.prepareMainLooper();
         try {
+            // Cleanup 的 stdout 是与主进程通信的协议流，锁回退告警必须只写 logcat。
             CleanupHandoff.runWorker(CleanupHandoff.LOCK_PATH, () -> {
                 BufferedReader commands = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
                 PrintWriter replies = new PrintWriter(System.out, true);
@@ -56,7 +60,7 @@ public final class Cleanup {
                     run(commands, replies, Cleanup::restorePanel, audio::setMuted, audio::restorePending,
                             (message, error) -> Log.e(Protocol.LOG_TAG, message, error));
                 }
-            });
+            }, message -> Log.w(Protocol.LOG_TAG, message));
         } catch (IOException e) {
             Log.e(Protocol.LOG_TAG, "cleanup: cannot hold handoff lock", e);
             System.exit(1);

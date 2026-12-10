@@ -3,24 +3,52 @@
 import importlib.util
 import os
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QPainter
 from PySide6.QtWidgets import QBoxLayout, QFileDialog, QGridLayout, QVBoxLayout, QWidget
-from qfluentwidgets import Action, FluentIcon as FIF, MenuAnimationType, RoundMenu, ScrollArea, qconfig
+from qfluentwidgets import Action, FluentIcon as FIF, MenuAnimationType, RoundMenu, qconfig
 
 from module.localization import tr
+from module.logger import log
 from module.overview.labels import post_action_label
+from module.overview.snapshot import THEME_BUTTON_USED
 
-from .common.design_tokens import CARD_SPACING, PAGE_MARGIN
+from .common.design_tokens import CARD_SPACING, EVERNIGHT_LAVENDER, PAGE_MARGIN
 from .common.icon import UiIcon
+from .common.scroll_area import PageScrollArea
 from .overview.cards import ChecksCard, LastRunCard, PlanCard, PowerCard, ShortcutsCard, StatCard
 from .overview.greeting import GreetingCard
 from .overview.style import bar_success, brand, format_when, palette
 
 WIDE_LAYOUT = 860
 NAVIGATION_ACTIONS = {"configure", "view_reason", "view_result", "view_run"}
+THEME_LINK = "setting:ui_theme"
 
 
-class OverviewInterface(ScrollArea):
+class OverviewContent(QWidget):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.greeting = GreetingCard(self)
+        self.greeting.mascot.animation.valueChanged.connect(self._updateTopMargin)
+
+    def _updateTopMargin(self):
+        self.update(0, 0, self.width(), self.greeting.y())
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        mascot = self.greeting.mascot
+        if mascot.isHidden() or event.rect().top() >= self.greeting.y() or not mascot.drawsAboveCard():
+            return
+        # Qt 将子控件裁在横幅内。在页面的上边距接着画同一帧，点击区域仍属于横幅。
+        painter = QPainter(self)
+        painter.setClipRect(0, 0, self.width(), self.greeting.y())
+        painter.translate(mascot.mapTo(self, QPoint()))
+        mascot.paintArtwork(painter)
+
+
+class OverviewInterface(PageScrollArea):
+    mascotClicked = Signal()  # 问候区的小人被点了一下，主窗口用来数长夜彩蛋的连点
+
     def __init__(self, parent=None):
         super().__init__(parent=parent)
         self.setObjectName("homeInterface")
@@ -28,14 +56,14 @@ class OverviewInterface(ScrollArea):
         self._snapshot = None
         self._evernight = False
         self._wide = None
-        self.view = QWidget(self)
+        self.view = OverviewContent(self)
         self.view.setObjectName("view")
         self.setWidget(self.view)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setStyleSheet("#homeInterface, #view { background: transparent; border: none; }")
 
-        self.greeting = GreetingCard(self.view)
+        self.greeting = self.view.greeting
         self.powerCard = PowerCard(UiIcon.BATTERY_CHARGE, self.view)
         self.dailyCard = StatCard(UiIcon.CLIPBOARD_TASK, self.view)
         self.weeklyCard = StatCard(FIF.CALENDAR, self.view)
@@ -70,11 +98,14 @@ class OverviewInterface(ScrollArea):
 
         self.greeting.actionTriggered.connect(self._onAction)
         self.greeting.menuRequested.connect(self._showGreetingMenu)
+        self.greeting.mascotClicked.connect(self.mascotClicked)
+        self.greeting.themeRequested.connect(self._openThemeSetting)
         for card in (self.powerCard, self.dailyCard, self.weeklyCard, self.scheduleCard, self.planCard,
                      self.lastRunCard, self.checksCard):
             card.linkActivated.connect(self._navigate)
         self.shortcutsCard.shortcutTriggered.connect(self._launchShortcut)
         self.shortcutsCard.editRequested.connect(self._editShortcuts)
+        self.planCard.orderRequested.connect(self._editOrder)
         # 绑定方法：页面销毁后 PySide 会自动断开这条全局信号。
         qconfig.themeChanged.connect(self._onThemeChanged)
         self._retranslateStatic()
@@ -102,11 +133,11 @@ class OverviewInterface(ScrollArea):
         self.greeting.setEvernightMode(active, animate=animate)
         self._rerender()
 
-    def playLogoHint(self):
-        self.greeting.playLogoHint()
+    def playLogoHint(self, source="logo"):
+        self.greeting.playLogoHint(source)
 
-    def dismissLogoHint(self):
-        self.greeting.dismissLogoHint()
+    def dismissLogoHint(self, *, keep_dizzy=False):
+        self.greeting.dismissLogoHint(keep_dizzy=keep_dizzy)
 
     # ---------- 显示 ----------
     def _retranslateStatic(self):
@@ -132,12 +163,13 @@ class OverviewInterface(ScrollArea):
         evernight = self._evernight
         now = snapshot.now
         self.greeting.render(snapshot.greeting, show_mascot=snapshot.show_mascot, background=snapshot.background,
-                             evernight=evernight)
+                             evernight=evernight, theme_button=snapshot.theme_button)
         self.powerCard.setReading(snapshot.power, now, unavailable="power" in unavailable, evernight=evernight)
         self._renderDaily(snapshot.daily, now, "daily" in unavailable)
         self._renderWeekly(snapshot.weekly, "weekly" in unavailable)
         self._renderSchedule(snapshot.schedule, now, "schedule" in unavailable)
-        self.planCard.setItems(snapshot.plan, unavailable="plan" in unavailable, evernight=evernight)
+        self.planCard.setItems(snapshot.plan, unavailable="plan" in unavailable, evernight=evernight,
+                               orderable=snapshot.plan_orderable)
         self.lastRunCard.setRun(snapshot.last_run, now, unavailable="last_run" in unavailable, evernight=evernight)
         self.shortcutsCard.setShortcuts(snapshot.shortcuts, hidden=snapshot.shortcuts_hidden,
                                         unavailable="shortcuts" in unavailable,
@@ -166,15 +198,16 @@ class OverviewInterface(ScrollArea):
 
     def _renderWeekly(self, weekly, unavailable):
         card = self.weeklyCard
+        fill = EVERNIGHT_LAVENDER if self._evernight else palette().sky_blue
         if unavailable or weekly is None:
             card.setValue("—")
-            card.meter.setSegments((), palette().sky_blue)
+            card.meter.setSegments((), fill)
             card.setNote(tr("暂时读不到周常进度"))
             return
         enabled = [item for item in weekly if item.enabled]
         done = [item for item in enabled if item.completed]
         card.setValue(str(len(done)), tr("/ {count} 项").format(count=len(enabled)))
-        card.meter.setSegments([item.completed for item in enabled], palette().sky_blue)
+        card.meter.setSegments([item.completed for item in enabled], fill)
         remaining = [item.name for item in enabled if not item.completed]
         if remaining:
             card.setNote(tr("剩余：{names}").format(names=" · ".join(remaining)))
@@ -230,6 +263,15 @@ class OverviewInterface(ScrollArea):
         if link and callable(navigate):
             navigate(link)
 
+    def _openThemeSetting(self):
+        """问候区的「界面主题」按钮只用一次：记下点过，再跳到设置。保存失败也照样跳转。"""
+        from module.config import cfg
+        try:
+            cfg.set_value(THEME_BUTTON_USED, True)
+        except OSError as error:
+            log.warning(f'无法保存「界面主题」按钮的使用记录：{error}')
+        self._navigate(THEME_LINK)
+
     def _onAction(self, button, widget):
         if button.id == "choose_task":
             self._showTaskMenu(widget)
@@ -237,8 +279,18 @@ class OverviewInterface(ScrollArea):
         if button.id in NAVIGATION_ACTIONS:
             self._navigate(button.link)
             return
+        if button.id == "report_issue":
+            from .run.report import open_report
+            open_report(self.window(), button.target)
+            return
         model = self.model
         if model is None:
+            return
+        if button.id == "return_home":
+            model.return_home(button.target)
+            return
+        if button.id == "restore_result":
+            model.restore_result(button.target)
             return
         if button.id in ("start_full", "continue"):
             model.start_full()
@@ -281,6 +333,11 @@ class OverviewInterface(ScrollArea):
             return
         from .overview.shortcut_dialog import ShortcutEditDialog
         if ShortcutEditDialog(self.window()).exec() and self.model is not None:
+            self.model.request_refresh()
+
+    def _editOrder(self):
+        from .overview.order_dialog import RunOrderDialog
+        if RunOrderDialog(self.window()).exec() and self.model is not None:
             self.model.request_refresh()
 
     def _showGreetingMenu(self, position):

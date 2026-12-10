@@ -2,12 +2,12 @@
 import html
 
 from PySide6.QtCore import QPointF, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 from qfluentwidgets import isDarkTheme, setFont
 
 from app.common.mascot import Mascot, load_mascot
-from app.overview.style import accent, brand, css, text_color, tone, with_alpha
+from app.overview.style import accent, brand, css, hint_gradient, text_color, tone
 from app.overview.widgets import LinkButton
 from app.pages.common import border_color, icon_of, is_evernight
 from module.localization import tr
@@ -69,7 +69,7 @@ class DocItem(QWidget):
             painter.setBrush(QColor(c, c, c, 16 if self._selected else 9))
             painter.drawRoundedRect(QRectF(self.rect()), 5, 5)
         if self._selected:
-            painter.setBrush(accent(evernight))
+            painter.setBrush(brand(evernight))
             painter.drawRoundedRect(QRectF(0, self.height() / 2 - 8, 3, 16), 1.5, 1.5)
         self._icon.icon(color=text_color()).paint(painter, QRect(12, (self.height() - 16) // 2, 16, 16))
         badge_width = 0
@@ -221,11 +221,10 @@ class TocView(QWidget):
 
 
 class SupportCard(QWidget):
-    """「没找到答案？」：认真姿势的三月七，引导去常见问题，或带上日志去 QQ 群提问。"""
+    """「没找到答案？」：引导去常见问题，或直接上报问题。"""
 
     faqClicked = Signal()
-    qqClicked = Signal()
-    logsClicked = Signal()
+    reportClicked = Signal()
     MASCOT_HEIGHT = 100
     TEXT_LEFT = 84
 
@@ -260,19 +259,18 @@ class SupportCard(QWidget):
         color = css(accent(evernight))
         self.titleLabel.setStyleSheet(f"color: {css(text_color())}; background: transparent;")
         self.bodyLabel.setStyleSheet(f"color: {css(text_color(secondary=True))}; background: transparent;")
-        text = html.escape(tr("换个说法搜索，或带上日志去 QQ 群提问"))
-        # 「日志」「QQ 群」做成链接；译文里找不到对应词时只显示文字。
-        for key, word in (("log-folder", tr("日志")), ("qq", tr("QQ 群"))):
-            escaped = html.escape(word)
-            if escaped and escaped in text:
-                text = text.replace(escaped, f'<a href="{key}" style="color: {color}; text-decoration: none;">{escaped}</a>', 1)
+        text = html.escape(tr("换个说法搜索，或者直接上报问题"))
+        # 「上报问题」做成链接；译文里找不到对应词时只显示文字。
+        word = html.escape(tr("上报问题"))
+        if word and word in text:
+            text = text.replace(word, f'<a href="report" style="color: {color}; text-decoration: none;">{word}</a>', 1)
         self.bodyLabel.setText(text)
         self.faqButton.setEvernight(evernight)
         self._pixmap = None
         self.update()
 
-    def _link(self, key):
-        (self.logsClicked if key == "log-folder" else self.qqClicked).emit()
+    def _link(self, _key):
+        self.reportClicked.emit()
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -281,13 +279,7 @@ class SupportCard(QWidget):
         path = QPainterPath()
         path.addRoundedRect(rect, 10, 10)
         evernight = is_evernight()
-        dark = isDarkTheme()
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        pink = with_alpha(brand(evernight), 0.16 if dark else 0.16)
-        sky = QColor(124, 195, 242, 34) if dark else QColor(100, 181, 236, 40)
-        gradient.setColorAt(0, pink)
-        gradient.setColorAt(1, sky)
-        painter.fillPath(path, gradient)
+        painter.fillPath(path, hint_gradient(rect, evernight))
         if self._pixmap is None:
             self._pixmap = load_mascot(Mascot.SERIOUS, self.MASCOT_HEIGHT, self.devicePixelRatioF(), evernight=evernight)
         if self._pixmap is not None and not self._pixmap.isNull():

@@ -9,7 +9,18 @@
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="roro.stellar.manager" />
+        <package android:name="kerneldroid.nightzuku" />
+        <package android:name="com.hamondev.shevery" />
+        <package android:name="com.churan.shizako" />
+        <package android:name="eu.darken.porter" />
         <package android:name="com.miHoYo.hkrpg" />
+        <package android:name="com.miHoYo.cloudgames.hkrpg" />
+        <package android:name="com.miHoYo.hkrpg.bilibili" />
+        <package android:name="com.HoYoverse.hkrpgoversea" />
+        <package android:name="com.oplus.games" />
+        <package android:name="com.coloros.gamespace" />
+        <package android:name="com.heytap.gamespace" />
     </queries>
 
     <application
@@ -32,6 +43,15 @@
             <meta-data
                 android:name="android.support.FILE_PROVIDER_PATHS"
                 android:resource="@xml/update_apk_paths" />
+        </provider>
+        <provider
+            android:name=".FeedbackFileProvider"
+            android:authorities="${applicationId}.feedback"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/feedback_paths" />
         </provider>
         <activity
             android:name=".MainActivity"

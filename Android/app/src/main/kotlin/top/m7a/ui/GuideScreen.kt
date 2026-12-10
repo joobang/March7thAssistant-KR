@@ -1,7 +1,6 @@
 package top.m7a.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -30,13 +29,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
+import top.m7a.BundledShizuku
 import top.m7a.PermissionState
 import top.m7a.Privilege
 import top.m7a.R
 import top.m7a.TaskState
+import top.m7a.bundledShizukuForSdk
 
 @Composable
 internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActions, navigator: Navigator) {
@@ -71,19 +71,23 @@ internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActio
                     Modifier.padding(top = 4.dp, bottom = 16.dp),
                 )
                 if (state.privilege == Privilege.SHIZUKU) {
-                    ShizukuSteps(state.permission, device, !state.busy, actions)
+                    ShizukuSteps(
+                        state.permission, device, !state.busy, actions,
+                        state.shizukuAndroid17Warning, state.shizukuStopRisk, state.officialShizukuOnAndroid17,
+                    )
                 } else {
                     RootSteps(state.permission, !state.busy, actions)
                 }
             }
-            if (ready) {
+            // 旧版 Shizuku 在 Android 17 上已就绪也会中途停止，这时不再招呼回首页开始，先换装。
+            if (ready && !state.shizukuStopRisk) {
                 PanelCard {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text(tr(R.string.guide_ready_title), style = MaterialTheme.typography.titleMedium)
                             BodyText(tr(R.string.guide_ready_detail), Modifier.padding(top = 4.dp))
                         }
-                        Image(painterResource(R.drawable.chibi_ok), null, Modifier.padding(start = 8.dp).width(112.dp))
+                        MascotImage(R.drawable.chibi_ok, themeArt(R.drawable.chibi_ok), null, Modifier.padding(start = 8.dp).width(112.dp))
                     }
                     Button({ navigator.openTab(Tab.HOME) }, Modifier.padding(top = 12.dp).fillMaxWidth().heightIn(min = 48.dp)) {
                         Text(tr(R.string.guide_back_home))
@@ -101,10 +105,18 @@ internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActio
 
             SectionLabel(tr(R.string.guide_stability))
             PanelCard {
-                TipRow(
-                    M7Icons.Warning, tr(R.string.guide_tip_miui),
-                    tone = if (device.miui) Tone.WARNING else Tone.NEUTRAL,
-                )
+                if (device.oplus) {
+                    TipRow(M7Icons.Warning, tr(R.string.guide_tip_oplus), tone = Tone.WARNING)
+                    TipRow(M7Icons.Display, tr(R.string.guide_tip_oplus_display), tone = Tone.WARNING)
+                    TipRow(M7Icons.Warning, tr(R.string.guide_tip_miui), tone = Tone.NEUTRAL)
+                } else {
+                    TipRow(
+                        M7Icons.Warning, tr(R.string.guide_tip_miui),
+                        tone = if (device.miui) Tone.WARNING else Tone.NEUTRAL,
+                    )
+                    TipRow(M7Icons.Warning, tr(R.string.guide_tip_oplus), tone = Tone.NEUTRAL)
+                    TipRow(M7Icons.Display, tr(R.string.guide_tip_oplus_display), tone = Tone.NEUTRAL)
+                }
                 TipRow(M7Icons.ScreenOff, tr(R.string.guide_tip_lock))
                 TipRow(M7Icons.Stop, tr(R.string.guide_tip_clean))
                 TipRow(M7Icons.Battery, tr(R.string.guide_tip_battery))
@@ -120,7 +132,16 @@ internal fun GuideScreen(state: TaskState, device: DeviceInfo, actions: AppActio
 }
 
 @Composable
-private fun ShizukuSteps(permission: PermissionState, device: DeviceInfo, enabled: Boolean, actions: AppActions) {
+private fun ShizukuSteps(
+    permission: PermissionState,
+    device: DeviceInfo,
+    enabled: Boolean,
+    actions: AppActions,
+    android17Warning: Boolean,
+    stopRisk: Boolean,
+    officialOnAndroid17: Boolean,
+) {
+    val compat = bundledShizukuForSdk(device.sdk) == BundledShizuku.ANDROID17
     val position = when (permission) {
         PermissionState.NOT_INSTALLED -> 0
         PermissionState.NOT_RUNNING -> 1
@@ -133,12 +154,27 @@ private fun ShizukuSteps(permission: PermissionState, device: DeviceInfo, enable
         else -> StepState.PENDING
     }
 
+    // 旧版在 Android 17 上已就绪也会中途停止，直接说要换装；其余官方旧版只是可能不兼容，连不上时再换。
+    if (stopRisk) {
+        Notice(tr(R.string.shizuku_android17_stop_warning), tone = Tone.WARNING)
+    } else if (android17Warning) {
+        Notice(tr(R.string.shizuku_android17_warning), tone = Tone.WARNING)
+        BodyText(tr(R.string.shizuku_android17_migration), Modifier.padding(top = 8.dp))
+    } else if (officialOnAndroid17) {
+        // 官方版已就绪时能正常用，只是 Shizuku 里的授权列表显示为空，解释一句，不劝换装。
+        Notice(tr(R.string.shizuku_android17_empty_list), Modifier.padding(bottom = 12.dp))
+    }
+    if (stopRisk || android17Warning) {
+        TextButton(actions.openShizukuSettings, enabled = enabled) {
+            Text(tr(R.string.shizuku_uninstall_original))
+        }
+    }
     StepItem(1, tr(R.string.guide_install_title), stateOf(0)) {
         if (position == 0) {
-            BodyText(tr(R.string.guide_install_detail), Modifier.padding(top = 4.dp))
+            BodyText(tr(if (compat) R.string.guide_install_compat_detail else R.string.guide_install_detail), Modifier.padding(top = 4.dp))
             StepButton(tr(R.string.install_shizuku_offline), actions.installShizuku, enabled = enabled)
             TextButton(actions.downloadShizuku, enabled = enabled) {
-                Text(tr(R.string.shizuku_releases))
+                Text(tr(if (compat) R.string.shizuku_compat_releases else R.string.shizuku_releases))
             }
         } else {
             BodyText(tr(R.string.guide_install_done))

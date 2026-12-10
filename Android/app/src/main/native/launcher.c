@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-enum { SHELL_UID = 2000, INET_GID = 3003 };
+enum { SHELL_UID = 2000, INET_GID = 3003, READPROC_GID = 3009 };
 
 static void fail(const char *stage) {
     perror(stage);
@@ -89,7 +89,15 @@ static bool audio_record(const char *name) {
 
 static void prepare_service_files(const char *directory) {
     int parent = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (parent == -1) file_error(directory, ".", "open", errno);
+    if (parent == -1) {
+        if (errno == ENOENT) {
+            // 目录不存在时没有旧 Root 文件需要迁移，也不盲目以 Root 创建以免 SELinux 标签错配；
+            // 后续由降权后的 AppServer 走抽象套接字锁回退。
+            fprintf(stderr, "prepare service files: %s missing (ENOENT); skipping migration\n", directory);
+            return;
+        }
+        file_error(directory, ".", "open", errno);
+    }
     const char *locks[] = { "m7a-device-service.lock", "m7a-device-service.cleanup.lock" };
     for (size_t i = 0; i < sizeof(locks) / sizeof(locks[0]); i++) {
         int fd = open_for_shell(parent, directory, locks[i], false);
@@ -123,8 +131,9 @@ static void prepare_service_files(const char *directory) {
 static int exec_service(const char *apk, const char *option, const char *nice_name) {
     if (getuid() == 0) {
         prepare_service_files("/data/local/tmp");
-        const gid_t inet = INET_GID;
-        if (setgroups(1, &inet) || setresgid(SHELL_UID, SHELL_UID, SHELL_UID) ||
+        // /proc 的 hidepid=2 也会限制降权后的 shell；和 adb/Shizuku 一样保留进程读取组。
+        const gid_t groups[] = { INET_GID, READPROC_GID };
+        if (setgroups(sizeof(groups) / sizeof(groups[0]), groups) || setresgid(SHELL_UID, SHELL_UID, SHELL_UID) ||
             setresuid(SHELL_UID, SHELL_UID, SHELL_UID)) fail("drop to shell");
     }
     if (getuid() != SHELL_UID || geteuid() != SHELL_UID) return 2;
@@ -186,5 +195,11 @@ int main(int argc, char **argv) {
     }
     int status;
     if (TEMP_FAILURE_RETRY(waitpid(child, &status, 0)) == -1) fail("waitpid");
+    if (WIFSIGNALED(status)) {
+        fprintf(stderr, "M7A_SERVICE_EXIT pid=%d signal=%d (%s)\n", child, WTERMSIG(status), strsignal(WTERMSIG(status)));
+    } else if (WIFEXITED(status)) {
+        fprintf(stderr, "M7A_SERVICE_EXIT pid=%d code=%d\n", child, WEXITSTATUS(status));
+    }
+    fflush(stderr);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
 }

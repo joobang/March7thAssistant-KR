@@ -333,6 +333,7 @@ class OCR:
                     ["sysctl", "-n", "machdep.cpu.brand_string"],
                     stderr=subprocess.DEVNULL,
                     text=True,
+                    encoding="locale",
                 ).strip()
                 if brand_string:
                     return brand_string.lower()
@@ -367,6 +368,7 @@ class OCR:
                             ["sysctl", "-n", sysctl_name],
                             stderr=subprocess.DEVNULL,
                             text=True,
+                            encoding="locale",
                         ).strip()
                     except Exception:
                         continue
@@ -804,6 +806,15 @@ class OCR:
                 for text, score in zip(result.txts or (), result.scores or ())
                 if text.strip() and score >= self.ocr.text_score]
 
+    @staticmethod
+    def _describe_image_shape(img):
+        if isinstance(img, Image.Image):
+            return f"{img.size[0]}x{img.size[1]}"
+        shape = getattr(img, "shape", None)
+        if shape is not None:
+            return "x".join(str(dim) for dim in shape)
+        return type(img).__name__
+
     def run(self, img, max_retries=3, *, recognition_only=False):
         """执行OCR识别，支持Image对象、文件路径和np.ndarray对象"""
         self.instance_ocr()
@@ -830,15 +841,27 @@ class OCR:
                 try:
                     # 记录开始时间，用于检测 DML 是否过慢
                     start_time = time.monotonic()
+                    thread_time = getattr(time, "thread_time", None)
+                    cpu_start = thread_time() if callable(thread_time) else None
                     # 连续 OCR 压测表明，峰值内存主要就在这一条调用链里产生：
                     # RapidOCR 会先构造包含原图引用和中间结果的输出对象，再转换
                     # 为 JSON 风格的 Python 结构。后续 replace_strings/convert_format
                     # 只是在此基础上继续处理，并不是主要的内存来源。
                     original_dict = self._infer(img, recognition_only)
                     elapsed_time = time.monotonic() - start_time
+                    cpu_elapsed = max(0.0, thread_time() - cpu_start) if cpu_start is not None else None
                     # self.logger.debug(f"OCR执行耗时: {elapsed_time:.2f} 秒")
                     self.ocr_time += elapsed_time
                     self.ocr_count += 1
+
+                    # 非 DML 引擎（如 Android/CPU 的 onnx_cpu、openvino_cpu）出现单次长卡顿时输出诊断日志
+                    if not self._use_dml and elapsed_time >= self._slow_threshold:
+                        cpu_diagnostic = f"{cpu_elapsed:.2f}s" if cpu_elapsed is not None else "不可用"
+                        self.logger.warning(
+                            f"OCR 推理耗时较长：{elapsed_time:.2f}s（线程CPU={cpu_diagnostic}，"
+                            f"引擎={getattr(self, '_resolved_mode', 'unknown')}，"
+                            f"尺寸={self._describe_image_shape(img)}）"
+                        )
 
                     # 检测 DML 是否过慢：第 1 次容忍预热残余的冷启动，第 2 次确认
                     # 真慢后即降级，避免在弱 GPU 上让用户长时间空等。
@@ -958,14 +981,29 @@ class OCR:
                         new_text = new_text.replace(old_str, new_str)
                         details.append(f'direct: "{old_str}" -> "{new_str}" ({count}次)')
 
-                # 条件替换：仅在目标替换字符串不已存在时才执行
+                # 补全短词干时一并吸收已有的前后缀，避免缺引号时重复补上整段地名。
                 for old_str, new_str in conditional.items():
-                    if not old_str:
+                    if not old_str or old_str not in new_text:
                         continue
-                    # 只有在 new_str 不在文本中且 old_str 存在时才替换
-                    if new_str not in new_text and old_str in new_text:
-                        count = new_text.count(old_str)
-                        new_text = new_text.replace(old_str, new_str)
+                    pattern = re.escape(old_str)
+                    if old_str in new_str:
+                        prefix, _, suffix = new_str.partition(old_str)
+                        punctuation = "「」『』\"'“”‘’—-·:：，,。"
+                        decoration = f"[{re.escape(punctuation)}]*"
+
+                        def affix_pattern(parts):
+                            # 最长重叠优先；标点可以缺失或错读，主体只匹配规范名称已有的字。
+                            return "(?:" + "|".join(
+                                "".join(decoration if char in punctuation else re.escape(char) for char in part)
+                                for part in parts
+                            ) + ")"
+
+                        before = affix_pattern(prefix[index:] for index in range(len(prefix) + 1))
+                        after = affix_pattern(suffix[:length] for length in range(len(suffix), -1, -1))
+                        pattern = before + pattern + after
+                    corrected, count = re.subn(pattern, lambda _: new_str, new_text)
+                    if corrected != new_text:
+                        new_text = corrected
                         details.append(f'conditional: "{old_str}" -> "{new_str}" ({count}次)')
 
                 # 如果发生了替换，更新并记录详细信息

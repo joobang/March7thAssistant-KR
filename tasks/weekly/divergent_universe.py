@@ -3127,7 +3127,7 @@ class DivergentUniverse:
             finish = {du.compact(text) for _, (text, score) in frame.in_area(finish_area)
                       if score >= du.MIN_CONFIDENCE}
             exits = [box for box, (text, score) in frame.in_area(exit_area)
-                     if du.compact(text) == "나가기" and score >= du.MIN_CONFIDENCE]
+                     if du.compact(text) in {"나가기", "저장후나가기"} and score >= du.MIN_CONFIDENCE]
             if (len(exits) == 1 and "종료및결산" in finish
                     and any("차분화우주" in title and "연산" in title for title in headings)):
                 break

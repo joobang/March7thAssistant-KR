@@ -5,12 +5,28 @@ import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+/** 用 su 跑一条短命令。和下面一样只传 UID，命令从标准输入写进去；输出合并在标准输出里。 */
+internal fun startRootCommand(command: String): java.lang.Process {
+    val process = ProcessBuilder("su", "0").redirectErrorStream(true).start()
+    try {
+        process.outputStream.bufferedWriter().use {
+            it.write(command)
+            it.newLine()
+        }
+    } catch (error: IOException) {
+        process.destroy()
+        throw error
+    }
+    return process
+}
+
 internal class RootAccess(
     private val launcher: File,
     private val startProcess: (List<String>) -> java.lang.Process = {
         ProcessBuilder(it).redirectErrorStream(true).start()
     },
     private val warn: (String) -> Unit = { Log.w("M7ARoot", it) },
+    private val trace: (String) -> Unit = {},
 ) {
     @Volatile
     var permission = PermissionState.NOT_CHECKED
@@ -49,7 +65,11 @@ internal class RootAccess(
 
     fun open(apkPath: String, token: String, cancelled: () -> Boolean = { false }): DeviceLease {
         val shell = startShell(token)
-        return shell.open(token, startDeadline(), cancelled, start = { shell.writeLine(appServerCommand(apkPath)) }) {
+        return shell.open(
+            token, startDeadline(), cancelled,
+            start = { shell.writeLine(appServerCommand(apkPath)) },
+            trace = trace,
+        ) {
             permission = PermissionState.NOT_AUTHORIZED
             DeviceFailure("root_unavailable", "设备端未请求令牌")
         }

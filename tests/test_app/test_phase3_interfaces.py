@@ -1,4 +1,5 @@
 """Integration through the desktop pages, with external operations replaced at their boundaries."""
+from dataclasses import replace
 from math import ceil
 from pathlib import Path
 import sys
@@ -21,6 +22,41 @@ def editable(window, monkeypatch):
     for method in ("set_value", "set_values"):
         monkeypatch.setattr(cfg, method, getattr(type(cfg), method).__get__(cfg))
     return window
+
+
+def test_long_card_titles_and_sliders_give_way_on_narrow_pages(window):
+    """窄窗口下卡片标题和页面副标题放不下时省略（全文在提示里）；滑块平时 268 宽，页面窄时最窄缩到 140。"""
+    window.stackedWidget.setAnimationEnabled(False)
+    window.taskInterface.showTask("assets")
+    title = window.taskInterface.pages["assets"].host.emberSpecialPassEnableCard.titleLabel
+    assert title.property("m7aElide") and title.minimumWidth() == 1
+    assert window.taskInterface.subtitleLabel.property("m7aElide")
+    assert window.navigate("special:unknowable")
+    slider = window.specialInterface.pages["unknowable"].host.unknowableDifficultyCard.slider
+    assert slider.minimumWidth() == 140 and slider.sizeHint().width() >= 268
+
+
+def test_task_headers_switch_by_page_width_in_english(window, qtbot):
+    """英文的标题、状态和进度行比中文长。页头按页面视口的宽度换排版，宽版需要的宽度也要算上进度行，
+    否则按钮放在右边放不下时，滚动区会把页面撑出视口，右边被裁掉。"""
+    window.stackedWidget.setAnimationEnabled(False)
+    window.resize(1100, 760)
+    switch_language(qtbot, window, "en_US")
+    try:
+        window.openPage("taskInterface")
+        tasks = window.taskInterface
+        for task_id in list(tasks.pages):
+            tasks.showTask(task_id)
+            QApplication.processEvents()
+            page = tasks.pages[task_id]
+            header, room = page.header, page.viewport().width() - 12
+            assert header._narrow or room >= header._wideWidth(), task_id
+            header.fitWidth(10000)
+            assert not header._narrow and header.minimumSizeHint().width() <= header._wideWidth(), task_id
+            header.fitWidth(room)
+            assert header._narrow == (room < header._wideWidth()), task_id
+    finally:
+        switch_language(qtbot, window, "zh_CN")
 
 
 def test_search_shortcut_sidebar_keyboard_filters_and_empty_state(window, qtbot):
@@ -151,6 +187,50 @@ def test_pages_keep_theme_language_and_task_state(window, editable, qtbot):
         assert window._search_popup.pills[group]._text.startswith(label)
 
 
+@pytest.mark.parametrize("window", [{"evernight_unlocked": True}], indirect=True)
+def test_task_list_and_header_refresh_repeat_status(window, monkeypatch, qtbot):
+    from app.overview.style import PLAN_TONES, tone
+    from module.overview.samples import sample_snapshot
+
+    monkeypatch.setattr(cfg, "set_value", cfg.config.__setitem__)
+    window._evernight.animation_played = True
+    window.stackedWidget.setAnimationEnabled(False)
+    tasks = window.taskInterface
+    assert window.navigate("task:power")
+    row = tasks.listPanel.rows["power"]
+    pill = tasks.pages["power"].header.statusPill
+    for theme in ("light", "dark", "evernight", "light"):
+        window.set_ui_theme(theme)
+        monkeypatch.setattr(window.homeInterface.model, "snapshot", sample_snapshot("completed"))
+        tasks.refresh()
+        qtbot.waitUntil(pill.isVisible)
+        QApplication.processEvents()
+        badge = pill.repeatBadge
+        assert badge.isVisible() and badge.text() == "↻"
+        assert badge.geometry().contains(pill.geometry().topRight())
+        assert badge.y() < pill.y() and badge.geometry().right() > pill.geometry().right()
+        assert pill.parentWidget().rect().contains(badge.geometry())
+        background, foreground = tone(PLAN_TONES["pending"], theme == "evernight")
+        assert badge._backgroundColor() == background
+        assert badge.palette().color(badge.foregroundRole()) == foreground
+    ready = sample_snapshot("ready")
+    power = next(item for item in ready.plan if item.id == "power")
+    for status, label, kind in (("pending", "将执行", "accent"), ("disabled", "未开启", "neutral"),
+                                ("running", "进行中", "accent"), ("done_repeat", "今日已完成", "success")):
+        repeat = status == "done_repeat"
+        snapshot = replace(ready, plan=(replace(power, status=status, status_text=label),))
+        monkeypatch.setattr(window.homeInterface.model, "snapshot", snapshot)
+        tasks.refresh()
+        detail = "" if status == "disabled" else " · " + power.summary
+        assert row.statusLabel.fullText() == label + (" ↻" if repeat else "") + detail
+        assert pill.text() == label
+        assert pill.width() == pill.widthForText(label)
+        assert pill.repeatBadge is badge and badge.isVisible() == repeat
+        assert pill._kind == kind
+        assert pill.toolTip() == ("今日已完成，将再次执行" if repeat else "")
+        assert pill.accessibleName() == (pill.toolTip() or label)
+
+
 def test_task_switch_reward_strategy_and_default_control(editable, qtbot):
     from app.content.settings_state import defaults_for
     from module.settings_registry import find_setting
@@ -276,6 +356,9 @@ def test_power_order_follows_the_settings(editable, qtbot):
     cfg.set_value("power_plan_continue", False)
     shows("先刷 1 项", "计划刷完就停，不会刷", "计划刷完就停，不会刷")
     cfg.set_values({**base, "control_backend": "adb", "ui_profile": "touch_720"})
+    qtbot.waitUntil(lambda: not steps["target"].isHidden())
+    assert (steps["plan"]._number, steps["target"]._number, steps["default"]._number) == (1, 2, 3)
+    cfg.set_values({"control_backend": "cloud", "ui_profile": "touch_720"})
     qtbot.waitUntil(steps["target"].isHidden)
     assert (steps["plan"]._number, steps["default"]._number, steps["default"]._last) == (1, 2, True)
     editable.stackedWidget.setAnimationEnabled(False)

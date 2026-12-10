@@ -78,7 +78,7 @@ TASKS = (
     Task("fight", "按地图路线清理大世界敌人。", ("fight_enable",), "fight", ("fight",), tuple(TASK_MENUS["fight"].items()),
          (("ranged", "远程一号位锄地"), ("acheron", "黄泉一号位锄地"), ("reward_only", "仅获取特殊物品"))),
     Task("echo", "按所选星期挑战历战余响。", ("echo_of_war_enable",), "echo", ("echo",), touch=True),
-    Task("currencywars", "参加货币战争并获取每周积分。", ("currencywars_enable",), "currencywars", ("currencywars",),
+    Task("currencywars", "参加货币战争并获取每周积分。", ("currencywars_enable",), "currencywars", ("weekly_currencywars",),
          tuple(TASK_MENUS["currencywars"].items()), (("weekly", "刷周积分"), ("promotion", "刷晋升点"), ("rank", "冲职级"))),
     Task("universe", "获取差分宇宙积分，或按配置运行模拟宇宙。", ("weekly_divergent_enable",), "divergent",
          ("weekly_divergent", "divergent_count", "universe"), tuple(TASK_MENUS["universe"].items())),
@@ -112,7 +112,7 @@ def status(task, rows, config, *, supported=True):
         kind = "unsupported"
     else:
         states = {row.status for row in steps}
-        kind = next((s for s in ("running", "pending", "claim_only", "not_due", "zero_count",
+        kind = next((s for s in ("running", "pending", "claim_only", "done_repeat", "not_due", "zero_count",
                                  "done_day", "done_week", "done_month", "unsupported", "disabled")
                      if s in states), "unknown")
     progress = tuple((key, config.get_value(key)) for item in SETTINGS if item.page == task.id
@@ -131,11 +131,11 @@ class OrderState:
 
 def power_order(config):
     """清体力依次考虑的三个来源，以及按现在的设置会不会用到。顺序和 Power.run 一致。"""
-    from module.content_visibility import Visibility
+    from module.connection_values import build_target_supported
     from tasks.power.policy import remaining_plan
     plan, remaining = config.power_plan, remaining_plan(config)
     stop = bool(remaining) and not config.power_plan_continue
-    target = bool(config.build_target_enable) and not Visibility.read(config).touch
+    target = bool(config.build_target_enable) and build_target_supported(config)
     name = (config.instance_names or {}).get(config.instance_type)
     chosen = bool(name) and name != "无"
     after = ("skip", tr("计划刷完就停，不会刷")) if stop else ("then", tr("计划刷完再刷"))

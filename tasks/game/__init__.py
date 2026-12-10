@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from module.accounts.runtime import AccountError, load_acc_and_pwd, mark_expired, prepare_launch, verify_ready
 from module.accounts.switching import renew as renew_login
 from utils.registry.gameaccount import gamereg_uid
+from .login_switch import game_login_switch
 from .starrailcontroller import GameResolutionMismatch, StarRailController
 from .adb_check import wait_for_game as wait_for_adb_game
 
@@ -26,7 +27,8 @@ from module.logger import log
 from module.screen import screen
 from module.automation import auto
 from module.automation.automation import screenshot_retry_timeout
-from module.automation.background_input import WINDOW_WAIT_SECONDS, GameWindowLost, InputInterrupted
+from module.automation.background_input import WINDOW_WAIT_SECONDS, GameWindowLost, InputInterrupted, input_wait_limit
+from module.automation.input_base import observe_input_dispatch
 from module.automation.windows_input import WindowsInputApi
 from module.config import cfg
 from module.config.platform import ProfileAssetNotFoundError, TouchProfileInputError, get_control_backend, get_ui_profile
@@ -239,6 +241,11 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
     login_attempts = 0
     credentials_started = False
     login_error = None
+    login_network_recovery = False
+    login_network_inputs = 0
+    login_network_wait_until = 0
+    # 按账号运行、在游戏登录框里切换时才有；重试启动时沿用，记得已经登出过、点过进入游戏。
+    login_switch = game_login_switch(cfg) if backend == "local" else None
 
     def remaining_startup_time():
         return max(0, deadline - time.monotonic())
@@ -300,23 +307,80 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
         if auto.find_element("前往启动器下载最新客户端", "text", take_screenshot=False, include=True):
             raise GameClientOutdatedError(tr("检测到游戏客户端版本过低，请前往启动器下载最新客户端"))
 
+    def recover_login_network_error(confirmed_screen):
+        """确认已知的登录网络弹窗，回到标题页后重新进入；与首帧等待共用时限。"""
+        nonlocal login_network_recovery, login_network_inputs, login_network_wait_until
+        try:
+            with screenshot_retry_timeout(0):
+                auto.take_screenshot()
+                network_error = auto.find_element(
+                    "./assets/images/zh_CN/exception/login_network_error.png", "image", 0.9,
+                    take_screenshot=False,
+                )
+                if network_error:
+                    login_network_recovery = True
+                    target = "./assets/images/zh_CN/base/confirm.png"
+                elif not login_network_recovery:
+                    return False
+                elif confirmed_screen in ("click_enter", "start_game"):
+                    target = f"./assets/images/screen/{confirmed_screen}.png"
+                else:
+                    # 已发送确认或进入，等后续新画面，避免 Esc 干扰登录转场。
+                    return True
+
+                if time.monotonic() < login_network_wait_until:
+                    return True
+                # 确认与重新进入共用六次输入预算，回执缺失也不另起重试。
+                if login_network_inputs >= 6:
+                    raise GameStartupUnavailable("登录网络异常多次重试后仍未恢复，请检查网络或代理设置，已保留游戏现场")
+                point = auto.find_element(target, "image", 0.9, take_screenshot=False)
+                pause_ctl.checkpoint()
+                if not point or remaining_startup_time() <= 0:
+                    return True
+
+                def dispatched(at):
+                    nonlocal login_network_inputs, login_network_wait_until
+                    login_network_inputs += 1
+                    login_network_wait_until = at + 3
+                    log.info(f"尝试恢复登录网络异常（{login_network_inputs}/6），等待游戏画面变化")
+
+                with input_wait_limit(min(1, remaining_startup_time()), deadline=deadline):
+                    with observe_input_dispatch(dispatched, deadline=deadline):
+                        if getattr(auto.input_handler, "reports_dispatch", False) is not True:
+                            dispatched(time.monotonic())
+                        auto.click_element_with_pos(point)
+                return True
+        except (InputInterrupted, GameWindowLost, GameRecoveryError, ProfileAssetNotFoundError, TouchProfileInputError):
+            raise
+        except (OSError, RuntimeError) as error:
+            log.debug(f"登录网络异常恢复暂不可用，等待重新检查：{error}")
+            return True
+
     def check_and_click_enter():
+        # 在游戏登录框里切换账号时，切完之前只处理通用弹窗，不点进入、不点「登录其他账号」。
+        switch_state = login_switch.step() if login_switch is not None else "done"
+        if switch_state == "acted":
+            return False
         # 点击进入
-        if auto.click_element("./assets/images/screen/click_enter.png", "image", 0.9):
+        if switch_state == "done" and auto.click_element("./assets/images/screen/click_enter.png", "image", 0.9):
             return True
         check_local_client_version()
-        if credentials_started or try_local_login():
+        if switch_state == "done" and (credentials_started or try_local_login()):
             return False
         # 游戏热更新，需要确认重启
         auto.click_element("./assets/images/zh_CN/base/confirm.png", "image", 0.9, take_screenshot=False)
         # 网络异常等问题，需要重新启动
         auto.click_element("./assets/images/zh_CN/base/restart.png", "image", 0.9, take_screenshot=False)
-        # 适配国际服，需要点击“开始游戏”
-        auto.click_element("./assets/images/screen/start_game.png", "image", 0.9, take_screenshot=False)
-        # 出现多账号登录页时，需要点击“登录其他账号”
-        auto.click_element("./assets/images/screen/login_switch_account.png", "image", 0.9, take_screenshot=False)
+        if switch_state == "done":
+            # 适配国际服，以及国服重新登录后，需要点击“开始游戏”
+            auto.click_element("./assets/images/screen/start_game.png", "image", 0.9, take_screenshot=False)
+        if login_switch is None:
+            # 出现多账号登录页时，需要点击“登录其他账号”
+            auto.click_element("./assets/images/screen/login_switch_account.png", "image", 0.9, take_screenshot=False)
         # 适配用户协议和隐私政策更新提示，需要点击“同意”
         auto.click_element("./assets/images/screen/agree_update.png", "image", 0.9, take_screenshot=False)
+        if login_switch is not None:
+            return False
         # 适配B服，需要点击“登录”，强制使用前台截图方式（#901）
         if auto.find_element(("bilibili游戏隐私政策提示", "登录记录"), "text", use_background_screenshot=False):
             if auto.matched_text == "bilibili游戏隐私政策提示":
@@ -383,6 +447,7 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
     def start_local_game(starrail):
         nonlocal started_local_process
         resolution = get_ui_profile(cfg).resolution
+        auto_set_resolution = game_option_enabled(cfg, "auto_set_resolution_enable")
 
         def switch_to_window():
             pause_ctl.checkpoint()
@@ -390,7 +455,7 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
 
         def check_local_resolution():
             try:
-                starrail.check_resolution(*resolution)
+                starrail.check_resolution(*resolution, auto_resize=auto_set_resolution)
             except (GameWindowLost, InputInterrupted):
                 raise
             except (OSError, RuntimeError) as error:
@@ -403,7 +468,7 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
             switched = True
         if not switched:
             try:
-                if game_option_enabled(cfg, "auto_set_resolution_enable"):
+                if auto_set_resolution:
                     starrail.change_resolution(*resolution)
                     starrail.change_auto_hdr("disable")
 
@@ -565,6 +630,8 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
             elif isinstance(probe_error, GameRecoveryError):
                 raise probe_error
         if backend == "local":
+            if (not ready or confirmed_screen in ("start_game", "click_enter")) and recover_login_network_error(confirmed_screen):
+                return False
             if not ready or confirmed_screen in ("start_game", "click_enter"):
                 check_local_client_version()
             if not ready and (credentials_started or try_local_login()):
@@ -600,6 +667,8 @@ def start_game(headless=None, *, optimize_graphics=True, screen_ready=None, pres
             ready = wait_until(task_screen_ready, ready_timeout)
             pause_ctl.checkpoint()
             if not ready:
+                if login_network_recovery:
+                    raise GameStartupUnavailable("登录网络异常后等待进入游戏超时，请检查网络或代理设置，已保留游戏现场")
                 if retry + 1 < MAX_RETRY and not credentials_started and (started_local_process or recovery_attempted):
                     raise TimeoutError("获取当前界面超时") from readiness_error
                 message = "未能确认游戏起始画面，已保留游戏现场"
@@ -726,15 +795,18 @@ def stop(detect_loop=False, *, success=True):
             notify_after_finish_not_loop()
         if cfg.play_audio and not child:
             play_finish_audio()
+        # 云·星穹铁道退出时要认确认弹窗，趁 OCR 还在先收尾；官服仍由下面的完成后操作关闭或保留。
+        if get_control_backend(cfg) == "adb" and get_game_controller("adb").cloud_session_active() is True:
+            get_game_controller("adb").finish_run()
         # 在关闭游戏前优先退出 OCR 避免内存占用
         ocr.exit_ocr()
         if action in ["Exit", "Shutdown", "Sleep", "Hibernate", "Restart", "Logoff", "TurnOffDisplay", "RunScript"]:
             if get_game_controller().shutdown(action, on_stopped=_finish_game_run) is False:
                 raise RuntimeError(f"任务完成后的操作失败：{action}")
         else:
-            # 无完成后操作时也要在 CLI 等待回车前结束 ADB 会话。
+            # 无完成后操作时也要在 CLI 等待回车前结束 ADB 会话；云·星穹铁道同时关闭 App。
             if get_control_backend(cfg) == "adb":
-                get_game_controller("adb").close()
+                get_game_controller("adb").finish_run()
             _finish_game_run()
         log.hr("完成", 2)
         if success and not child and action not in ["Shutdown", "Sleep", "Hibernate", "Restart", "Logoff", "TurnOffDisplay", "RunScript"]:
@@ -981,7 +1053,8 @@ def auto_login(*, before_credentials=None):
         ensure_IME_lang_en()
         if before_credentials is not None:
             before_credentials()
-        auto.secretly_write(text, interval=0.1)
+        if auto.secretly_write(text, interval=0.1) is False:
+            raise PermissionError("自动填写账号密码未完成，已保留登录界面")
 
     account, password = load_acc_and_pwd(gamereg_uid())
     if auto.click_element("./assets/images/screen/account_and_password.png", "image", 0.9, max_retries=10):
@@ -1003,7 +1076,8 @@ def auto_login_os(*, before_credentials=None):
         time.sleep(1)
         if before_credentials is not None:
             before_credentials()
-        auto.secretly_write(text, interval=0.1)
+        if auto.secretly_write(text, interval=0.1) is False:
+            raise PermissionError("自动填写账号密码未完成，已保留登录界面")
 
     account, password = load_acc_and_pwd(gamereg_uid())
     if auto.click_element("./assets/images/screen/account_field_os.png", "image", 0.9, max_retries=10):

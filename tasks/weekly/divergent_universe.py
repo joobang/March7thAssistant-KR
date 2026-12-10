@@ -74,11 +74,12 @@ class DivergentUniverse:
         cfg.set_values(values)
         return counts
 
-    def start(self, universe_type: Optional[Literal["normal", "cycle"]] = None) -> bool:
+    def start(self, universe_type: Optional[Literal["normal", "cycle"]] = None, *, resume: bool = False) -> bool:
         if du.game_language(cfg) == "ko_KR":
-            return self.run_korean(universe_type)
-        log.hr('准备差分宇宙', '0')
-        success = self.run(universe_type)
+            return self.run_korean(universe_type, resume=resume)
+        log.hr('接管差分宇宙' if resume else '准备差分宇宙', '0')
+        # 中途接管只是不重新开局：打完和运行一次一样领奖、核对本周积分。
+        success = self.loop() if resume else self.run(universe_type)
         if success:
             Base.send_notification_with_screenshot("差分宇宙已完成", NotificationLevel.ALL, self.screenshot)
             self.screenshot = None
@@ -1497,6 +1498,10 @@ class DivergentUniverse:
             auto.press_key("esc")
             return
 
+        if title == "talent":
+            self.process_korean_talent_management()
+            return
+
         if title == "event":
             self.process_korean_event(frame)
             return
@@ -1612,6 +1617,24 @@ class DivergentUniverse:
             self._korean_event_choice = None
             return None
         return frame.event_choice_confirmation()
+
+    def process_korean_talent_management(self):
+        """Select and confirm a card on the Korean talent-management screen."""
+        middle_card = du.n150_area(445, 142, 134, 370)
+        if not auto.click_element(middle_card, "crop", take_screenshot=False):
+            raise RuntimeError("인재 관리 단계에서 가운데 구역 카드를 선택하지 못했습니다.")
+
+        time.sleep(0.5)
+        frame = self.korean_frame()
+        confirmation = frame.find("talent_confirm", "confirm")
+        if not confirmation:
+            # The next loop will inspect the screen again; never click a generic
+            # confirmation button unless the talent screen still guards it.
+            return
+        if not auto.click_element_with_pos(confirmation[1]):
+            raise RuntimeError("인재 관리 단계에서 확인 버튼 입력을 보내지 못했습니다.")
+        log.info("인재 관리 단계에서 가운데 구역 카드를 선택하고 확인했습니다.")
+        time.sleep(0.8)
 
     def process_korean_event(self, frame):
         confirmation = self.pending_korean_event_confirmation(frame)

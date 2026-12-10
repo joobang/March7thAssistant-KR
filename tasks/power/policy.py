@@ -9,7 +9,7 @@ from module.logger import log
 from module.instance_limits import CAVERN, CRIMSON_CALYX, ECHO, GOLDEN_CALYX, INSTANCE_LIMITS, ORNAMENT, STAGNANT_SHADOW
 
 ENTRY_TIMEOUT = 90
-BATTLE_TIMEOUT = 30 * 60
+BATTLE_TIMEOUT = 60 * 60
 DEFEAT_RETRIES = 2
 _POWER_METER = re.compile(r"\+*\s*(?:满\s*)?(\d{1,4})\s*/\s*300\s*[+十]*")
 _PC_POWER_METER = re.compile(r"\+*\s*(?:满\s*)?(\d{1,4})\s*(?:/|1)\s*300\s*[+十]*")
@@ -81,6 +81,12 @@ class SupportNameSearch:
 
 def normalize(text):
     return "".join(unicodedata.normalize("NFKC", text or "").split())
+
+
+def normalize_instance_name(text):
+    """副本名称只比较稳定主体；商标必须在 NFKC 展开成 TM 之前去掉。"""
+    value = normalize((text or "").replace("™", ""))
+    return "".join(char for char in value if char.isalnum())
 
 
 def _parse_meter(text, pattern):

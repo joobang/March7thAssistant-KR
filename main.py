@@ -2,8 +2,9 @@ import os
 import sys
 import argparse
 from contextlib import contextmanager, nullcontext
+from utils.paths import init_process_paths
 # 将当前工作目录设置为程序所在的目录，确保无论从哪里执行，其工作目录都正确设置为程序本身的位置，避免路径错误。
-os.chdir(os.path.dirname(sys.executable) if getattr(sys, 'frozen', False)else os.path.dirname(os.path.abspath(__file__)))
+init_process_paths(__file__)
 
 from utils.console import ensure_utf8_output
 
@@ -93,8 +94,12 @@ def parse_args():
     agent.add_argument(
         '--json',
         action='store_true',
-        help='以 JSON 输出结果（用于 --list、--list-workflows、--follow、--control 与任务运行）'
+        help='以 JSON 输出结果（用于 --list、--list-workflows、--follow、--control、--report 与任务运行）'
     )
+    agent.add_argument('--report', nargs='?', const='latest', metavar='RUN_ID',
+                       help='上报一次已结束的运行（省略 RUN_ID 或用 latest 选择最近一次，无需管理员权限）')
+    agent.add_argument('--report-note', default='', metavar='TEXT', help='上报问题时的补充说明')
+    agent.add_argument('--report-no-frames', action='store_true', help='上报问题时不附截图')
     agent.add_argument(
         '--non-interactive',
         action='store_true',
@@ -219,6 +224,11 @@ def parse_args():
         sys.exit(0)
 
     # 查询类命令：无需管理员权限，不运行任务
+    if args.report is not None:
+        from utils.cli_entry import report_command
+        sys.exit(report_command(args.report, note=args.report_note,
+                                include_frames=not args.report_no_frames, json_output=args.json))
+
     if args.status:
         from utils.cli_entry import print_status
         sys.exit(print_status())
@@ -290,7 +300,10 @@ if sys.platform == 'win32':
         try:
             backend = get_control_backend(cfg)
             get_ui_profile(cfg)
-            requires_admin = task_is_supported(requested, cfg) and not (requested == "screen_test" and backend == "adb")
+            requires_admin = task_is_supported(requested, cfg) and not (
+                (requested == "screen_test" and backend == "adb")
+                or (requested == "kitchen" and backend == "cloud")
+            )
         except InvalidGameConnection:
             requires_admin = False  # 由运行记录入口报告无效配置，无需提权。
     # 带 --run-id 的是入口转交出来的管理员进程：即使没拿到管理员权限也不能再转交一次，否则会不断重复启动自己
@@ -442,6 +455,7 @@ from tasks.weekly.universe import Universe
 from tasks.daily.redemption import Redemption
 from tasks.weekly.currency_wars import CurrencyWars
 from tasks.weekly.divergent_universe import DivergentUniverse
+from tasks.weekly.unknowable import UnknowableDomain
 from tasks.base import screen_test
 from tasks import character_export
 
@@ -470,7 +484,9 @@ if not adb_check_only and not is_docker_started():
         pass
 
 # 会操控游戏或替换程序文件的任务：同一时间只允许一个在运行
-EXCLUSIVE_ACTIONS = PAUSABLE_TASKS | {"game", "game_update", "game_pre_download", "app_update", "adb_check"}
+EXCLUSIVE_ACTIONS = PAUSABLE_TASKS | {
+    "game", "game_update", "game_pre_download", "app_update", "adb_check", "kitchen",
+}
 
 
 def _force_stop():
@@ -524,7 +540,8 @@ def _game_connection(task_id):
                 try:
                     yield
                 finally:
-                    controller.close()
+                    # 出错或被停止时也要关闭云·星穹铁道；官服只结束设备端会话。
+                    controller.finish_run()
         else:
             if "adb_status_endpoint" in run_session.record:
                 run_session.record.pop("adb_status_endpoint")
@@ -537,7 +554,7 @@ def _game_connection(task_id):
 
 
 def run_main_actions(no_run_immediately=False):
-    from utils.runs import effective_after_finish, publish_progress
+    from utils.runs import effective_after_finish, publish_progress, register_failure_screenshot
     is_first_run = no_run_immediately
     while True:
         if is_first_run:
@@ -550,7 +567,8 @@ def run_main_actions(no_run_immediately=False):
         main_start_time = time.time()
         with _game_connection("main"):
             try:
-                publish_progress(phase="prepare", current_step=None, steps=[], login_required=None)
+                publish_progress(phase="prepare", current_step=None, steps=[], login_required=None,
+                                 screenshot=None, screenshot_step=None, frames=[])
                 version.start()
                 publish_progress(phase="launch")
                 game.start()
@@ -567,6 +585,11 @@ def run_main_actions(no_run_immediately=False):
                 telemetry.track_task_complete("main", success is not False, time.time() - main_start_time)
                 if success is False:
                     if effective_after_finish(cfg.after_finish) == "Loop" and not is_gui_started():
+                        run_session.update_record(last_failed_round={
+                            "error": run_session.last_error, "screenshot": run_session.record.get("screenshot"),
+                            "screenshot_step": run_session.record.get("screenshot_step"),
+                            "frames": list(run_session.record.get("frames", ())),
+                        })
                         game.after_finish_is_loop()
                         continue
                     notif.flush_batch()
@@ -582,6 +605,7 @@ def run_main_actions(no_run_immediately=False):
                     raise
             except GameRecoveryError as error:
                 telemetry.track_task_complete("main", False, time.time() - main_start_time)
+                register_failure_screenshot(error.screenshot, error=str(error), kind="recovery")
                 if effective_after_finish(cfg.after_finish) != "Loop" or is_gui_started():
                     notif.flush_batch()
                     raise
@@ -590,8 +614,10 @@ def run_main_actions(no_run_immediately=False):
                 log.error(message)
                 run_session.update_record(last_failed_round={
                     "reason": error.reason, "error": str(error), "screenshot": error.screenshot,
+                    "frames": list(run_session.record.get("frames", ())),
                 })
-                notif.notify(content=message, image=error.screenshot, level=NotificationLevel.ERROR)
+                notif.notify(content=getattr(error, "notification_message", None) or message,
+                             image=error.screenshot, level=NotificationLevel.ERROR)
                 game.after_finish_is_loop(preserve_game=error.preserve_game and get_control_backend(cfg) == "local")
             except Exception:
                 telemetry.track_task_complete("main", False, time.time() - main_start_time)
@@ -617,9 +643,7 @@ def run_sub_task(action, task_override=None):
         task_power_request.acquire(log)
         game.prepare_korean_local_takeover()
         verify_ready(cfg)
-    elif action in ("currencywars", "currencywarsloop"):
-        game.start(headless=None, screen_ready=CurrencyWars.game_screen_ready, preserve_cloud_session=True)
-    elif action not in ("currencywarstemp", "divergenttemp"):
+    elif action not in ("currencywarstemp", "divergenttemp", "unknowabletemp"):
         game.start(headless=False if action in visible_cloud_tasks else None)
     else:
         task_power_request.acquire(log)
@@ -660,7 +684,7 @@ def run_sub_task(action, task_override=None):
         if mode == "loop":
             _run_loop_task_with_telemetry("divergentloop", universe.start)
         elif mode == "temp":
-            return universe.loop()
+            return universe.start(resume=True)
         else:
             return universe.start()
 
@@ -674,6 +698,8 @@ def run_sub_task(action, task_override=None):
         "divergent": lambda: divergent(),
         "divergentloop": lambda: divergent("loop"),
         "divergenttemp": lambda: divergent("temp"),
+        "unknowable": lambda: UnknowableDomain().start(),
+        "unknowabletemp": lambda: UnknowableDomain().start(resume=True),
         "fight": Fight.start,
         "screen_test": screen_test.run,
         "character_export": character_export.run,
@@ -811,12 +837,35 @@ def _run_action(action=None, no_run_immediately=False, workflow_name=None, workf
         task_power_request.acquire(log)
         return adb_check.run(game.get_game_controller("adb"))
 
+    if action == "kitchen":
+        from pathlib import Path
+
+        from tools.kitchen_entry import enter_kitchen
+        from tools.kitchen_flow import fast_input, game_screen_ready, run_flow
+        from utils.paths import logs_dir
+
+        publish_progress(phase="launch")
+        game.start(screen_ready=game_screen_ready, preserve_cloud_session=True)
+        publish_progress(phase="execute")
+        sample_dir = Path(os.environ.get("M7A_KITCHEN_SAMPLE_DIR", Path(logs_dir()) / "kitchen"))
+        # 进度经日志模块输出，图形界面才能显示时间和级别；只打印纯文本时两列都是空的。
+        with fast_input():
+            enter_kitchen(sample_dir / "entry", wait_for_game=60, echo=log.info)
+            completed = run_flow(sample_dir, max_minutes=120, wait_for_game=60, echo=log.info)
+        if not completed:
+            # 主线已完成，但「神的甜品店」营业一轮没有自动完成：按未完成结束，不能记成成功。
+            message = "欢闹厨房主线已完成，但未能自动完成「神的甜品店」营业一轮，请手动和幻太子对话后营业一轮"
+            log.warning(message)
+            run_session.note(error=message)
+            return False
+        return True
+
     # 完整运行
     if action is None or action == "main":
         return run_main_actions(no_run_immediately)
 
     # 子任务
-    elif action in ["routine", "daily", "power", "currencywars", "currencywarsloop", "currencywarstemp", "divergent", "divergentloop", "divergenttemp", "fight", "universe", "forgottenhall", "purefiction", "apocalyptic", "redemption", "screen_test", "character_export"]:
+    elif action in ["routine", "daily", "power", "currencywars", "currencywarsloop", "currencywarstemp", "divergent", "divergentloop", "divergenttemp", "unknowable", "unknowabletemp", "fight", "universe", "forgottenhall", "purefiction", "apocalyptic", "redemption", "screen_test", "character_export"]:
         page_task = run_session.record.get("page_task")
         if action == "routine" and isinstance(page_task, str):
             from tasks.page_actions import run_page
@@ -968,13 +1017,18 @@ if __name__ == "__main__":
             with pin_game_connection(cfg, connection=connection) if connection else nullcontext():
                 if terminal and get_control_backend(cfg) == "cloud":
                     cloud_game.preserve_running_browser()
-                screenshot_path = e.screenshot if terminal else save_error_screenshot(log)
+                if terminal:
+                    from utils.runs import register_failure_screenshot
+                    screenshot_path = e.screenshot
+                    register_failure_screenshot(screenshot_path, error=str(e), kind="recovery")
+                else:
+                    screenshot_path = save_error_screenshot(log, error=str(e), kind="exception")
             run_session.note(error=str(e), screenshot=screenshot_path, reason=e.reason if terminal else None)
             # 合并模式下先发送已收集的通知
             notif.flush_batch()
             # 发送通知，如果有截图则附带截图
             notify_kwargs = {
-                'content': cfg.notify_template['ErrorOccurred'].format(error=e),
+                'content': getattr(e, "notification_message", None) or cfg.notify_template['ErrorOccurred'].format(error=e),
                 'level': NotificationLevel.ERROR
             }
             if screenshot_path:

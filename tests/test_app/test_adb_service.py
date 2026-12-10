@@ -1,4 +1,5 @@
 """ADB 界面的服务层：后端切换写入的配置、设备发现和环境检查。全部使用模拟数据。"""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -228,6 +229,37 @@ def test_emulator_reports_resolution_only_for_emulators(adb):
     assert "resolution" not in run_checks(FakeConfig())
 
 
+def test_game_check_names_the_selected_client_and_suggests_the_installed_one(adb):
+    adb.environments[PHONE.serial] = replace(environment(installed=False), other_clients=("cloud",))
+    game = run_checks(FakeConfig())["game"]
+    assert game.status == service.FAIL
+    assert "官服" in game.detail
+    assert "云·星穹铁道" in game.guide and "游戏客户端" in game.guide
+
+
+def test_cloud_client_needs_the_newer_device_service(adb):
+    results = run_checks(FakeConfig(adb_game_client="cloud"))
+    assert results["game"].status == service.PASS and "云·星穹铁道" in results["game"].detail
+    assert results["service"].status == service.PASS
+    adb.features = ()
+    results = run_checks(FakeConfig(adb_game_client="cloud"))
+    assert results["service"].status == service.FAIL
+    assert results["display"].status == service.SKIP
+
+
+@pytest.mark.parametrize("client", ["bili", "not-a-client"])
+def test_unusable_client_only_fails_the_game_check(adb, client):
+    results = run_checks(FakeConfig(adb_game_client=client))
+    assert results["game"].status == service.FAIL
+    assert results["device"].status == results["service"].status == service.PASS
+
+
+def test_global_client_passes_game_check_when_installed(adb):
+    results = run_checks(FakeConfig(adb_game_client="global"))
+    assert results["game"].status == service.PASS
+    assert "国际服" in results["game"].detail
+
+
 def test_emulator_resolution_mismatch_depends_on_display_path(adb):
     adb.devices = [EMULATOR]
     adb.environments[EMULATOR.serial] = environment(EMULATOR, sdk=32, version="12", device_type="emulator",
@@ -244,7 +276,138 @@ def test_emulator_resolution_mismatch_depends_on_display_path(adb):
     "adb_not_found", "adb_server_restarted", "device_not_found", "multiple_devices", "device_not_ready",
     "android_version", "emulator_resolution", "game_not_installed", "jar_not_found", "service_busy",
     "service_version", "protocol_mismatch", "emulator_input_unsupported", "desktop_task_unsupported",
-    "inject_denied", "manual_action_required", "disconnected",
+    "inject_denied", "manual_action_required", "disconnected", "game_client", "cloud_time_exhausted",
+    "cloud_paid_time_disabled", "cloud_time_unreadable", "cloud_queue_timeout", "cloud_queue_time_config",
+    "cloud_app_start_timeout", "cloud_app_input_unconfirmed", "cloud_mobile_data_disabled", "cloud_floating_ball",
 ])
 def test_every_documented_error_code_has_its_own_guide(code):
     assert service.error_guide(code) != service.error_guide("not-a-known-code")
+
+
+# ---------- 工具下载 ----------
+
+@pytest.mark.parametrize("platform, expected", [("win32", True), ("darwin", True), ("linux", False)])
+def test_adb_download_support_and_not_found_guide(monkeypatch, platform, expected):
+    monkeypatch.setattr(service.sys, "platform", platform)
+    assert service.supports_adb_download() is expected
+    guide = service.error_guide("adb_not_found")
+    assert ("下载 adb" in guide) is expected
+
+
+def _build_platform_tools_zip(files):
+    from hashlib import sha256
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        for name, content in files.items():
+            archive.writestr(f"platform-tools/{name}", content)
+    payload = buffer.getvalue()
+    return payload, len(payload), sha256(payload).hexdigest()
+
+
+class _FakeResponse:
+    def __init__(self, payload, status_code=200):
+        self._payload = payload
+        self.status_code = status_code
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise service.requests.HTTPError(f"HTTP {self.status_code}")
+
+    def iter_content(self, chunk_size=256 * 1024):
+        for offset in range(0, len(self._payload), chunk_size):
+            yield self._payload[offset:offset + chunk_size]
+
+
+def test_download_adb_on_darwin_sets_executable_and_installs_atomically(monkeypatch, tmp_path):
+    import os
+    from module.game import adb_transport as transport
+
+    payload, size, digest = _build_platform_tools_zip({
+        "adb": b"#!/bin/sh\necho version\n",
+        "NOTICE.txt": b"notice",
+        "source.properties": b"Pkg.Revision=37.0.1\n",
+    })
+    spec = service._PlatformToolsPackage(
+        url="https://example.test/platform-tools-darwin.zip",
+        size=size,
+        sha256=digest,
+        executable="adb",
+        files=("adb", "NOTICE.txt", "source.properties"),
+    )
+    root = tmp_path / "PlatformTools"
+    checked = []
+
+    class FakeAdbRunner:
+        def __init__(self, path):
+            self.path = path
+
+        def run(self, *args):
+            checked.append((self.path, args, os.access(self.path, os.X_OK)))
+            return "Android Debug Bridge version 1.0.41"
+
+    monkeypatch.setattr(service.sys, "platform", "darwin")
+    monkeypatch.setattr(transport.sys, "platform", "darwin")
+    monkeypatch.setattr(service, "_PLATFORM_TOOLS_PACKAGES", {"darwin": spec})
+    monkeypatch.setattr(service, "managed_adb_directory", lambda: root)
+    monkeypatch.setattr(transport, "managed_adb_directory", lambda: root)
+    monkeypatch.setattr(service, "resolve_adb_path", lambda _p=None: (_ for _ in ()).throw(AdbError("adb_not_found", "未找到 adb")))
+    monkeypatch.setattr(service, "Adb", FakeAdbRunner)
+    monkeypatch.setattr(service, "get_update_download_requests_proxies", lambda: None)
+    monkeypatch.setattr(service.requests, "get", lambda url, **_kw: _FakeResponse(payload))
+
+    installed = service.download_adb(None, cancelled=lambda: False)
+
+    assert installed is not None
+    assert installed.parent.parent == root.resolve()
+    assert installed.name == "adb"
+    assert installed.is_file()
+    assert transport.find_managed_adb() == installed
+    if os.name != "nt":
+        assert os.access(installed, os.X_OK)
+        assert checked and checked[0][2] is True
+    assert checked[0][1] == ("version",)
+    assert list(root.glob(".download-*")) == []
+
+
+def test_download_adb_rejects_checksum_mismatch_without_leaving_files(monkeypatch, tmp_path):
+    payload, size, _digest = _build_platform_tools_zip({"adb": b"bad"})
+    spec = service._PlatformToolsPackage(
+        url="https://example.test/platform-tools-darwin.zip",
+        size=size,
+        sha256="0" * 64,
+        executable="adb",
+        files=("adb",),
+    )
+    root = tmp_path / "PlatformTools"
+
+    monkeypatch.setattr(service.sys, "platform", "darwin")
+    monkeypatch.setattr(service, "_PLATFORM_TOOLS_PACKAGES", {"darwin": spec})
+    monkeypatch.setattr(service, "managed_adb_directory", lambda: root)
+    monkeypatch.setattr(service, "resolve_adb_path", lambda _p=None: (_ for _ in ()).throw(AdbError("adb_not_found", "未找到 adb")))
+    monkeypatch.setattr(service, "get_update_download_requests_proxies", lambda: None)
+    monkeypatch.setattr(service.requests, "get", lambda url, **_kw: _FakeResponse(payload))
+
+    with pytest.raises(AdbError) as error:
+        service.download_adb(None, cancelled=lambda: False)
+
+    assert error.value.code == "adb_download_failed"
+    assert list(root.iterdir()) == []
+
+
+def test_download_adb_unsupported_platform_raises_not_found(monkeypatch):
+    monkeypatch.setattr(service.sys, "platform", "linux")
+    monkeypatch.setattr(service, "resolve_adb_path", lambda _p=None: (_ for _ in ()).throw(AdbError("adb_not_found", "未找到 adb")))
+
+    with pytest.raises(AdbError) as error:
+        service.download_adb(None, cancelled=lambda: False)
+
+    assert error.value.code == "adb_not_found"

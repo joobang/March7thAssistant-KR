@@ -43,6 +43,7 @@ def test_replay_uses_collector_schema_and_reports_ambiguity(tmp_path):
     ocr = [
         frame("spacing.png", row("방정식을　선택하세요")),
         frame("joined.png", row("방정식을선택하세요")),
+        frame("talent.png", row("인재 관리 단계")),
         frame("wrong-area.png", row("방정식을 선택하세요", x=60, y=22)),
         frame("short.png", row("사건")),
         frame("ambiguous.png", row("방정식을선택하세요"), row("일반 적 처치! 축복 1회 선택 가능")),
@@ -59,6 +60,7 @@ def test_replay_uses_collector_schema_and_reports_ambiguity(tmp_path):
     decisions = {item["image"]: item["decisions"] for item in report["frames"]}
     for image in ("spacing.png", "joined.png"):
         assert decisions[image]["title"]["hits"] == [{"id": "equation", "row": 0, "status": "matched"}]
+    assert decisions["talent.png"]["title"]["hits"] == [{"id": "talent", "row": 0, "status": "matched"}]
     assert decisions["wrong-area.png"]["title"]["outside_crop"][0]["id"] == "equation"
     assert decisions["wrong-area.png"]["title"]["status"] == "missing"
     assert decisions["short.png"]["title"]["status"] == "unsafe_label"
@@ -126,6 +128,32 @@ def test_task_title_dispatch_only_for_verified_unique_in_crop(task):
     set_ocr(auto, row("방정식을선택하세요"))
     assert obj.check_title()
     assert obj.process_korean_title.call_args.args[0] == "equation"
+
+
+def test_talent_management_title_dispatches_to_korean_handler(task):
+    obj, auto, _registry = task
+    obj.process_korean_talent_management = Mock()
+    set_ocr(auto, row("인재 관리 단계"))
+
+    assert obj.check_title()
+
+    obj.process_korean_talent_management.assert_called_once_with()
+
+
+def test_korean_talent_management_selects_middle_card_and_confirms(task):
+    obj, auto, _registry = task
+    confirmation_frame = Mock()
+    confirmation_frame.find.return_value = ("confirm", (890, 690))
+    obj.korean_frame = Mock(return_value=confirmation_frame)
+    auto.click_element.return_value = True
+    auto.click_element_with_pos.return_value = True
+
+    obj.process_korean_talent_management()
+
+    auto.click_element.assert_called_once_with(du.n150_area(445, 142, 134, 370), "crop",
+                                               take_screenshot=False)
+    confirmation_frame.find.assert_called_once_with("talent_confirm", "confirm")
+    auto.click_element_with_pos.assert_called_once_with((890, 690))
 
 
 def test_mode_click_uses_requested_id_and_blocks_collisions(task):

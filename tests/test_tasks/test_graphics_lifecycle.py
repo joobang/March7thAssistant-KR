@@ -28,7 +28,8 @@ def startup(monkeypatch):
     monkeypatch.setattr(game, "WindowsInputApi", windows)
     monkeypatch.setattr(game, "process_session_id", lambda: 1)
     monkeypatch.setattr(game, "auto", SimpleNamespace(input_handler=SimpleNamespace(is_background=False),
-                                                      press_mouse=Mock(), find_element=Mock(return_value=None)))
+                                                      press_mouse=Mock(), take_screenshot=Mock(),
+                                                      find_element=Mock(return_value=None)))
     monkeypatch.setattr(game, "wait_until", Mock(return_value=True))
     monkeypatch.setattr(game.time, "sleep", Mock())
     monkeypatch.setattr(game, "begin_temporary_graphics", Mock())
@@ -57,10 +58,12 @@ def test_pc_local_start_uses_profile_resolution(startup, already_running):
 
     if already_running:
         controller.change_resolution.assert_not_called()
-        controller.check_resolution.assert_called_once_with(*resolution)
+        controller.check_resolution.assert_called_once_with(*resolution, auto_resize=True)
     else:
         controller.change_resolution.assert_called_once_with(*resolution)
-        assert controller.check_resolution.call_args_list == [call(*resolution), call(*resolution)]
+        assert controller.check_resolution.call_args_list == [
+            call(*resolution, auto_resize=True), call(*resolution, auto_resize=True),
+        ]
 
 
 def test_start_recognizes_task_screen_before_generic_navigation(startup, monkeypatch):
@@ -141,17 +144,20 @@ def test_task_recognition_error_allows_a_confirmed_generic_page(startup, monkeyp
 
 
 @pytest.mark.parametrize("outcome", ("recovers", "repeated_exit", "window_missing"))
-def test_currency_wars_startup_checks_the_process_after_its_first_frame_fails(startup, monkeypatch, outcome):
+def test_task_screen_ready_startup_checks_the_process_after_its_first_frame_fails(startup, monkeypatch, outcome):
     from module.automation import automation, screenshot as screenshot_module
     from module.automation.screenshot import Screenshot
-    from tasks.weekly import currency_wars
+    from tasks.base.task_steps import GameRecoveryError
     from utils import wait
+
+    class ProbeUnavailable(GameRecoveryError):
+        reason = "probe_unavailable"
 
     game, controller, cfg = startup
     state = SimpleNamespace(running=True, window=True, now=0)
     clock = SimpleNamespace(monotonic=lambda: state.now,
                             sleep=lambda seconds: setattr(state, "now", state.now + seconds))
-    for module in (game, wait, automation, currency_wars):
+    for module in (game, wait, automation):
         monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(game, "wait_until", wait.wait_until)
     monkeypatch.setattr(game, "WindowsInputApi", Mock())
@@ -185,28 +191,36 @@ def test_currency_wars_startup_checks_the_process_after_its_first_frame_fails(st
 
     monkeypatch.setattr(Screenshot, "get_window", window_disappears)
     monkeypatch.setattr(Screenshot, "take_screenshot", Mock(side_effect=screenshot))
-    board = (("备战阶段", 472, 46), ("1-1", 472, 78), ("1/1", 960, 259), ("商店", 1624, 982),
-             ("出战", 1818, 750), ("前台区域", 975, 315), ("后台区域", 963, 577))
-    auto = Mock(input_handler=game.auto.input_handler, window_title="星穹铁道",
-                ocr_result=[([(x, y)], (text, 1)) for text, x, y in board])
+    auto = Mock(input_handler=game.auto.input_handler, window_title="星穹铁道", _screenshot_seq=0)
     auto.take_screenshot = MethodType(automation.Automation.take_screenshot, auto)
     auto._is_debug_enabled.return_value = False
     monkeypatch.setattr(game, "auto", auto)
-    monkeypatch.setattr(currency_wars, "auto", auto)
+
+    def probe_ready():
+        try:
+            with automation.screenshot_retry_timeout(3):
+                if not auto.take_screenshot():
+                    raise ProbeUnavailable("无法获取画面")
+            auto.perform_ocr(raise_on_error=True)
+            return True
+        except game.GameWindowLost:
+            raise
+        except Exception as error:
+            raise ProbeUnavailable(f"连续无法获取或识别游戏画面：{error}") from error
 
     if outcome == "recovers":
-        game.start_game(screen_ready=currency_wars.CurrencyWars.game_screen_ready)
+        game.start_game(screen_ready=probe_ready)
         controller.start_game_process.assert_called_once_with()
         auto.perform_ocr.assert_called_once_with(raise_on_error=True)
     elif outcome == "repeated_exit":
         with pytest.raises(game.GameStartupUnavailable, match="游戏进程多次退出") as error:
-            game.start_game(screen_ready=currency_wars.CurrencyWars.game_screen_ready)
+            game.start_game(screen_ready=probe_ready)
         assert error.value.reason == "game_startup_unavailable"
         assert controller.start_game_process.call_count == 2
         auto.perform_ocr.assert_not_called()
     else:
-        with pytest.raises(currency_wars.CurrencyWarsUnavailable, match="截图超时"):
-            game.start_game(screen_ready=currency_wars.CurrencyWars.game_screen_ready)
+        with pytest.raises(ProbeUnavailable, match="截图超时"):
+            game.start_game(screen_ready=probe_ready)
         controller.start_game_process.assert_not_called()
         auto.perform_ocr.assert_not_called()
         game.screen.get_current_screen.assert_called_once_with(autotry=False, max_retries=1)
@@ -560,10 +574,18 @@ def test_adb_start_keeps_waiting_after_a_transient_recovery_probe(startup, monke
 
     game, _, cfg = startup
     cfg.control_backend = "adb"
-    adb = Mock(capture_frame=Mock(side_effect=[("loading",), ("main",)]))
+    loading_image = Image.new("RGB", (1280, 720), "gray")
+    main_image = Image.new("RGB", (1280, 720), "white")
+    adb = Mock(capture_frame=Mock(side_effect=[(loading_image, (0, 0, 1280, 720), 1),
+                                              (main_image, (0, 0, 1280, 720), 1)]))
     monkeypatch.setattr(game, "get_game_controller", Mock(return_value=adb))
     monkeypatch.setattr(adb_ready, "_load_template", lambda name: None)
-    monkeypatch.setattr(adb_ready, "_match", lambda frame, name, template: (1, 1) if frame == name else None)
+    monkeypatch.setattr(adb_ready, "_match", lambda *args: None)
+    startup_auto = SimpleNamespace()
+    startup_screen = SimpleNamespace(check_screen=lambda *args, **kwargs: False, current_screen="main",
+                                     get_current_screen=lambda **kwargs: startup_auto.screenshot is main_image)
+    monkeypatch.setattr(adb_ready, "auto", startup_auto)
+    monkeypatch.setattr(adb_ready, "screen", startup_screen)
     game.auto.find_element.side_effect = game.AdbError(code, "测试截图失败")
 
     if code == "disconnected":
@@ -574,6 +596,7 @@ def test_adb_start_keeps_waiting_after_a_transient_recovery_probe(startup, monke
     else:
         game.start_game()
         assert adb.capture_frame.call_count == 2
+    game.auto.find_element.assert_called_once()
 
 
 @pytest.mark.parametrize("mode", ["master-off", "child-off", "already-running", "manual", "cloud"])
@@ -676,6 +699,7 @@ def test_force_stop_restores_before_os_exit():
 def test_stop_releases_game_resources_before_success_pause(monkeypatch, backend):
     import tasks.game as game
     events = Mock()
+    events.controller.cloud_session_active.return_value = False
     monkeypatch.setattr(game, "cfg", SimpleNamespace(after_finish="None", play_audio=False, control_backend=backend))
     monkeypatch.setattr(game, "get_game_controller", Mock(return_value=events.controller))
     monkeypatch.setattr(game, "ocr", Mock())
@@ -684,7 +708,7 @@ def test_stop_releases_game_resources_before_success_pause(monkeypatch, backend)
     monkeypatch.setattr(game, "task_power_request", events.power)
     with pytest.raises(SystemExit):
         game.stop()
-    device_cleanup = ["controller.close"] if backend == "adb" else []
+    device_cleanup = ["controller.cloud_session_active", "controller.finish_run"] if backend == "adb" else []
     assert [call[0] for call in events.mock_calls] == [*device_cleanup, "restore", "power.release", "pause"]
     events.restore.assert_called_once_with(final=True)
 
@@ -775,3 +799,79 @@ def test_korean_takeover_accepts_the_manually_focused_game(startup, monkeypatch)
     controller.switch_to_game.assert_called_once()
     game.auto.reload_connection.assert_called_once()
     assert game.os.environ["MARCH7TH_GAME_TITLE_NAME"] == "붕괴: 스타레일"
+
+
+@pytest.mark.parametrize("has_probe", [False, True])
+def test_startup_unknown_screen_recovery_does_not_emit_error_or_pollute_run_session(startup, monkeypatch, has_probe):
+    import importlib
+    import logging
+    import psutil
+    from module.screen.screen import Screen
+    from utils.runs import RunSession
+
+    game, controller, cfg = startup
+    controller.switch_to_game.return_value = True
+    controller.is_game_running.return_value = True
+    screen_module = importlib.import_module("module.screen.screen")
+    monkeypatch.setattr(screen_module, "cfg", cfg)
+    monkeypatch.setattr(screen_module, "time", SimpleNamespace(sleep=lambda _: None))
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(available=4 * 1024**3))
+
+    session = RunSession({"run_id": "20261206-074309-abcd"})
+    records = []
+
+    class _RecordHandler(logging.Handler):
+        def emit(self, record):
+            records.append((record.levelno, record.getMessage()))
+
+    logger = logging.Logger(f"startup-unknown-screen-{has_probe}")
+    logger.setLevel(logging.DEBUG)
+    logger.addHandler(session.error_log_handler())
+    logger.addHandler(_RecordHandler())
+
+    recovered = False
+
+    def press_key(key):
+        nonlocal recovered
+        if key == "esc":
+            recovered = True
+
+    startup_auto = SimpleNamespace(
+        input_handler=SimpleNamespace(is_background=False),
+        take_screenshot=Mock(),
+        find_element=Mock(return_value=None),
+        perform_ocr=Mock(),
+        ocr_result=[],
+        press_key=Mock(side_effect=press_key),
+        press_mouse=Mock(),
+    )
+    monkeypatch.setattr(game, "auto", startup_auto)
+    monkeypatch.setattr(screen_module, "auto", startup_auto)
+    monkeypatch.setattr(game, "log", logger)
+
+    real_screen = object.__new__(Screen)
+    real_screen.__init__("assets/config/screens.json", logger)
+    real_screen.screen_map = {"main": real_screen.screen_map["main"]}
+    probes = 0
+
+    def match_screen(*_args, **_kwargs):
+        nonlocal probes
+        probes += 1
+        return 0.99 if (recovered or (has_probe and probes >= 2)) else None
+
+    real_screen._find_screen_image = Mock(side_effect=match_screen)
+    real_screen._matches_text_fallback = Mock(return_value=False)
+    monkeypatch.setattr(game, "screen", real_screen)
+    game.wait_until.side_effect = lambda condition, timeout: condition() or condition()
+
+    game.start_game(screen_ready=(lambda: False) if has_probe else None)
+
+    assert session.last_error is None
+    assert not [msg for level, msg in records if level >= logging.ERROR]
+    assert (logging.DEBUG, "当前界面：未知") in records
+    if has_probe:
+        assert not [msg for level, msg in records if level >= logging.WARNING]
+        startup_auto.press_key.assert_not_called()
+    else:
+        assert (logging.WARNING, "未识别出任何界面，请确保游戏画面干净，按ESC后重试") in records
+        startup_auto.press_key.assert_called_once_with("esc")

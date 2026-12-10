@@ -26,13 +26,19 @@ private const val MAX_QUEUE = 200
 private const val BATCH_SIZE = 50
 private const val MAX_EVENT_AGE_SECONDS = 55 * 60L
 
-private val reportedErrors = setOf(
+/** 单独统计的错误码，其余记成 other。首页有专门错误卡的都要在这里，服务端 policy.py 的 ANDROID_ERROR_CODES 同步。 */
+internal val reportedErrors = setOf(
     "permission_unavailable", "game_not_installed", "keyguard_locked", "foreground_start",
     "service_busy", "service_start", "shizuku_unsupported", "root_unavailable", "protocol_mismatch", "service_version",
     "shell_context_init_failed", "display_failed", "display_exists", "no_display", "launch_failed", "game_start_timeout", "game_exited",
-    "manual_action_required", "move_back_failed", "device_asleep", "inject_denied", "inject_failed",
+    "manual_action_required", "move_back_failed", "device_asleep", "inject_denied", "inject_failed", "touch_unresponsive",
+    "display_scale_abnormal",
     "disconnected", "timeout", "invalid_response", "frame_clock_unavailable", "frame_timeout", "virtual_display_black", "game_not_on_display",
     "template_missing", "task_failed", "runtime_error", "cleanup_pending", "interrupted",
+    "game_client_other", "cloud_time_exhausted", "cloud_paid_time_disabled", "cloud_time_unreadable", "cloud_queue_timeout",
+    "cloud_app_start_timeout", "cloud_app_input_unconfirmed", "cloud_mobile_data_disabled", "cloud_floating_ball",
+    "game_stuck_off_display", "login_network_error", "app_clone_picker", "app_background_frozen", "game_updating",
+    "shizuku_stopped",
 )
 private val reportedTimings = setOf("ocr_init_seconds", "device_service_seconds", "game_ready_seconds")
 
@@ -71,6 +77,18 @@ internal class UsageTelemetry private constructor(context: Context) {
         "cpu_arch" to Build.SUPPORTED_ABIS.firstOrNull().orEmpty().take(16),
     ).filterValues { it != "" }
 
+    /** 安装标识和签名密钥。一键上报也用它签名，所以关了使用统计也照样生成。 */
+    fun identity(): Pair<String, String> {
+        synchronized(lock) {
+            val id = prefs.getString("install-id", null)
+            val secret = prefs.getString("secret", null)
+            if (id != null && secret != null) return id to secret
+            val created = randomId() to randomId() + randomId()
+            check(prefs.edit().putString("install-id", created.first).putString("secret", created.second).commit())
+            return created
+        }
+    }
+
     fun setEnabled(value: Boolean) {
         synchronized(lock) {
             if (enabled == value) return
@@ -103,7 +121,7 @@ internal class UsageTelemetry private constructor(context: Context) {
         }
     }
 
-    fun startTask(task: TaskId, privilege: Privilege, panelOff: Boolean): Run? = record {
+    fun startTask(task: TaskId, privilege: Privilege, panelOff: Boolean, gameClient: GameClient): Run? = record {
         val id = randomId()
         val properties = environment + mapOf(
             "run_id" to id,
@@ -111,6 +129,7 @@ internal class UsageTelemetry private constructor(context: Context) {
             "privilege" to privilege.name.lowercase(),
             "panel_off" to panelOff,
             "game_runtime" to "adb_game",
+            "game_client" to gameClient.id,
         )
         val run = Run(id, SystemClock.elapsedRealtime(), properties)
         val active = activePayload(run, UsageStage.PREPARING, emptyMap())
@@ -223,11 +242,8 @@ internal class UsageTelemetry private constructor(context: Context) {
     private fun event(
         name: String, properties: Map<String, Any?> = emptyMap(), version: String = BuildConfig.VERSION_NAME,
     ): Map<String, Any?> {
-        val id = prefs.getString("install-id", null) ?: randomId().also {
-            check(prefs.edit().putString("install-id", it).putString("secret", randomId() + randomId()).commit())
-        }
         return mapOf(
-            "event" to name, "uuid" to id, "event_id" to randomId(),
+            "event" to name, "uuid" to identity().first, "event_id" to randomId(),
             "timestamp" to Instant.now().toString(), "version" to version,
             "properties" to environment + properties,
         )

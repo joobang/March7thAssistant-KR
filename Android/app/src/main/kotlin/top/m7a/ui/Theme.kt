@@ -17,7 +17,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** 外观设置。只影响界面，保存在界面自己的偏好里。 */
-enum class ThemeMode { SYSTEM, LIGHT, DARK }
+enum class ThemeMode { SYSTEM, LIGHT, DARK, EVERNIGHT }
 
 /** Material 配色之外的品牌色和状态色。 */
 @Immutable
@@ -36,9 +36,9 @@ internal data class BrandColors(
     val onWarningContainer: Color,
 )
 
-// 主色取桌面端的主题色 #F18CB9，按钮和文字用加深的同色相保证对比度；蓝色取自 Logo 里的相机和裙摆。
+// 主色取桌面端的主题色 #F18CB9，按钮和文字用加深的同色相 #C93A76 保证对比度并与桌面端统一；蓝色取自 Logo 里的相机和裙摆。
 private val LightScheme = lightColorScheme(
-    primary = Color(0xFFC2397B),
+    primary = Color(0xFFC93A76),
     onPrimary = Color.White,
     primaryContainer = Color(0xFFFFD9E7),
     onPrimaryContainer = Color(0xFF3E0424),
@@ -61,7 +61,7 @@ private val LightScheme = lightColorScheme(
     onSurface = Color(0xFF221A1E),
     surfaceVariant = Color(0xFFF6E1E8),
     onSurfaceVariant = Color(0xFF5A474F),
-    surfaceTint = Color(0xFFC2397B),
+    surfaceTint = Color(0xFFC93A76),
     inverseSurface = Color(0xFF382E32),
     inverseOnSurface = Color(0xFFFFECF1),
     outline = Color(0xFF8A747D),
@@ -78,7 +78,7 @@ private val DarkScheme = darkColorScheme(
     onPrimary = Color(0xFF5C1138),
     primaryContainer = Color(0xFF7B2850),
     onPrimaryContainer = Color(0xFFFFD9E7),
-    inversePrimary = Color(0xFFC2397B),
+    inversePrimary = Color(0xFFC93A76),
     secondary = Color(0xFFAAC7FF),
     onSecondary = Color(0xFF0A305F),
     secondaryContainer = Color(0xFF244777),
@@ -113,8 +113,8 @@ private val LightBrand = BrandColors(
     card = Color.White,
     heroStart = Color(0xFFFFE0EB),
     heroEnd = Color(0xFFE2EDFF),
-    actionStart = Color(0xFFEC5F99),
-    actionEnd = Color(0xFFD64688),
+    actionStart = Color(0xFFC93A76),
+    actionEnd = Color(0xFFB8336B),
     onAction = Color.White,
     success = Color(0xFF1E7B4B),
     successContainer = Color(0xFFD5F3E0),
@@ -139,6 +139,32 @@ private val DarkBrand = BrandColors(
     onWarningContainer = Color(0xFFFFE2A8),
 )
 
+// 与桌面长夜共用绯红强调色和问候区的紫红渐变。
+private val EvernightRed = Color(0xFFE0656D)
+private val EvernightScheme = DarkScheme.copy(
+    primary = EvernightRed,
+    onPrimary = Color(0xFF390E18),
+    primaryContainer = Color(0xFF622830),
+    onPrimaryContainer = Color(0xFFFFDADD),
+    inversePrimary = EvernightRed,
+    secondary = Color(0xFFC8B8F2),
+    onSecondary = Color(0xFF302641),
+    secondaryContainer = Color(0xFF473852),
+    onSecondaryContainer = Color(0xFFEEDFFF),
+    surfaceTint = EvernightRed,
+    error = Color(0xFFFF99A4),
+)
+private val EvernightBrand = DarkBrand.copy(
+    heroStart = Color(0xFF1C1A2C),
+    heroEnd = Color(0xFF321A2B),
+    actionStart = EvernightRed,
+    actionEnd = EvernightRed,
+    onAction = Color(0xFF1B1B1B),
+    success = Color(0xFF6CCB5F),
+    warning = Color(0xFFFCE100),
+)
+
+internal val LocalEvernight = staticCompositionLocalOf { false }
 internal val LocalBrand = staticCompositionLocalOf { LightBrand }
 
 private val Base = Typography()
@@ -164,10 +190,13 @@ private val AppShapes = Shapes(
 )
 
 @Composable
-internal fun M7ATheme(dark: Boolean, content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalBrand provides if (dark) DarkBrand else LightBrand) {
+internal fun M7ATheme(dark: Boolean, appearance: Appearance, content: @Composable () -> Unit) {
+    val evernight = appearance.evernightActive
+    val brand = if (evernight) EvernightBrand else if (dark) DarkBrand else LightBrand
+    val scheme = if (evernight) EvernightScheme else if (dark) DarkScheme else LightScheme
+    CompositionLocalProvider(LocalAppearance provides appearance, LocalEvernight provides evernight, LocalBrand provides brand) {
         MaterialTheme(
-            colorScheme = if (dark) DarkScheme else LightScheme,
+            colorScheme = scheme,
             typography = AppTypography,
             shapes = AppShapes,
             content = content,

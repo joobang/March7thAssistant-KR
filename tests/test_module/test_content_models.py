@@ -140,6 +140,23 @@ def test_samples_and_plan_agree(scenario):
     assert estimate("power", cfg) is None
 
 
+def test_repeatable_task_status_respects_unfinished_steps():
+    cfg = SampleConfig()
+    cfg.set_values({"power_enable": True, "activity_enable": True, "reward_enable": True,
+                    "reward_redemption_code_enable": True})
+    now = datetime(2026, 11, 23, 13, 20)
+    completed = {"power", "activity", "reward", "redemption"}
+    rows = preview(cfg, now, completed_steps=completed)
+    for task_id in ("power", "activity", "reward"):
+        result = status(BY_ID[task_id], rows, cfg)
+        assert (result.kind, result.text) == ("done_repeat", "今日已完成")
+
+    rows = preview(cfg, now, completed_steps=completed - {"redemption"})
+    assert status(BY_ID["reward"], rows, cfg).kind == "pending"
+    rows = preview(cfg, now, completed_steps=completed, current_step="redemption")
+    assert status(BY_ID["reward"], rows, cfg).kind == "running"
+
+
 PLAN = [["凝滞虚影", "空海之形", 2]]
 
 
@@ -151,7 +168,8 @@ PLAN = [["凝滞虚影", "空海之形", 2]]
     ({"power_plan": PLAN, "build_target_enable": True, "power_plan_continue": False}, ("first", "skip", "skip")),
     ({"instance_names": {"侵蚀隧洞": "无"}}, ("skip", "skip", "warning")),
     ({"instance_names": {"侵蚀隧洞": "无"}, "power_plan": PLAN}, ("first", "skip", "skip")),
-    ({"build_target_enable": True, "control_backend": "adb", "ui_profile": "touch_720"}, ("skip", "skip", "first")),
+    ({"build_target_enable": True, "control_backend": "adb", "ui_profile": "touch_720"}, ("skip", "first", "then")),
+    ({"build_target_enable": True, "control_backend": "cloud", "ui_profile": "touch_720"}, ("skip", "skip", "first")),
 ])
 def test_power_order_says_what_the_next_run_will_use(values, expected):
     cfg = SampleConfig()

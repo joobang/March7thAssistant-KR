@@ -3,7 +3,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QFont, QPainterPath, QPen
 from qfluentwidgets import getFont, isDarkTheme
 
-from app.overview.style import accent, palette, text_color, tone, with_alpha
+from app.overview.style import accent, brand, palette, text_color, tone, with_alpha
 from .common import border_color, is_evernight
 
 MONO = ("Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC")
@@ -32,6 +32,11 @@ def evernight():
 def link():
     """链接和强调文字。"""
     return accent(is_evernight())
+
+
+def indicator():
+    """选中指示条，与侧栏导航和实心控件同色。"""
+    return brand(is_evernight())
 
 
 def primary():
@@ -66,7 +71,7 @@ def inset_fill():
 def solid():
     """实心强调色和它上面的文字颜色，和主按钮一致。"""
     if is_evernight():
-        return (QColor("#ec8087"), QColor("#1b1b1b")) if isDarkTheme() else (QColor("#ba3032"), QColor("#ffffff"))
+        return accent(True), QColor("#1b1b1b")
     return (QColor("#f5a3c7"), QColor("#1b1b1b")) if isDarkTheme() else (QColor("#c93a76"), QColor("#ffffff"))
 
 

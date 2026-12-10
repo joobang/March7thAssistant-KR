@@ -920,10 +920,10 @@ msgstr "ONNXRuntime（CPU）"
 msgid "启用自动修改分辨率并关闭自动 HDR"
 msgstr "自動解像度変更と Auto HDR 無効化"
 
-#: app/setting_interface.py:2468
-msgid "通过软件启动游戏会自动修改 1920x1080 分辨率并关闭自动 HDR，不影响手动启动游戏（支持国服和国际服）"
+#: app/content/settings/game.py:95
+msgid "运行任务时尝试将游戏窗口调整至 1920×1080。小助手为任务启动游戏时关闭自动 HDR。"
 msgstr ""
-"アプリからゲームを起動すると自動で 1920x1080 に変更し、Auto HDR を無効化します。手動起動には影響しません（中国版・国際版対応）。"
+"タスク実行時にゲームウィンドウの 1920×1080 への調整を試みます。アシスタントがゲームを起動するときは Auto HDR を無効化します。"
 
 #: app/setting_interface.py:2473
 msgid "启用自动配置游戏路径"
@@ -5326,8 +5326,8 @@ msgid "请在“设置”→“程序”中配置"
 msgstr "「設定」→「プログラム」で設定してください"
 
 #: app/tools/check_update.py:238
-msgid "请在“设置 → 关于 → 更新源”中选择 Mirror酱 并填写有效 CDK"
-msgstr "「設定 → バージョン情報 → 更新ソース」で Mirror を選択し、有効な CDK を入力してください"
+msgid "请在“设置 → 更新 → 更新源”中选择 Mirror酱 并填写有效 CDK"
+msgstr "「設定 → アップデート → 更新ソース」で Mirror を選択し、有効な CDK を入力してください"
 
 #: app/tools_interface.py:208
 msgid "请在“设置”→“程序”中配置正确的游戏路径"
@@ -6033,11 +6033,18 @@ msgstr "プロンプトをコピー"
 msgid "AI 助手"
 msgstr "AI アシスタント"
 
-#: app/setting_interface.py:2534
+#: module/search/setting_text.py:43
 msgid "复制一段提示词发给 DeepSeek Harness、Codex、Claude Code 等 AI 助手，让它学会操作三月七小助手"
 msgstr ""
 "DeepSeek Harness、Codex、Claude Code などの AI "
 "アシスタントに渡すプロンプトをコピーして、三月なのかアシスタントの操作方法を教えます"
+
+#: app/content/settings/about.py
+#, python-brace-format
+msgid "复制一段提示词发给 DeepSeek Harness、Codex、Claude Code 等 AI 助手，让它学会操作{name}"
+msgstr ""
+"DeepSeek Harness、Codex、Claude Code などの AI "
+"アシスタントに渡すプロンプトをコピーして、{name}の操作方法を教えます"
 
 #: app/tools/agent_prompt.py:16
 msgid ""
@@ -6722,6 +6729,10 @@ msgstr ""
 msgid "游戏需要手动登录，请在 Android 实体屏或模拟器中完成登录后重试"
 msgstr "Android の実機またはエミュレーターでゲームにログインしてから再試行してください。"
 
+#: module/game/adb_transport.py:496
+msgid "未能唤醒 Android 设备，请检查设备电源状态后重试"
+msgstr "Android 端末をスリープから復帰させられませんでした。端末の電源状態を確認してから、もう一度お試しください。"
+
 #: module/game/adb.py:152
 msgid "Android 游戏进程已退出，请检查游戏与设备的后台设置后重试"
 msgstr "Android のゲームプロセスが終了しました。端末のバックグラウンド動作の設定を確認して再試行してください。"
@@ -7222,11 +7233,10 @@ msgstr ""
 
 #: app/tools/adb_service.py:145
 msgid ""
-"安装 Android Platform-Tools 并把它加入 PATH，或在“高级设置”里指定 adb 的位置。装有 MuMu "
-"等模拟器时会自动使用模拟器自带的 adb。"
+"安装 Android Platform-Tools 并把它加入 PATH，或在“高级设置”里指定 adb 的位置，也可以选模拟器自带的 adb。"
 msgstr ""
-"Android Platform-Tools をインストールして PATH に追加するか、「詳細設定」で adb の場所を指定してください。MuMu "
-"などのエミュレーターがインストールされている場合は、付属の adb が自動的に使われます。"
+"Android Platform-Tools をインストールして PATH に追加するか、「詳細設定」で adb "
+"の場所を指定してください。エミュレーター付属の adb も選択できます。"
 
 #: app/tools/adb_service.py:147
 msgid ""
@@ -8016,8 +8026,11 @@ msgid "导出排查包"
 msgstr "診断用ファイルをエクスポート"
 
 #: app/data_settings.py:70
-msgid "隐藏 Token、密码、Cookie 和推送密钥后，导出设置和最近一次运行的日志，可以直接发到群里或 Issue"
-msgstr "トークン、パスワード、Cookie、通知用キーを伏せて、設定と直近の実行ログを書き出します。グループや Issue で共有できます。"
+msgid "导出脱敏设置、最近运行和最近失败的日志、失败记录与截图，以及崩溃、配置和桌面分身日志。分享前请检查截图。"
+msgstr "個人情報を伏せて、設定、直近の実行と失敗のログ、失敗時の記録と画像、クラッシュ・設定・デスクトップ分身のログを書き出します。共有前に画像を確認してください。"
+
+msgid "正在导出…"
+msgstr "書き出し中…"
 
 #: app/data_settings.py:37
 msgid "截图"
@@ -8263,6 +8276,18 @@ msgstr "一括実行後に週間ポイント報酬と日課の受取状況を確
 msgid "定时计划"
 msgstr "スケジュール"
 
+#: app/overview/cards.py
+msgid "今日已完成，将再次执行"
+msgstr "本日完了・再実行予定"
+
+#: app/overview/cards.py
+msgid "↻ 表示再次进行“完整运行”时，会重复执行"
+msgstr "↻ は次の一括実行でも実行される項目です"
+
+#: app/overview/cards.py
+msgid "按当前设置预览下次完整运行"
+msgstr "現在の設定で次の一括実行の予定を表示"
+
 #: module/overview/cards.py:10
 msgid "将执行"
 msgstr "実行予定"
@@ -8378,6 +8403,14 @@ msgstr "一括実行の結果を保存しました。"
 #: module/overview/snapshot.py
 msgid "查看原因"
 msgstr "原因を確認"
+
+#: module/overview/snapshot.py
+msgid "返回首页"
+msgstr "ホームに戻る"
+
+#: module/overview/snapshot.py
+msgid "返回运行结果"
+msgstr "実行結果に戻る"
 
 #: module/overview/snapshot.py
 msgid "查看本次结果"
@@ -8586,10 +8619,6 @@ msgstr "手動"
 #: module/overview/cards.py:24
 msgid "支援礼盒"
 msgstr "サポートギフト"
-
-#: module/overview/cards.py:24
-msgid "试用姬子"
-msgstr "体験版の姫子"
 
 #: module/overview/labels.py:8
 msgid "部分失败"
@@ -9442,8 +9471,8 @@ msgid "用于“回忆一”的队伍配置"
 msgstr "記憶・1で使う編成"
 
 #: module/settings_registry.py:370
-msgid "界面语言 / 界面語言 / 日本語 / 인터페이스 언어 / UI Language"
-msgstr "界面语言 / 界面語言 / 日本語 / 인터페이스 언어 / UI Language"
+msgid "界面语言 / 界面語言 / 表示言語 / 인터페이스 언어 / UI Language"
+msgstr "界面语言 / 界面語言 / 表示言語 / 인터페이스 언어 / UI Language"
 
 #: module/content_pages.py:100
 msgid "积分奖励"
@@ -10070,6 +10099,10 @@ msgstr "Docker での導入"
 msgid "Termux 安卓部署"
 msgstr "Android に Termux で導入"
 
+#: module/docs/catalog.py:31
+msgid "Shizuku 激活教程"
+msgstr "Shizuku 有効化ガイド"
+
 #: app/help_interface.py:41
 msgid "搜索帮助文档"
 msgstr "ヘルプを検索"
@@ -10173,10 +10206,6 @@ msgstr "検索語を変えるか、ログを添えて QQ グループで質問�
 #: app/help/side.py:255
 msgid "打开常见问题"
 msgstr "よくある質問を開く"
-
-#: app/help/side.py:265
-msgid "QQ 群"
-msgstr "QQ グループ"
 
 #: module/channel_catalog.py:37
 msgid "启用 Windows 通知"
@@ -11151,10 +11180,6 @@ msgstr "外部プログラム：{name}"
 msgid "多账号轮流"
 msgstr "アカウント順次実行"
 
-#: app/content/account_model.py:234
-msgid "多账号轮流仅支持 Windows 本地客户端，当前按单账号运行"
-msgstr "順次実行はWindowsのローカルクライアント専用です。ここでは単一アカウントで実行します。"
-
 #: app/accounts/panel.py:56
 msgid "多账号轮流运行"
 msgstr "アカウントの順次実行"
@@ -11166,10 +11191,6 @@ msgstr "順次実行が終了しました"
 #: app/run/history.py:253
 msgid "失败和异常"
 msgstr "失敗と異常"
-
-#: module/accounts/differences.py:86
-msgid "姬子试用"
-msgstr "お試し姫子"
 
 #: module/accounts/reasons.py:5
 msgid "子运行记录缺失"
@@ -11295,17 +11316,9 @@ msgstr "アカウントフォルダーを開く"
 msgid "找不到指定账号"
 msgstr "指定したアカウントが見つかりません"
 
-#: app/accounts/empty.py:79
-msgid "把登录保存下来，换号时不用重新登录；保存两个以上就可以按顺序轮流运行。只支持本地客户端。"
-msgstr "ログイン情報を保存すると、再ログインせずに切り替えられます。2つ以上保存すると順次実行できます。ローカルクライアント専用です。"
-
 #: app/accounts/detail.py:165
 msgid "把这个账号的登录信息写回游戏，需要先退出游戏"
 msgstr "このアカウントのログインを復元するには、先にゲームを終了してください"
-
-#: app/accounts/panel.py:73
-msgid "拖动调整顺序。一个账号失败后会记录原因并继续下一个账号，全部结束后合并发送一条通知。多账号只支持本地客户端。"
-msgstr "ドラッグで並べ替えます。失敗しても理由を記録して次へ進み、最後に結果をまとめて通知します。ローカルクライアント専用です。"
 
 #: module/accounts/differences.py:86
 msgid "拟造花萼（金）偏好地区"
@@ -12684,3 +12697,1344 @@ msgstr "この接続では使えるショートカットがありません"
 #: app/content/run_models.py:377
 msgid "复制定时计划"
 msgstr "スケジュールを複製"
+
+#: app/content/tasks/assets.py:67
+msgid "缺乏维护，已禁用"
+msgstr "メンテナンスが行われていないため無効化されています"
+
+#: app/tools/desktop_twin.py:772
+msgid "调整并重试"
+msgstr "変更して再試行"
+
+#: app/tools/desktop_twin.py:774
+msgid "恢复原验证设置"
+msgstr "認証設定を元に戻す"
+
+#: app/tools/desktop_twin.py:843
+msgid "Windows 当前使用“仅来宾”验证，可能导致分身登录失败。调整为“经典”后将按实际账户验证，也会影响本机共享资源的访问方式。"
+msgstr ""
+"Windows "
+"が「ゲストのみ」の認証方式を使用しているため、分身にサインインできない可能性があります。「クラシック」に変更すると各アカウントで認証され、この PC "
+"の共有リソースへのアクセス方法も変わります。"
+
+#: app/tools/desktop_twin.py:883
+msgid "无法调整账户验证设置，请以管理员身份运行小助手；若电脑受组织管理，请联系管理员。"
+msgstr "認証設定を変更できません。管理者としてアシスタントを起動してください。組織が管理する PC の場合は管理者にお問い合わせください。"
+
+#: app/tools/desktop_twin.py:886
+msgid "无法调整账户验证设置：{error}"
+msgstr "認証設定を変更できません：{error}"
+
+#: app/tools/desktop_twin.py:896
+msgid "恢复原验证设置？"
+msgstr "認証設定を元に戻しますか？"
+
+#: app/tools/desktop_twin.py:897
+msgid "将恢复为“仅来宾”验证方式，桌面分身可能再次无法连接。"
+msgstr "「ゲストのみ」の認証方式に戻すと、デスクトップ分身に再び接続できなくなる可能性があります。"
+
+#: app/tools/desktop_twin.py:907
+msgid "无法恢复账户验证设置：{error}"
+msgstr "認証設定を元に戻せません：{error}"
+
+#: app/tools/desktop_twin_policy.py:32
+msgid "账户验证设置正在其他窗口中调整，请稍后重试。"
+msgstr "別のウィンドウで認証設定を変更しています。しばらくしてから再試行してください。"
+
+#: app/tools/desktop_twin_policy.py:67
+msgid "账户验证设置已在其他位置更改，请在 Windows 安全策略中核对。"
+msgstr "認証設定が別の場所で変更されました。Windows のセキュリティポリシーを確認してください。"
+
+#: app/tools/desktop_twin_policy.py:78
+msgid "账户验证设置未生效，可能受组织策略管理，请联系管理员。"
+msgstr "認証設定が反映されませんでした。組織のポリシーで管理されている可能性があるため、管理者にお問い合わせください。"
+
+#: app/tools/desktop_twin_policy.py:90
+msgid "恢复记录有误，请在 Windows 安全策略中检查账户验证设置。"
+msgstr "復元用の記録が正しくありません。Windows のセキュリティポリシーで認証設定を確認してください。"
+
+#: app/accounts/detail.py:241
+msgid "还没有填写。填游戏登录框里显示的账号，例如 138******66。"
+msgstr "まだ入力されていません。ゲームのログイン画面に表示されるアカウントを入力してください（例：138******66）。"
+
+#: app/accounts/detail.py:243
+msgid "这条登录记录已失效。在游戏里重新登录这个账号，退出时选「退出并保留登录记录」。"
+msgstr ""
+"このログイン記録の有効期限が切れています。ゲームでこのアカウントに再度ログインし、ログアウト時に「ログアウトしてログイン記録を保持」を選んでください。"
+
+#: app/accounts/detail.py:245
+msgid "换号时在游戏登录框里选「{hint}」这条登录记录"
+msgstr "切り替え時に、ゲームのログイン画面で「{hint}」のログイン記録を選びます。"
+
+#: app/accounts/detail.py:246
+msgid "登录记录中的账号"
+msgstr "ログイン記録のアカウント"
+
+#: app/accounts/detail.py:248
+msgid "填写"
+msgstr "入力"
+
+#: app/accounts/detail.py:255
+msgid "这是改用游戏登录记录之前保存的，可能已经过期。在游戏里登录这个账号，完全进入游戏后点「重新保存」。"
+msgstr ""
+"ゲームのログイン記録に切り替える前のスナップショットのため、期限が切れている可能性があります。このアカウントでログインし、キャラクターが表示されたら「再保存」を押してください。"
+
+#: app/accounts/dialogs.py:71
+msgid "例如 138******66"
+msgstr "例：138******66"
+
+#: app/accounts/dialogs.py:85
+msgid "游戏登录框里这个账号显示的样子，换号时用它找保留的登录记录。也可以填完整手机号或邮箱，只保存遮挡后的样子。"
+msgstr ""
+"ゲームのログイン画面に表示されるとおりに入力してください。切り替え時に、その表示を使って保存済みのログイン記録を探します。電話番号やメールアドレスをすべて入力しても、保存されるのは一部を伏せたものだけです。"
+
+#: app/accounts/dialogs.py:90
+msgid "会保存为「{hint}」，换号时用它在游戏登录框里找保留的登录记录。"
+msgstr "「{hint}」として保存します。切り替え時はこの表示を使って、ゲームのログイン画面で保存済みのログイン記録を探します。"
+
+#: app/accounts/dialogs.py:132
+msgid "登录框里显示的账号"
+msgstr "ログイン画面に表示されるアカウント"
+
+#: app/accounts/dialogs.py:161
+msgid "已经添加过，会更新它的资料"
+msgstr "追加済みのアカウントです。アカウント情報を更新します。"
+
+#: app/accounts/dialogs.py:182
+msgid "「{name}」在游戏登录框里显示的账号。换号时在保留的登录记录里找这一条，只比较星号两边露出来的部分。"
+msgstr ""
+"「{name}」のアカウントを、ゲームのログイン画面に表示されるとおりに入力してください。保存済みのログイン記録から探すときは、アスタリスクの前後に見える部分だけを照合します。"
+
+#: app/accounts/dialogs.py:200
+msgid "改为在游戏登录框里切换？"
+msgstr "ゲームのログイン画面でアカウントを切り替えますか？"
+
+#: app/accounts/dialogs.py:200
+msgid "改用游戏登录记录"
+msgstr "ゲームのログイン記録を使う"
+
+#: app/accounts/dialogs.py:201
+msgid "· 换号时关闭游戏，启动后在标题页登出，再在登录框里选目标账号保留的登录记录，不再写回注册表。"
+msgstr ""
+"・切り替え時はゲームを終了して再起動し、タイトル画面でログアウトしてから、ログイン画面で対象アカウントのログイン記録を選びます。レジストリへの書き戻しは行いません。"
+
+#: app/accounts/dialogs.py:202
+msgid "· 请先在游戏里把每个国服账号登录一次，退出时选「退出并保留登录记录」。"
+msgstr "・先に中国版の各アカウントで一度ゲームにログインし、ログアウト時に「ログアウトしてログイン記録を保持」を選んでください。"
+
+#: app/accounts/dialogs.py:203
+msgid "· 在每个账号的「登录记录中的账号」填写登录框里显示的账号，例如 138******66。"
+msgstr "・各アカウントの「ログイン記録のアカウント」に、ログイン画面に表示されるアカウントを入力してください（例：138******66）。"
+
+#: app/accounts/dialogs.py:204
+msgid "· 已保存的登录快照会留着，但不再使用；国际服账号仍用登录快照。"
+msgstr "・保存済みのログインスナップショットは残ります。中国版のアカウントでは使わなくなりますが、グローバル版では引き続き使います。"
+
+#: app/accounts/dialogs.py:206
+msgid "改用登录快照？"
+msgstr "ログインスナップショットに切り替えますか？"
+
+#: app/accounts/dialogs.py:206
+msgid "改用登录快照"
+msgstr "ログインスナップショットを使う"
+
+#: app/accounts/dialogs.py:207
+msgid "· 换号时关闭游戏，写回账号页保存的注册表快照。"
+msgstr "・切り替え時はゲームを終了し、アカウント画面で保存したスナップショットをレジストリに書き戻します。"
+
+#: app/accounts/dialogs.py:208
+msgid "· 之前保存的国服快照可能已经过期，写回会冲掉游戏保留的登录记录，所以每个国服账号要重新保存后才会切换。"
+msgstr ""
+"・以前に保存した中国版のスナップショットは期限が切れている可能性があり、書き戻すとゲームに残っているログイン記録が上書きされます。中国版の各アカウントに切り替えるには、そのアカウントのスナップショットを保存し直してください。"
+
+#: app/accounts/dialogs.py:209
+msgid "· 多个国服账号轮流时，快照可能在几天后让登录过期。"
+msgstr "・中国版の複数のアカウントをスナップショットで順次実行すると、数日後にログインの有効期限が切れることがあります。"
+
+#: app/accounts/dialogs.py:254
+msgid "· 轮流运行时按顺序切换：关闭游戏，启动后在登录框里选登录记录，进入游戏后核对 UID。"
+msgstr ""
+"・順次実行ではアカウントを上から順に切り替えます。ゲームを終了して再起動し、ログイン画面でログイン記録を選んで、ゲームに入った後にUIDを確認します。"
+
+#: app/accounts/dialogs.py:273
+msgid "这会清除该游戏的登录信息、保留的登录记录和画质、分辨率等设置，之后要在游戏里重新登录每个账号。确定继续吗？"
+msgstr ""
+"このゲームのログイン情報、保存済みのログイン記録、画質や解像度などの設定を削除します。各アカウントでゲームに再度ログインする必要があります。続行しますか？"
+
+#: app/accounts/empty.py:88
+msgid "回到这里点「添加账号」，填写登录框里显示的账号"
+msgstr "ここに戻り、「アカウントを追加」を押して、ログイン画面に表示されるアカウントを入力します。"
+
+#: app/accounts/empty.py:89
+msgid "在游戏里登出，选「退出并保留登录记录」，登录下一个账号再添加一次；全部添加好后打开多账号轮流"
+msgstr ""
+"ゲームで「ログアウトしてログイン記録を保持」を選び、次のアカウントでログインして同じように追加します。すべて追加したら順次実行を有効にします。"
+
+#: app/accounts/panel.py:75
+msgid "国服账号切换方式"
+msgstr "中国版のアカウント切り替え方法"
+
+#: app/accounts/panel.py:88
+msgid "游戏登录记录"
+msgstr "ゲームのログイン記録"
+
+#: app/accounts/panel.py:89
+msgid "登录快照"
+msgstr "ログインスナップショット"
+
+#: app/accounts/panel.py:94
+msgid "换号时在游戏标题页登出，再在登录框里选保留的登录记录，不写注册表。国际服账号仍用登录快照。"
+msgstr ""
+"切り替え時はゲームのタイトル画面でログアウトし、ログイン画面で保存済みのログイン記録を選びます。レジストリには書き込みません。グローバル版のアカウントは引き続きログインスナップショットを使います。"
+
+#: app/accounts/panel.py:96
+msgid "换号时关闭游戏，写回账号页保存的注册表快照。多个国服账号轮流时，快照可能让登录过期。"
+msgstr ""
+"切り替え時はゲームを終了し、アカウント画面で保存したスナップショットをレジストリに書き戻します。中国版の複数のアカウントをこの方法で順次実行すると、ログインの有効期限が切れることがあります。"
+
+#: app/accounts/panel.py:113
+msgid "这里记下本地客户端的账号，换号时在游戏登录框里选保留的登录记录。打开上面的开关后，可以按顺序轮流运行。"
+msgstr ""
+"ここにはローカルクライアントのアカウントが表示されます。切り替え時はゲームのログイン画面で保存済みのログイン記録を選びます。上のスイッチをオンにすると、上から順に実行できます。"
+
+#: app/accounts_interface.py:151 module/accounts/status.py:23
+msgid "未填写登录记录"
+msgstr "ログイン記録が未入力"
+
+#: app/accounts_interface.py:153 module/accounts/status.py:24
+msgid "需重新保存快照"
+msgstr "スナップショットの再保存が必要"
+
+#: app/accounts_interface.py:253
+msgid "已改为在游戏登录框里切换"
+msgstr "ゲームのログイン画面で切り替える設定に変更しました"
+
+#: app/accounts_interface.py:253
+msgid "已改为写回登录快照"
+msgstr "ログインスナップショットを復元する設定に変更しました"
+
+#: app/accounts_interface.py:260
+msgid "账号已添加"
+msgstr "アカウントを追加しました"
+
+#: app/content/account_model.py:366
+msgid "任务正在运行，结束后才能更改切换方式"
+msgstr "タスクの実行中です。終了してから切り替え方法を変更してください。"
+
+#: app/content/account_model.py:460
+msgid "已切换查看的账号，按账号运行时会在游戏登录框里切换"
+msgstr "表示するアカウントを変更しました。このアカウントのタスクを実行するときに、ゲームのログイン画面で切り替えます。"
+
+#: app/content/account_model.py:461
+msgid "这个账号在游戏登录框里切换，请在游戏里登出后选择它"
+msgstr "このアカウントへの切り替えはゲームのログイン画面で行います。ゲームでログアウトしてから、このアカウントを選んでください。"
+
+#: module/accounts/reasons.py:30
+msgid "没有填写登录记录"
+msgstr "ログイン記録のアカウントが未入力です"
+
+#: module/accounts/reasons.py:29
+msgid "登录快照需要重新保存"
+msgstr "ログインスナップショットの再保存が必要です"
+
+#: module/accounts/reasons.py:32
+msgid "登录记录无法区分"
+msgstr "一致するログイン記録が複数あります"
+
+#: module/accounts/reasons.py:31
+msgid "登录记录里找不到账号"
+msgstr "ログイン記録にアカウントが見つかりません"
+
+#: module/accounts/reasons.py:33
+msgid "需要安全验证"
+msgstr "セキュリティ認証が必要です"
+
+#: module/accounts/login_records.py:51
+msgid "账号太长，请照游戏登录框里显示的样子填写"
+msgstr "アカウントが長すぎます。ゲームのログイン画面に表示されるとおりに入力してください。"
+
+#: module/accounts/login_records.py:55
+msgid "请照游戏登录框里显示的样子填写，星号前后都要有字，合起来至少 3 个，例如 138******66"
+msgstr ""
+"ゲームのログイン画面に表示されるとおりに入力してください。アスタリスクの前後にそれぞれ1文字以上、合計で3文字以上が見えるようにしてください（例：138******66）。"
+
+#: module/accounts/login_records.py:65
+msgid "请照游戏登录框里显示的样子填写，例如 138******66"
+msgstr "ゲームのログイン画面に表示されるとおりに入力してください（例：138******66）。"
+
+#: app/content/account_model.py:418
+msgid "未找到已登录的游戏账号"
+msgstr "ログイン中のゲームアカウントが見つかりません"
+
+#: app/content/account_model.py:420
+msgid "当前登录的 UID 与所选账号不符"
+msgstr "ログイン中のUIDが選択したアカウントと一致しません"
+
+#: module/accounts/store.py:361
+msgid "未知的账号设置"
+msgstr "アカウントの設定項目が不明です"
+
+#: module/accounts/store.py:385
+msgid "未知的切换方式"
+msgstr "アカウントの切り替え方法が不明です"
+
+#: app/overview/greeting.py:178
+msgid "别戳啦！本姑娘头好晕( ꩜ ᯅ ꩜;)"
+msgstr "もうつつかないでよ！目が回っちゃう～ ( ꩜ ᯅ ꩜;)"
+
+#: app/gacha/cards.py:319
+msgid "这个卡池有 {count} 条记录缺少星级，没有算进四星和五星，出金和保底统计可能不准。游戏里还能查到的记录可以重新获取补全。"
+msgstr ""
+"この跳躍の履歴のうち{count}件はレア度が不明なため、星4・星5として数えていません。星5や天井の統計が正確でない可能性があります。ゲーム内でまだ確認できる履歴は、全ての履歴を再取得すると補完できます。"
+
+#: app/gacha/cards.py:321
+msgid "这个卡池有 {count} 条记录缺少星级，没有算进四星和五星，出金和保底统计可能不准。"
+msgstr "この跳躍の履歴のうち{count}件はレア度が不明なため、星4・星5として数えていません。星5や天井の統計が正確でない可能性があります。"
+
+#: app/accounts/empty.py:80
+msgid "记下要轮流的账号，换号时在游戏登录框里选保留的登录记录；添加两个以上就可以按顺序轮流运行。只支持「本地客户端」运行方式。"
+msgstr ""
+"順次実行するアカウントを追加してください。切り替え時はゲームのログイン画面で保存済みのログイン記録を選びます。2つ以上追加すると順次実行できます。実行方式「ローカルクライアント」でのみ利用できます。"
+
+#: app/accounts/empty.py:81
+msgid "把登录保存下来，换号时不用重新登录；保存两个以上就可以按顺序轮流运行。只支持「本地客户端」运行方式。"
+msgstr "ログイン情報を保存すると、再ログインせずに切り替えられます。2つ以上保存すると順次実行できます。実行方式「ローカルクライアント」専用です。"
+
+#: app/accounts/panel.py:115
+msgid "拖动调整顺序。一个账号失败后会记录原因并继续下一个账号，全部结束后合并发送一条通知。多账号只支持「本地客户端」运行方式。"
+msgstr "ドラッグで並べ替えます。失敗しても理由を記録して次へ進み、最後に結果をまとめて通知します。実行方式「ローカルクライアント」専用です。"
+
+#: app/content/account_model.py:253
+msgid "多账号轮流仅支持 Windows 上的「本地客户端」运行方式，当前按单账号运行"
+msgstr "順次実行はWindowsの実行方式「ローカルクライアント」専用です。ここでは単一アカウントで実行します。"
+
+#: app/tools_interface.py:135
+msgid "欢闹厨房"
+msgstr "にぎやかキッチン"
+
+#: app/tools_interface.py:136
+msgid "自动完成「剧场版绒绒号：欢闹厨房」：升级店铺、营业到终局，再到神的甜品店营业一轮。"
+msgstr "イベント「にぎやかキッチン」を自動で進めます：店舗のアップグレード、最終日までの営業、最後に「神のスイーツ店」で1回営業します。"
+
+#: module/docs/catalog.py:19
+msgid "功能与设置详解"
+msgstr "機能と設定の詳細"
+
+#: module/search/setting_text.py:228
+msgid "按界面位置查找每个页面和设置的说明。"
+msgstr "画面の配置順に、各ページと設定の説明を探せます。"
+
+#: module/search/setting_text.py:190 tasks/weekly/currency_wars_strategy.py:152
+msgid "那刻夏（A820）"
+msgstr "アナイクス（A820）"
+
+#: app/content/tasks/currencywars.py:56
+msgid "启用局内自动推荐攻略阵容"
+msgstr "対局内のおすすめ編成自動読み込みを有効にする"
+
+#: module/search/setting_text.py:83
+msgid "启用局内自动推荐攻略阵容，失败时回退到所选货币战争策略阵容"
+msgstr "対局内のおすすめ編成自動読み込みを有効にする。失敗時は選択した貨幣戦争ストラテジーにフォールバック"
+
+#: app/content/tasks/currencywars.py:58
+msgid "当自动读取推荐阵容失败时，会用你上面选的货币战争策略阵容"
+msgstr "おすすめ編成の自動読み込みに失敗した場合、上記で選択した貨幣戦争ストラテジーを使用します"
+
+#: app/components/window_sidebar.py:47
+msgid "展开侧边栏"
+msgstr "サイドバーを展開"
+
+#: app/components/window_sidebar.py:47
+msgid "收起侧边栏"
+msgstr "サイドバーを折りたたむ"
+
+#: app/content/special/unknowable.py:17
+msgid "玩法"
+msgstr "モード"
+
+#: app/content/special/unknowable.py:18
+msgid "分形档案可以选难题和次数；庸众集按顺序挑战六关，跳过已打勾的关卡"
+msgstr "フラクタルアーカイブでは難題と回数を選べます。庸衆集は 6 つのステージに順番に挑戦し、チェック済みのステージは飛ばします"
+
+#: app/content/special/unknowable.py:25
+msgid "演算倾向"
+msgstr "演算傾向"
+
+#: app/content/special/unknowable.py:26
+msgid "新开局时选择；继续已有对局时沿用那一局的倾向"
+msgstr "新しく開始するときに選びます。続きから再開する場合はその回の傾向のままです"
+
+#: app/content/special/unknowable.py:33
+msgid "预设队伍"
+msgstr "プリセットチーム"
+
+#: app/content/special/unknowable.py:34
+msgid "角色槽全空时下载这一队；已有角色就沿用当前编队"
+msgstr "キャラ枠が全部空のときだけこのチームを読み込みます。キャラがいれば現在の編成のままです"
+
+#: app/content/special/unknowable.py:44
+msgid "难题等级"
+msgstr "難題レベル"
+
+#: app/content/special/unknowable.py:45
+msgid "没解锁时自动用已解锁的最高等级"
+msgstr "未解放のときは解放済みの最高レベルを使います"
+
+#: app/content/special/unknowable.py:51
+msgid "目标通关次数"
+msgstr "目標クリア回数"
+
+#: app/content/special/unknowable.py:52
+msgid "只算通关，战败和重开不计"
+msgstr "クリアだけを数え、敗北とやり直しは数えません"
+
+#: app/content/special/unknowable.py:60
+msgid "挑战第四位面"
+msgstr "第四位面に挑戦"
+
+#: app/content/special/unknowable.py:61
+msgid "第三位面获胜后继续；额外轮次不够时正常结算退出"
+msgstr "第三位面の勝利後に続けます。追加ラウンドが足りなければ通常どおり精算して終了します"
+
+#: app/content/special/unknowable.py:67
+msgid "战败后继续下一轮"
+msgstr "敗北後も次の回へ"
+
+#: app/content/special/unknowable.py:68
+msgid "直到达到通关次数或总时限，不占用异常重开次数"
+msgstr "クリア回数か制限時間に達するまで続けます。エラー時のやり直し回数は消費しません"
+
+#: app/content/special/unknowable.py:75
+msgid "使用造物调试台"
+msgstr "造物調整台を使う"
+
+#: app/content/special/unknowable.py:76
+msgid "改装权杖、合成和覆写组件，顺路推进「重整模型」累计目标"
+msgstr "王笏の改造、コンポーネントの合成と上書きを行い、ついでに「モデル再構築」の累計目標を進めます"
+
+#: app/content/special/unknowable.py:82
+msgid "本次最多覆写几次"
+msgstr "今回の最大上書き回数"
+
+#: app/content/special/unknowable.py:83
+msgid "0 表示不覆写；会先留够后面改装权杖要用的碎片"
+msgstr "0 は上書きしません。後で王笏を改造する分の欠片を先に残します"
+
+#: app/content/special/unknowable.py:92
+msgid "总时限（分钟）"
+msgstr "制限時間（分）"
+
+#: app/content/special/unknowable.py:93
+msgid "「自动」：分形档案 120 分钟，庸众集 720 分钟"
+msgstr "「自動」：フラクタルアーカイブは 120 分、庸衆集は 720 分"
+
+#: app/content/special/unknowable.py:101
+msgid "异常重开上限"
+msgstr "エラー時のやり直し上限"
+
+#: app/content/special/unknowable.py:102
+msgid "识别或操作出错、对局没法继续时，最多结算重开几次"
+msgstr "認識や操作の失敗で続けられないとき、精算してやり直す最大回数"
+
+#: app/content/special_model.py:77
+msgid "庸众集 {done}/{total}"
+msgstr "庸衆集 {done}/{total}"
+
+#: app/content/special_model.py:81
+msgid "通关 {count} 次"
+msgstr "{count} 回クリア"
+
+#: app/content/special_model.py:84
+msgid "难题 {level}"
+msgstr "難題 {level}"
+
+#: app/content/special_model.py:144
+msgid "只能在 Windows 上用本地客户端运行"
+msgstr "Windows のローカルクライアントでのみ実行できます"
+
+#: app/content/special_model.py:146
+msgid "运行方式：本地客户端"
+msgstr "実行方法：ローカルクライアント"
+
+#: app/content/special_model.py:149
+msgid "运行方式：{name}，需要本地客户端"
+msgstr "実行方法：{name}（ローカルクライアントが必要です）"
+
+#: app/content/special_model.py:151
+msgid "运行方式需要改成本地客户端"
+msgstr "実行方法をローカルクライアントに変更してください"
+
+#: app/content/special_model.py:154
+msgid "游戏界面：触屏模式，需要电脑版界面"
+msgstr "ゲーム画面：タッチモード（PC 版の画面が必要です）"
+
+#: app/content/special_model.py:156
+msgid "游戏界面：电脑版"
+msgstr "ゲーム画面：PC 版"
+
+#: app/content/special_model.py:219
+msgid "已领完 · {date}"
+msgstr "受取済み · {date}"
+
+#: app/content/special_model.py:224
+msgid "上次 {date}"
+msgstr "前回 {date}"
+
+#: app/content/special_model.py:227
+msgid "还剩 {days} 天"
+msgstr "残り {days} 日"
+
+#: app/content/special_model.py:227
+msgid "今天结束"
+msgstr "本日終了"
+
+#: app/main_window.py:829
+msgid "专项任务"
+msgstr "特別タスク"
+
+#: app/overview/shortcut_dialog.py:30
+msgid "权杖"
+msgstr "王笏"
+
+#: app/pages/special.py:58
+msgid "运行前须知"
+msgstr "実行前の確認"
+
+#: app/pages/special.py:157
+msgid "限时"
+msgstr "期間限定"
+
+#: app/pages/special.py:226
+msgid "筛选"
+msgstr "絞り込み"
+
+#: app/pages/special.py:240
+msgid "已领完 · 已结束"
+msgstr "受取済み · 終了"
+
+#: app/pages/special.py:276
+msgid "{count} 项"
+msgstr "{count} 件"
+
+#: app/pages/special.py:351
+msgid "标为已领完"
+msgstr "受取済みにする"
+
+#: app/pages/special.py:434
+msgid "限时 · {date} 截止"
+msgstr "期間限定 · {date} まで"
+
+#: app/pages/special.py:437
+msgid "常驻"
+msgstr "常設"
+
+#: app/pages/special.py:440
+msgid "还没运行过"
+msgstr "まだ実行していません"
+
+#: app/pages/special.py:443
+msgid "恢复到进行中"
+msgstr "進行中に戻す"
+
+#: app/pages/special.py:452
+msgid "已标为已领完"
+msgstr "受取済みにしました"
+
+#: app/pages/special.py:452
+msgid "它收到了列表最下面，想再运行时点开就行"
+msgstr "リストの一番下に移しました。また実行したいときは開いてください"
+
+#: app/pages/special.py:479
+msgid "奖励都领完了"
+msgstr "報酬はすべて受け取りました"
+
+#: app/pages/special.py:481
+msgid "新的专项任务上线后会出现在这里；已领完的在左边，随时能再跑一次。"
+msgstr "新しい特別タスクはここに表示されます。受取済みのものは左にあり、いつでも再実行できます。"
+
+#: app/special_interface.py:84
+msgid "去设置运行方式"
+msgstr "実行方法を設定"
+
+#: app/special_interface.py:84
+msgid "完整说明"
+msgstr "詳しい説明"
+
+#: module/search/__init__.py:148
+msgid "还没领完"
+msgstr "未受取"
+
+#: module/special_catalog.py:53
+msgid "推荐1号位放少女体型远程普攻角色"
+msgstr "少女体型で遠距離通常攻撃を行うキャラを1枠目に置くのがおすすめ"
+
+#: app/content/special_model.py:17
+msgid "上次完成"
+msgstr "前回完了"
+
+#: app/content/special_model.py:17
+msgid "上次已停止"
+msgstr "前回停止"
+
+#: app/content/special_model.py:17
+msgid "上次没完成"
+msgstr "前回未完了"
+
+#: utils/tasks.py:15
+msgid "不可知域中途接管"
+msgstr "不可知域を途中から引き継ぐ"
+
+#: module/search/setting_text.py:192
+msgid "击破"
+msgstr "撃破"
+
+#: module/search/setting_text.py:192
+msgid "分形档案"
+msgstr "フラクタルアーカイブ"
+
+#: app/content/special_model.py:28
+msgid "到了总时限，对局已保留"
+msgstr "制限時間に達しました。進行状況は残っています"
+
+#: module/search/setting_text.py:3
+msgid "奖励领完后标记，任务会收到列表最下面"
+msgstr "報酬を受け取り終えたら印を付けると、リストの一番下に移ります"
+
+#: app/content/special_model.py:17
+msgid "已结束"
+msgstr "終了"
+
+#: app/content/special_model.py:17
+msgid "已领完"
+msgstr "受取済み"
+
+#: module/search/setting_text.py:192
+msgid "庸众集"
+msgstr "庸衆集"
+
+#: app/special_interface.py:26
+msgid "庸众集按顺序挑战六关、跳过已打勾的关卡；难题、次数等设置只对分形档案生效。"
+msgstr ""
+"庸衆集は 6 つのステージに順番に挑戦し、チェック済みのステージは飛ばします。難題や回数などの設定はフラクタルアーカイブにだけ適用されます。"
+
+#: module/special_catalog.py:53
+msgid "庸众集要先在游戏里完成「混沌涟漪」剧情"
+msgstr "庸衆集は先にゲーム内で「混沌の漣」のストーリーを終える必要があります"
+
+#: app/content/special_model.py:28
+msgid "开发模式下已停住，对局已保留"
+msgstr "開発モードで停止しました。進行状況は残っています"
+
+#: app/content/special_model.py:17
+msgid "当前不支持"
+msgstr "現在非対応"
+
+#: app/content/special_model.py:26
+msgid "当前运行方式不支持"
+msgstr "現在の実行方法では非対応"
+
+#: module/search/setting_text.py:192
+msgid "持续伤害"
+msgstr "持続ダメージ"
+
+#: module/special_catalog.py:53
+msgid "按设置运行"
+msgstr "設定どおり実行"
+
+#: module/content_pages.py:119
+msgid "时限与恢复"
+msgstr "制限時間と復旧"
+
+#: app/content/special_model.py:17
+msgid "未运行"
+msgstr "未実行"
+
+#: utils/tasks.py:15
+msgid "模拟宇宙·不可知域"
+msgstr "模擬宇宙・不可知域"
+
+#: app/content/special_model.py:35
+msgid "没有完成"
+msgstr "未完了"
+
+#: app/content/special_model.py:28
+msgid "没能继续，对局已保留"
+msgstr "続行できませんでした。進行状況は残っています"
+
+#: module/special_catalog.py:53
+msgid "游戏语言用简体中文"
+msgstr "ゲームの言語を簡体字中国語にする"
+
+#: module/content_pages.py:117
+msgid "玩法与队伍"
+msgstr "モードとチーム"
+
+#: module/special_catalog.py:53
+msgid "用权杖构筑挑战分形档案和庸众集，领取一次性奖励。"
+msgstr "王笏で構築を組み、フラクタルアーカイブと庸衆集に挑戦して一度きりの報酬を受け取ります。"
+
+#: module/search/setting_text.py:192
+msgid "终结技"
+msgstr "必殺技"
+
+#: app/content/special_model.py:28
+msgid "要先在游戏里完成「混沌涟漪」"
+msgstr "先にゲーム内で「混沌の漣」を終えてください"
+
+#: module/search/setting_text.py:232
+msgid "运行限时活动和一次性玩法，奖励领完就不用再开。"
+msgstr "期間限定イベントや一度きりのモードを実行します。報酬を受け取り終えたらもう開く必要はありません。"
+
+#: module/search/setting_text.py:192
+msgid "追加攻击"
+msgstr "追加攻撃"
+
+#: app/special_interface.py:23
+msgid "限时活动和新玩法，奖励领完就不用再开。不加入完整运行，需要时单独运行。"
+msgstr "期間限定イベントや新しいモードです。報酬を受け取り終えたらもう開く必要はありません。完全実行には含まれず、必要なときに単独で実行します。"
+
+#: module/content_pages.py:116
+msgid "领奖进度"
+msgstr "報酬の進捗"
+
+#: app/content/special/unknowable.py:68
+msgid "直到达到通关次数，不占用异常重开次数；每局重新计时"
+msgstr "目標クリア回数に達するまで再挑戦します。各周で時間を計り直し、敗北はエラーによる再開回数に含みません"
+
+#: app/content/special/unknowable.py:92
+msgid "单局时限"
+msgstr "1周の制限時間"
+
+#: app/content/special/unknowable.py:93
+msgid "每局挑战的分钟数，0 表示不限时"
+msgstr "1周の制限時間（分）。0で無制限"
+
+#: app/content/tasks/currencywars.py:57
+msgid "启用局内自动推荐攻略阵容"
+msgstr "ゲーム内の自動おすすめ攻略編成を使用"
+
+#: app/content/tasks/currencywars.py:58
+msgid "当读取自动推荐阵容失败时，会用你上面选的货币战争策略阵容"
+msgstr "おすすめ編成を読み取れない場合、上で選択したマネーウォーズの戦略編成を使用します"
+
+#: app/content/special_model.py:28
+msgid "到了单局时限，对局已保留"
+msgstr "1周の制限時間に達しました。進行状況は保持されています"
+
+#: module/search/setting_text.py:3
+msgid "启用局内自动推荐攻略阵容，失败时回退到所选货币战争策略阵容"
+msgstr "ゲーム内の自動おすすめ攻略編成を使用し、読み取れない場合は選択したマネーウォーズの戦略編成を使用します"
+
+#: module/automation/background_input.py:965
+msgid "转视角需临时切换游戏到前台"
+msgstr "視点操作のため一時的にゲームを前面に切り替えます"
+
+#: module/special_catalog.py:72
+msgid "先进入游戏，停在大世界、活动札记或厨房里"
+msgstr "先にゲームに入り、フィールド・イベント画面・キッチンのいずれかにいる必要があります"
+
+#: module/overview/plan.py:19
+msgid "收尾领奖"
+msgstr "最後の報酬受取"
+
+#: module/accounts/differences.py:93
+msgid "默认顺序"
+msgstr "既定の順序"
+
+#: module/accounts/differences.py:100
+msgid "完整运行顺序"
+msgstr "完全実行の順序"
+
+#: app/overview/order_dialog.py:26
+msgid "调整完整运行顺序"
+msgstr "完全実行の順序を変更"
+
+#: app/overview/order_dialog.py:27
+msgid ""
+"日常准备里的几项互相依赖，只能整组移动，每日实训要排在它后面。每日实训或日常领奖排到其他任务前面时，完整运行最后会再领一次实训和无名勋礼奖励。"
+msgstr ""
+"日課の準備に含まれる項目は互いに関係しているため、まとめて移動します。デイリー訓練はその後ろに置いてください。デイリー訓練または日課の報酬受取をほかのタスクより前にすると、完全実行の最後にデイリー訓練とナナシビトの勲礼の報酬をもう一度受け取ります。"
+
+#: module/overview/order.py:58
+msgid "完整运行顺序已在其他窗口修改，请重新打开调整。"
+msgstr "ほかのウィンドウで完全実行の順序が変更されました。開き直してください。"
+
+#: module/overview/plan.py:19
+msgid "货币战争积分奖励"
+msgstr "貨幣戦争のポイント報酬"
+
+#: module/game/adb.py:397
+msgid "Android 设备未安装 {game}"
+msgstr "Android デバイスに {game} がインストールされていません"
+
+#: module/game/adb.py:399
+msgid "启动云·星穹铁道 App 需要新版设备端服务，请更新 adb_service_jar"
+msgstr "クラウド版スターレイルの起動には新しいデバイス側サービスが必要です。adb_service_jar を更新してください"
+
+#: module/game/adb_cloud.py:93
+msgid "云 App 页面持续未响应，已停止本次启动，请检查设备上的云游戏提示"
+msgstr "クラウドアプリの画面が応答しないため、今回の起動を中断しました。デバイス上のクラウドゲームのメッセージを確認してください"
+
+#: module/game/adb_cloud.py:139
+msgid "云 App 需要登录或安全验证，本次任务已中断，请先在设备上完成登录"
+msgstr "クラウドアプリでログインまたはセキュリティ認証が必要なため、今回のタスクを中断しました。先にデバイス上でログインを完了してください"
+
+#: module/game/adb_cloud.py:146
+msgid "云 App 要求使用星云币时长，当前未允许付费时长，本次任务已中断"
+msgstr "クラウドアプリで星雲コインのプレイ時間が必要ですが、有料時間の使用が許可されていないため、今回のタスクを中断しました"
+
+#: module/game/adb_cloud.py:152
+msgid "云 App 可用时长不足，本次任务已中断，请在云·星穹铁道 App 中检查剩余时长"
+msgstr "クラウドアプリの利用可能時間が不足しているため、今回のタスクを中断しました。クラウド版スターレイルで残り時間を確認してください"
+
+#: module/game/adb_cloud.py:188
+msgid "cloud_game_max_queue_time 必须是有限的非负分钟数"
+msgstr "cloud_game_max_queue_time は有限の 0 以上の分数で指定してください"
+
+#: module/game/adb_cloud.py:225
+msgid "暂时无法确认云 App 的免费时长，本次启动已中断，请检查云游戏大厅"
+msgstr "クラウドアプリの無料プレイ時間を確認できないため、今回の起動を中断しました。クラウドゲームのロビーを確認してください"
+
+#: module/game/adb_cloud.py:229
+msgid "云 App 的免费时长已用完；允许使用星云币时长时，请设置 cloud_game_use_paid_time: true"
+msgstr ""
+"クラウドアプリの無料プレイ時間を使い切りました。星雲コインの時間を使用する場合は cloud_game_use_paid_time: true "
+"を設定してください"
+
+#: module/game/adb_cloud.py:231
+msgid "云 App 的免费时长和星云币时长均已用完，本次任务已中断"
+msgstr "クラウドアプリの無料時間と星雲コインの時間を両方使い切ったため、今回のタスクを中断しました"
+
+#: module/game/adb_cloud.py:238
+msgid "云 App 排队超时，本次任务已中断，已保留当前排队现场"
+msgstr "クラウドアプリの待機列がタイムアウトしたため、今回のタスクを中断しました。現在の待機列は維持しています"
+
+#: module/game/adb_cloud.py:239
+msgid "云 App 启动超时，本次任务已中断，请在设备上检查登录、网络或云游戏提示"
+msgstr ""
+"クラウドアプリの起動がタイムアウトしたため、今回のタスクを中断しました。デバイス上のログイン、ネットワーク、クラウドゲームのメッセージを確認してください"
+
+#: module/game/adb_transport.py:56
+msgid ""
+"adb_game_client 必须为 cn（国服原生 App）、bilibili（B 服原生 App）、global（国际服原生 App）或 "
+"cloud（国服云·星穹铁道 App）"
+msgstr ""
+"adb_game_client には cn（中国本土版ネイティブアプリ）、bilibili（Bilibili 版ネイティブアプリ）、global（グローバル版ネイティブアプリ）、または "
+"cloud（中国本土版クラウドスターレイル）を指定してください"
+
+#: app/card/adb_setting_cards.py:461
+msgid "选设备上安装的那一个。云·星穹铁道不用下载游戏，但可能要排队，会用掉云游戏时长"
+msgstr ""
+"デバイスにインストールされているものを選んでください。クラウド・崩壊：スターレイルはゲームのダウンロードが不要ですが、待機列が発生することがあり、クラウドゲームの時間を消費します"
+
+#: app/card/adb_setting_cards.py:464
+msgid "{name}（暂不支持）"
+msgstr "{name}（未対応）"
+
+#: app/content/settings/run_mode.py:155
+msgid "允许使用移动数据"
+msgstr "モバイルデータの使用を許可"
+
+#: app/content/settings/run_mode.py:156
+msgid "设备没连 Wi-Fi 时，云·星穹铁道会提示正在用流量。关闭时小助手会停止本次任务，打开后继续用流量玩"
+msgstr ""
+"デバイスが Wi-Fi "
+"に接続されていないと、クラウド・崩壊：スターレイルがモバイルデータの使用を通知します。オフのときは今回のタスクを中断し、オンにするとモバイルデータのままプレイを続けます"
+
+#: app/setup/steps.py:407
+msgid "请先在设备上安装上面选的游戏，并手动登录一次"
+msgstr "上で選んだゲームをデバイスにインストールし、一度手動でログインしてください。"
+
+#: app/tools/adb_service.py:254
+msgid "在设备上安装{game}，并先手动登录一次账号。"
+msgstr "デバイスに {game} をインストールし、一度手動でログインしてください。"
+
+#: app/tools/adb_service.py:285
+msgid "请在“游戏客户端”里重新选择设备上安装的游戏。"
+msgstr "「ゲームクライアント」で、デバイスにインストールされているゲームを選び直してください。"
+
+#: app/tools/adb_service.py:286
+msgid "云·星穹铁道的可用时长不够了。等有新的免费时长后再运行；有星云币时长又想用的话，在本页“云·星穹铁道”里打开“使用付费时长”。"
+msgstr ""
+"クラウド・崩壊：スターレイルの利用可能時間が足りません。新しい無料プレイ時間が付与されてから再実行してください。星雲コインの時間を使う場合は、このページの「クラウド・崩壊：スターレイル」で「有料時間を使用」をオンにしてください。"
+
+#: app/tools/adb_service.py:288
+msgid "云·星穹铁道要求用星云币时长才能进入游戏。确定要用的话，在本页“云·星穹铁道”里打开“使用付费时长”。"
+msgstr ""
+"クラウド・崩壊：スターレイルでゲームに入るには星雲コインの時間が必要です。使う場合は、このページの「クラウド・崩壊：スターレイル」で「有料時間を使用」をオンにしてください。"
+
+#: app/tools/adb_service.py:290
+msgid "在设备上打开云·星穹铁道，确认大厅能正常显示免费时长，然后重新运行。"
+msgstr "デバイスでクラウド・崩壊：スターレイルを開き、ロビーに無料プレイ時間が表示されることを確認してから再実行してください。"
+
+#: app/tools/adb_service.py:291
+msgid "排队超过了“最大排队等待时间”。可以错开高峰再运行，或在本页“云·星穹铁道”里调大这个时间。"
+msgstr ""
+"待機が「最大待機時間」を超えました。混雑する時間帯を避けて再実行するか、このページの「クラウド・崩壊：スターレイル」でこの時間を長くしてください。"
+
+#: app/tools/adb_service.py:292
+msgid "在本页“云·星穹铁道”里重新设置“最大排队等待时间”。"
+msgstr "このページの「クラウド・崩壊：スターレイル」で「最大待機時間」を設定し直してください。"
+
+#: app/tools/adb_service.py:293
+msgid "在设备上打开云·星穹铁道，看看是否需要登录、网络是否正常、有没有弹窗挡住，然后重新运行。"
+msgstr ""
+"デバイスでクラウド・崩壊：スターレイルを開き、ログインが必要か、ネットワークに問題がないか、ポップアップが表示されていないかを確認してから再実行してください。"
+
+#: app/tools/adb_service.py:294
+msgid "云·星穹铁道的页面一直没有响应点按。在设备上打开它，关掉弹窗后重新运行。"
+msgstr "クラウド・崩壊：スターレイルの画面がタップに反応しませんでした。デバイスで開いてポップアップを閉じてから再実行してください。"
+
+#: app/tools/adb_service.py:295
+msgid "让设备连上 Wi-Fi 后重新运行。确定要用流量的话，在本页“云·星穹铁道”里打开“允许使用移动数据”。"
+msgstr ""
+"デバイスを Wi-Fi "
+"に接続してから再実行してください。モバイルデータを使う場合は、このページの「クラウド・崩壊：スターレイル」で「モバイルデータの使用を許可」をオンにしてください。"
+
+#: app/tools/adb_service.py:445
+msgid "已安装{game}"
+msgstr "{game} がインストールされています"
+
+#: app/tools/adb_service.py:448
+msgid "设备上装的是{game}，可以在上方“游戏客户端”里改选。"
+msgstr "デバイスには {game} がインストールされています。上の「ゲームクライアント」で切り替えられます。"
+
+#: app/tools/adb_service.py:450
+msgid "设备上没有安装{game}"
+msgstr "デバイスに {game} がインストールされていません"
+
+#: module/game/adb_cloud.py:191
+msgid "云 App 提示正在使用移动数据，当前设置不允许用流量玩云游戏，本次任务已中断。连上 Wi-Fi 后重试，或在设置里打开「允许使用移动数据」"
+msgstr ""
+"クラウドアプリがモバイルデータ通信中であることを通知しました。現在の設定ではモバイルデータでのクラウドプレイを許可していないため、今回のタスクを中断しました。Wi-"
+"Fi に接続して再試行するか、設定で「モバイルデータの使用を許可」をオンにしてください"
+
+#: module/game/adb_cloud.py:261
+msgid "云 App 的免费时长已用完。要用星云币时长继续，请在设置里打开「使用付费时长」"
+msgstr "クラウドアプリの無料プレイ時間を使い切りました。星雲コインの時間で続ける場合は、設定で「有料時間を使用」をオンにしてください"
+
+#: module/game/adb_cloud.py:270
+msgid "云 App 排队超时，本次任务已中断"
+msgstr "クラウドアプリの待機列がタイムアウトしたため、今回のタスクを中断しました"
+
+#: module/search/setting_text.py:195
+msgid "B 服"
+msgstr "中国本土版（bilibili）"
+
+#: module/game_clients.py:42
+msgid "《云·星穹铁道》"
+msgstr "『クラウド・崩壊：スターレイル』"
+
+#: module/game_clients.py:46
+msgid "《崩坏：星穹铁道》B 服"
+msgstr "『崩壊：スターレイル』中国本土版（bilibili）"
+
+#: module/game_clients.py:47
+msgid "《崩坏：星穹铁道》国际服"
+msgstr "『崩壊：スターレイル』グローバル版"
+
+#: module/game_clients.py:40
+msgid "《崩坏：星穹铁道》官服"
+msgstr "『崩壊：スターレイル』中国本土版（公式）"
+
+#: module/search/setting_text.py:195
+msgid "官服"
+msgstr "中国本土版（公式）"
+
+#: module/notification/results.py:12
+msgid "Windows 通知身份注册失败，请检查安装文件及开始菜单的访问权限"
+msgstr "Windows の通知IDを登録できませんでした。インストールファイルとスタートメニューへのアクセス権を確認してください。"
+#: module/notification/results.py:12
+msgid "此应用的 Windows 通知已关闭，请在系统通知设置中打开「三月七小助手」"
+msgstr "このアプリの Windows 通知が無効です。Windows の通知設定で「三月七小助手」を有効にしてください。"
+#: module/notification/results.py:12
+msgid "Windows 通知已关闭，请在系统通知设置中打开通知"
+msgstr "Windows 通知が無効です。Windows の通知設定で通知を有効にしてください。"
+#: module/notification/results.py:12
+msgid "Windows 通知被系统策略禁用，请联系系统管理员"
+msgstr "システムポリシーにより Windows 通知が無効になっています。システム管理者にお問い合わせください。"
+#: module/notification/results.py:12
+msgid "Windows 未识别小助手的通知身份，请重新启动小助手后重试"
+msgstr "Windows がアプリの通知IDを認識できませんでした。三月七アシスタントを再起動してから再試行してください。"
+#: module/notification/results.py:12
+msgid "当前系统不支持 Windows 原生通知"
+msgstr "このシステムでは Windows ネイティブ通知を利用できません。"
+#: module/notification/results.py:12
+msgid "Windows 未能发送通知，请重启小助手后重试"
+msgstr "Windows が通知を送信できませんでした。三月七アシスタントを再起動してから再試行してください。"
+
+#: module/notification/results.py:25
+msgid "Windows 阻止了此通知，请检查系统通知设置中的通知开关"
+msgstr "Windows がこの通知をブロックしました。Windows の通知設定で通知のスイッチを確認してください。"
+
+#: app/tools/adb_service.py:296
+msgid "运行过程中触发了云·星穹铁道的悬浮球，弹出的菜单遮挡了游戏界面。请先在设备上手动打开云·星穹铁道，将悬浮球移动到不遮挡任何按钮位置的区域后再重新运行。"
+msgstr "実行中にクラウド・崩壊：スターレイルのフローティングボタンが押され、開いたメニューがゲーム画面を遮りました。デバイスでクラウド・崩壊：スターレイルを手動で開き、どのボタンにも重ならない位置へフローティングボタンを移動してから再実行してください。"
+
+#: module/game/adb_cloud.py:41
+msgid "检测到云·星穹铁道悬浮球被触发并遮挡游戏界面，本次任务已中断。请先在云·星穹铁道中手动将悬浮球移动到不遮挡任何按钮的位置后再重试"
+msgstr "クラウド・崩壊：スターレイルのフローティングボタンが押されてゲーム画面が遮られたため、今回のタスクを中断しました。クラウド・崩壊：スターレイルでフローティングボタンをどのボタンにも重ならない位置へ手動で移動してから再試行してください。"
+
+#: app/tools/adb_service.py:305
+msgid "系统拒绝了触摸注入。小米、红米手机请在开发者选项里打开“USB 调试（安全设置）”，OPPO、一加、真我手机请打开“禁止权限监控”（新版 ColorOS 可能叫“禁用系统优化”），其他品牌请打开名称相近的开关，然后重新插拔数据线。"
+msgstr "システムがタッチ入力の注入を拒否しました。Xiaomi・Redmi 端末では開発者向けオプションの「USB デバッグ（セキュリティ設定）」をオンにし、OPPO・OnePlus・realme 端末では「権限監視を無効にする」（新しい ColorOS では「システム最適化を無効にする」）をオンにしてから、USB ケーブルを挿し直してください。"
+
+#: app/tools/adb_service.py:308
+msgid "多次点按标题界面仍无响应。请先确认游戏里没有弹窗挡住画面；若画面正常却点不动，请在开发者选项里打开对应品牌的模拟点击/权限开关（如 OPPO、一加、真我的“禁止权限监控”或“禁用系统优化”，小米、红米的“USB 调试（安全设置）”），再重新连接重试。"
+msgstr "タイトル画面を何度もタップしても反応がありませんでした。ゲーム内に画面を遮るポップアップがないか確認し、問題がなければ開発者向けオプションで端末メーカー別の操作許可スイッチ（OPPO・OnePlus・realme の「権限監視を無効にする」または「システム最適化を無効にする」、Xiaomi・Redmi の「USB デバッグ（セキュリティ設定）」など）をオンにしてから再接続してください。"
+
+#: module/game/adb.py:347
+msgid "Android 拒绝触摸注入，请检查开发者选项中的「USB 调试（安全设置）」「禁止权限监控」等模拟点击相关开关是否开启"
+msgstr "Android がタッチ入力の注入を拒否しました。開発者向けオプションの「USB デバッグ（セキュリティ設定）」や「権限監視を無効にする」など、模擬タップ関連のスイッチがオンになっているか確認してください。"
+
+#: module/game/adb.py:628
+msgid "设备反复熄屏，自动唤醒已熔断，请点亮屏幕并检查息屏设置后重试"
+msgstr "端末が繰り返し画面消灯したため自動復帰を停止しました。画面を点灯し、スリープ設定を確認してから再試行してください。"
+
+#: module/game/adb.py:632
+msgid "设备已息屏，自动唤醒超出操作时限"
+msgstr "端末の画面が消灯しており、自動復帰が制限時間を超えました。"
+
+#: module/game/adb.py:640
+msgid "设备已息屏且自动唤醒失败，请点亮屏幕后重试"
+msgstr "端末の画面が消灯しており、自動復帰に失敗しました。画面を点灯してから再試行してください。"
+
+#: module/game/adb.py:655
+msgid "设备已点亮但仍处于锁屏界面，请解锁后重试"
+msgstr "端末の画面は点灯していますがロック画面のままです。ロックを解除してから再試行してください。"
+
+#: module/game/adb_ready.py:161
+msgid "已连续多次点按标题界面仍无响应，请检查游戏是否有弹窗挡住画面，或检查设备是否拦截了模拟点按（如 OPPO / 一加 / 真我「禁止权限监控」、小米「USB 调试（安全设置）」）"
+msgstr "タイトル画面を連続で何度もタップしても反応がありませんでした。ゲーム内にポップアップが表示されていないか、端末が模擬タップを制限していないか（OPPO・OnePlus・realme の「権限監視を無効にする」、Xiaomi の「USB デバッグ（セキュリティ設定）」など）を確認してください。"
+
+#: app/content/special_model.py:30
+msgid "要先在游戏里解锁「谁人的陵寝」"
+msgstr "先にゲーム内で「ある人の墓」を解放してください"
+
+#: app/tools/desktop_twin.py:855
+msgid "切换分身窗口（Alt+Tab）或显示桌面（Win+D）"
+msgstr "分身内でウィンドウを切り替え（Alt+Tab）またはデスクトップを表示（Win+D）"
+
+#: app/tools/desktop_twin.py:856
+msgid "切换窗口"
+msgstr "ウィンドウ切替"
+
+#: app/tools/desktop_twin.py:857
+msgid "显示桌面"
+msgstr "デスクトップを表示"
+
+#: app/tools/desktop_twin.py:1199
+msgid "无法向分身发送窗口切换快捷键"
+msgstr "分身へウィンドウ切替ショートカットを送信できませんでした"
+
+#: app/tools/desktop_twin.py:1206
+msgid "无法向分身发送显示桌面快捷键"
+msgstr "分身へデスクトップ表示ショートカットを送信できませんでした"
+
+#: module/content_pages.py:93
+msgid "打哪个"
+msgstr "挑戦先"
+
+#: module/settings_registry.py:112
+msgid "历战余响副本"
+msgstr "歴戦余韻のダンジョン"
+
+#: app/card/comboboxsettingcard2.py:42
+msgid "每周 3 次奖励都打这个副本"
+msgstr "週 3 回の報酬はすべてこのダンジョンで受け取ります"
+
+#: app/card/comboboxsettingcard2.py:70
+msgid "已启用培养目标：培养目标里有历战余响时打它，没有时才打这个"
+msgstr "育成目標が有効：育成目標に歴戦余韻があればそれに挑戦し、なければこれに挑戦します"
+
+#: app/card/comboboxsettingcard2.py:71
+msgid "已启用培养目标：培养目标里有历战余响时打它，没有时不打（这里还没选）"
+msgstr "育成目標が有効：育成目標に歴戦余韻があればそれに挑戦し、なければ挑戦しません（ここは未選択）"
+
+#: app/card/comboboxsettingcard2.py:73
+msgid "还没选副本，不会打历战余响"
+msgstr "ダンジョン未選択のため、歴戦余韻には挑戦しません"
+
+#: app/card/messagebox_custom.py:832
+msgid "历战余响在「任务 › 历战余响」里选"
+msgstr "歴戦余韻は「タスク › 歴戦余韻」で選びます"
+
+#: app/tools/adb_service.py:311
+msgid "检测到游戏已进入标题画面，但画面存在缩放或模糊导致无法识别按钮。请先彻底退出游戏后台，关闭系统省电模式、护眼模式、智能分辨率，以及手机自带游戏助手/游戏空间的分辨率调节、超分、低功耗画质选项（或将游戏移出游戏空间），再重新运行任务。"
+msgstr "タイトル画面には到達しましたが、画面のスケーリングやぼやけによりボタンを認識できませんでした。ゲームを完全終了し、省電力モード・アイケア・スマート解像度、およびゲームアシスタント／ゲームスペースの解像度調整・超解像・省電力画質をオフにする（またはゲームスペースから除外する）してから再試行してください。"
+
+#: module/game/adb_ready.py:386
+msgid "检测到游戏已进入标题画面，但后台画面存在缩放或模糊，导致无法识别「点击进入」。请彻底退出游戏后台后，关闭系统游戏助手/游戏空间的分辨率、超分、低功耗调节，以及省电模式、护眼模式或智能分辨率后再试"
+msgstr "タイトル画面には到達しましたが、仮想ディスプレイの画面がスケーリングまたはぼやけているため「クリックして入る」を認識できませんでした。ゲームを完全終了し、ゲームアシスタント／ゲームスペースの解像度・超解像・低電力設定や省電力・アイケア・スマート解像度をオフにしてから再試行してください。"
+
+#: module/game/adb.py:250
+msgid "检测到游戏切回手机主屏后跨屏重启，运行期间请不要直接从桌面打开游戏，可在小助手内查看画面"
+msgstr "ゲームが端末のメイン画面に戻って別画面で再起動されたことを検出しました。実行中はホーム画面から直接ゲームを開かず、アシスタント内で画面を確認してください"
+
+#: module/game/adb_cloud.py:397
+msgid "检测到云游戏大厅排版异常，无法确认免费时长，本次启动已中断，请彻底关闭云·星穹铁道后重试"
+msgstr "クラウドゲームのロビー画面でレイアウト異常を検出したため、無料時間を確認できませんでした。今回の起動を中断しました。クラウド版崩壊：スターレイルを完全終了してから再試行してください"
+
+#: module/game/adb_frame_health.py:225
+msgid "游戏隐藏任务长期停留在其他屏幕，未能进入后台虚拟屏，请彻底关闭游戏后台后重试"
+msgstr "ゲームの非表示タスクが長時間別の画面に残ったままで、バックグラウンド仮想画面へ移行できませんでした。ゲームのバックグラウンドを完全終了してから再試行してください"
+
+#: module/game/adb_ready.py:519
+msgid "游戏持续提示登录网络异常（{detail}），已自动确认 {count} 次仍未恢复，请检查网络或代理设置后重试"
+msgstr "ゲームでログインネットワーク異常（{detail}）が継続して表示され、{count} 回自動確認しても回復しませんでした。ネットワークまたはプロキシ設定を確認して再試行してください"
+
+#: module/game/adb_ready.py:611
+msgid "系统弹出了应用分身选择页，导致无法自动进入游戏，请关闭星铁应用分身或确认默认打开方式后重试"
+msgstr "システムのアプリクローン選択画面が表示されたため、自動でゲームを起動できませんでした。崩壊：スターレイルのデュアルアプリを無効にするか、既定の起動先を確認してから再試行してください"
+
+#: module/game/adb_ready.py:991
+msgid "小助手在后台运行时疑似被系统省电策略冻结（累计停顿约 {seconds} 秒），导致未能在时限内完成启动。请将小助手电池策略设为「无限制」并允许后台高耗电，或在启动游戏期间保持小助手在前台"
+msgstr "バックグラウンド実行中にシステムの省電力制御によってアシスタントが凍結された可能性があります（合計約 {seconds} 秒停止）。制限時間内に起動を完了できませんでした。アシスタントのバッテリー設定を「制限なし」にしてバックグラウンド動作を許可するか、ゲーム起動中はフォアグラウンドに保ってください"
+
+#: module/game/adb_ready.py:1105
+msgid "游戏正在下载或校验更新资源，未能在时限内进入主界面，请待游戏更新完成后重试"
+msgstr "ゲームが更新リソースをダウンロードまたは検証中のため、制限時間内にメイン画面へ入れませんでした。更新完了後に再試行してください"
+
+#: module/game/adb_sdk.py:193
+msgid "检测到游戏弹出登录或安全验证页面，需要手动处理，请在设备屏幕上完成登录后重试"
+msgstr "ゲームでログインまたはセキュリティ認証画面が表示されました。手動操作が必要なため、端末画面でログインを完了してから再試行してください"
+
+#: module/game/adb_sdk.py:203
+msgid "游戏自动登录界面长时间未完成，请在设备屏幕上检查登录状态后重试"
+msgstr "ゲームの自動ログイン画面が長時間完了しませんでした。端末画面でログイン状態を確認してから再試行してください"
+
+#: module/game/adb_sdk.py:215
+msgid "游戏弹出未自动关闭的登录或系统窗口，请在设备屏幕上处理后重试"
+msgstr "自動で閉じないログインまたはシステムウィンドウが表示されました。端末画面で対処してから再試行してください"
+
+#: app/run/report.py:46
+msgid "约 {count} 分钟"
+msgstr "約 {count} 分"
+
+#: app/run/report.py:46
+msgid "约 {count} 小时"
+msgstr "約 {count} 時間"
+
+#: app/run/report.py:54
+msgid "这次运行还没结束，结束后再上报。"
+msgstr "この実行はまだ終わっていません。終わってから報告してください。"
+
+#: app/run/report.py:56
+msgid "找不到这次运行的记录，可能已经被清理了。"
+msgstr "この実行の記録が見つかりません。削除された可能性があります。"
+
+#: app/run/report.py:60
+msgid "整理日志和截图时出错（{reason}），可以先导出排查包，上传到 GitHub Issues。"
+msgstr ""
+"ログと画像の準備中にエラーが発生しました（{reason}）。代わりに診断用ファイルを書き出して GitHub Issues にアップロードできます。"
+
+#: app/run/report.py:62
+msgid "没连上服务器，检查网络后再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr ""
+"サーバーに接続できませんでした。ネットワークを確認して再試行するか、診断用ファイルを書き出して GitHub Issues にアップロードしてください。"
+
+#: app/run/report.py:65
+msgid "上报次数到上限了，{wait}后再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr ""
+"報告できる回数の上限に達しました。{wait}後に再試行するか、診断用ファイルを書き出して GitHub Issues にアップロードしてください。"
+
+#: app/run/report.py:66
+msgid "上报次数到上限了，晚点再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr ""
+"報告できる回数の上限に達しました。しばらくしてから再試行するか、診断用ファイルを書き出して GitHub Issues にアップロードしてください。"
+
+#: app/run/report.py:66
+msgid "点得太快了，过一分钟再试。"
+msgstr "操作が速すぎます。1 分ほど待ってから再試行してください。"
+
+#: app/run/report.py:68
+msgid "电脑时间不准，打开系统设置里的「自动设置时间」后再试。"
+msgstr "PC の時刻がずれています。Windows の設定で「時刻を自動的に設定する」をオンにしてから再試行してください。"
+
+#: app/run/report.py:72
+msgid "上报通道暂时关闭了，请先导出排查包，上传到 GitHub Issues。"
+msgstr "報告機能は一時的に停止中です。診断用ファイルを書き出して GitHub Issues にアップロードしてください。"
+
+#: app/run/report.py:74
+msgid "上报身份校验没通过，请先导出排查包，上传到 GitHub Issues。"
+msgstr "報告用の認証に失敗しました。診断用ファイルを書き出して GitHub Issues にアップロードしてください。"
+
+#: app/run/report.py:75
+msgid "上报失败（{reason}），稍后再试。也可以先导出排查包，上传到 GitHub Issues。"
+msgstr ""
+"報告に失敗しました（{reason}）。しばらくしてから再試行するか、診断用ファイルを書き出して GitHub Issues "
+"にアップロードしてください。"
+
+#: app/run/report.py:93
+msgid "小助手 {version}"
+msgstr "アシスタント {version}"
+
+#: app/run/report.py:94
+msgid "读不到电脑信息"
+msgstr "PC 情報を取得できません"
+
+#: app/run/report.py:99
+msgid "编号已复制"
+msgstr "番号をコピーしました"
+
+#: app/run/report.py:189
+msgid "已上报"
+msgstr "報告しました"
+
+#: app/run/report.py:189
+msgid "诊断编号 {code}"
+msgstr "診断番号 {code}"
+
+#: app/run/report.py:191
+msgid "复制编号"
+msgstr "番号をコピー"
+
+#: app/run/report.py:198
+msgid "上报没有完成"
+msgstr "報告できませんでした"
+
+#: app/run/report.py:209
+msgid "运行过一次任务后，就能把出错的那次发给开发者。"
+msgstr "タスクを一度実行すると、エラーが起きた実行を開発者に送れるようになります。"
+
+#: app/run/report.py:261
+msgid "点开放大查看"
+msgstr "クリックで拡大"
+
+#: app/run/report.py:262
+msgid "出错时的游戏画面"
+msgstr "エラー時のゲーム画面"
+
+#: app/run/report.py:376
+msgid "整张打码"
+msgstr "全体をぼかし済み"
+
+#: app/run/report.py:387
+msgid "正在遮挡截图里的 UID…"
+msgstr "画像の UID を隠しています…"
+
+#: app/run/report.py:400
+msgid "这次运行没有保存游戏画面"
+msgstr "この実行ではゲーム画面が保存されていません"
+
+#: app/run/report.py:404
+msgid "出错时的游戏画面（{count} 张）"
+msgstr "エラー時のゲーム画面（{count} 枚）"
+
+#: app/run/report.py:410
+msgid "附带出错时的游戏画面"
+msgstr "エラー時のゲーム画面を添付"
+
+#: app/run/report.py:414
+msgid "UID 和个人资料已遮挡，点图可以放大检查。"
+msgstr "UID とプロフィールは隠してあります。画像をクリックすると拡大して確認できます。"
+
+#: app/run/report.py:414
+msgid "UID 和个人资料已遮挡，点图可以放大检查。有 {count} 张和登录有关或没能识别文字，整张打了码。"
+msgstr ""
+"UID とプロフィールは隠してあります。画像をクリックすると拡大して確認できます。{count} "
+"枚はログイン関連か文字を認識できなかったため、全体をぼかしています。"
+
+#: app/run/report.py:54
+msgid "这次运行"
+msgstr "この実行"
+
+#: app/run/report.py:189
+msgid "诊断编号"
+msgstr "診断番号"
+
+#: app/run/report.py:491
+msgid "如需反馈，带上这个编号，我们就能找到这次的记录。"
+msgstr "フィードバックする際はこの番号を添えてください。この報告を見つけられます。"
+
+#: app/run/report.py:491
+msgid "这次只需要日志和电脑信息，截图没有上传。"
+msgstr "今回はログと PC 情報だけで足りるため、画像はアップロードしていません。"
+
+#: app/run/report.py:521
+msgid "这次运行已经上报过"
+msgstr "この実行は報告済みです"
+
+#: app/run/report.py:1
+msgid "上报问题"
+msgstr "問題を報告"
+
+#: app/run/report.py:541
+msgid "把这次运行的日志、电脑信息和出错时的游戏画面发给开发者，不用再截图日志。"
+msgstr "この実行のログ、PC 情報、エラー時のゲーム画面を開発者に送ります。ログのスクリーンショットは不要です。"
+
+#: app/run/report.py:544
+msgid "会发送这些内容"
+msgstr "送信する内容"
+
+#: app/run/report.py:545
+msgid "运行日志"
+msgstr "実行ログ"
+
+#: app/run/report.py:545
+msgid "这次运行的全部记录和诊断详情"
+msgstr "この実行の全記録と診断の詳細"
+
+#: app/run/report.py:546
+msgid "电脑和小助手信息"
+msgstr "PC とアシスタントの情報"
+
+#: app/run/report.py:546
+msgid "正在读取…"
+msgstr "読み込み中…"
+
+#: app/run/report.py:547
+msgid "补充说明（选填）"
+msgstr "補足（任意）"
+
+#: app/run/report.py:550
+msgid "比如卡在了哪个界面、以前能不能正常用。不要填 QQ 号或手机号。"
+msgstr "例：どの画面で止まったか、以前は正常に動いていたか。QQ 番号や電話番号は書かないでください。"
+
+#: app/run/report.py:559
+msgid ""
+"不包含账号密码和手机号，账号名、文件路径会换成星号；游戏画面遮了 UID 和个人资料，介意的话可以不附带。上报的内容只有开发者能看到，日志和截图一般保存"
+" 30 天。"
+msgstr ""
+"パスワードと電話番号は含まれず、アカウント名とファイルパスは * に置き換えます。ゲーム画面の UID "
+"とプロフィールは隠してあり、気になる場合は添付しなくてもかまいません。報告の内容は開発者だけが見られ、ログと画像は通常 30 日間保存されます。"
+
+#: app/run/report.py:644
+msgid "正在上报…"
+msgstr "送信中…"
+
+#: app/run/report.py:644
+msgid "一键上报"
+msgstr "報告を送信"
+
+#: app/run/report.py:646
+msgid "关掉窗口也会接着上报，传完会提示编号。"
+msgstr "このウィンドウを閉じても送信は続き、完了すると番号が表示されます。"
+
+#: app/run/report.py:648
+msgid "上次没发完，这次会接着发同样的内容。"
+msgstr "前回は送信が完了しなかったため、同じ内容の続きから送信します。"
+
+#: app/run/report.py:691
+msgid "正在上报（{done}/{total}）"
+msgstr "送信中（{done}/{total}）"
+
+#: app/run/history.py:363
+msgid "已上报 · {code}"
+msgstr "報告済み · {code}"
+
+#: app/run/history.py:364
+msgid "复制诊断编号"
+msgstr "診断番号をコピー"
+
+#: app/run/history.py:364
+msgid "把这次运行的日志和出错画面发给开发者"
+msgstr "この実行のログとエラー画面を開発者に送る"
+
+#: app/help/side.py:262
+msgid "换个说法搜索，或者直接上报问题"
+msgstr "検索語を変えるか、そのまま問題を報告してください。"
+
+#: app/run/report.py:58
+msgid "正在整理或上传另一份报告，等它完成后再试。"
+msgstr "別の報告を準備中または送信中です。終わってから再試行してください。"

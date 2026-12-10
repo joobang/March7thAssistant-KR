@@ -29,13 +29,13 @@ def legacy(cfg, *, touch, full):
         return previous < day
 
     result = []
+    if cfg.reward_enable and cfg.reward_redemption_code_enable:
+        result.append("redemption")
     if not touch:
-        if cfg.reward_enable and cfg.reward_redemption_code_enable:
-            result.append("redemption")
         if cfg.power_enable:
             result.append("relic_cleanup")
-        if cfg.build_target_enable:
-            result.append("build_target")
+    if cfg.build_target_enable and (not touch or (cfg.control_backend == "adb" and cfg.power_enable)):
+        result.append("build_target")
     has_activity = cfg.activity_enable and (cfg.activity_gardenofplenty_enable or
                                             cfg.activity_realmofthestrange_enable or cfg.activity_planarfissure_enable)
     if cfg.power_enable or (not touch and has_activity):
@@ -52,8 +52,10 @@ def legacy(cfg, *, touch, full):
                 result.append("resin")
             if cfg.asset_ember_special_pass_enable or cfg.asset_ember_regular_pass_enable or cfg.asset_ember_tracks_of_destiny_enable:
                 result.append("ember")
-        for key, cycle in (("currencywars", "week"), ("weekly_divergent", "week"), ("fight", "day")):
-            if getattr(cfg, key + "_enable") and expired(key + "_timestamp", cycle):
+        # 完整运行里货币战争这一步编号是 weekly_currencywars，配置仍是 currencywars_*。
+        for key, base, cycle in (("weekly_currencywars", "currencywars", "week"),
+                                 ("weekly_divergent", "weekly_divergent", "week"), ("fight", "fight", "day")):
+            if getattr(cfg, base + "_enable") and expired(base + "_timestamp", cycle):
                 result.append(key)
         if cfg.universe_enable and expired("universe_timestamp", "week" if cfg.universe_frequency == "weekly" else "day"):
             result.append("divergent_count" if cfg.universe_category == "divergent" else "universe")
@@ -111,6 +113,7 @@ def test_entry_matrix(monkeypatch, mask, age):
     monkeypatch.setattr(daily, "run_steps", collect)
     monkeypatch.setattr(rewards, "run_steps", collect)
     for touch in (False, True):
+        cfg.control_backend = "adb" if touch else "local"
         group.clear()
         if touch:
             rewards.routine(full_run=True)
@@ -204,6 +207,42 @@ def test_inner_gates_and_exact_retry(monkeypatch):
     assert rewards.routine(full_run=True, only="power") is False
 
 
+@pytest.mark.parametrize(("step", "expected_error"), [
+    ("weekly_currencywars", "未执行「货币战争积分奖励」：本周已完成"),
+    ("echo", "未执行「历战余响」：本周已完成"),
+    ("power", "未执行「清体力」：未开启"),
+])
+def test_unavailable_retry_records_specific_error(monkeypatch, tmp_path, step, expected_error):
+    from module.logger import log
+    from tasks.daily import daily
+    from utils import runs
+
+    cfg = Config(**DEFAULT)
+    cfg.currencywars_enable = cfg.echo_of_war_enable = True
+    cfg.power_enable = step != "power"
+    cfg.currencywars_timestamp = cfg.echo_of_war_timestamp = datetime.now().timestamp()
+    monkeypatch.setattr(daily, "cfg", cfg)
+    run_task = Mock()
+    monkeypatch.setattr(daily.Daily, "_run_currency_wars", run_task)
+    monkeypatch.setattr(daily.Echoofwar, "start", run_task)
+    monkeypatch.setattr(daily.Power, "run", run_task)
+    monkeypatch.setattr(runs, "_current_session", None)
+    monkeypatch.setenv(runs.CONTROL_FILE_ENV, str(tmp_path / "retry.control"))
+    session = runs.RunSession.begin(task="routine", retry_step=step, capture=False)
+    handler = session.error_log_handler()
+    log.logger.addHandler(handler)
+    try:
+        assert daily.Daily.start(only=step) is False
+        session.finish(1)
+    finally:
+        log.logger.removeHandler(handler)
+
+    run_task.assert_not_called()
+    record = runs.load_run(session.run_id)
+    assert record["status"] == runs.STATUS_FAILED
+    assert record["error"] == expected_error
+
+
 def test_fixed_count_refresh_and_zero_do_not_run_extra_games():
     cfg = Config(**DEFAULT)
     cfg.universe_enable, cfg.universe_frequency, cfg.universe_count = True, "weekly", 2
@@ -215,3 +254,82 @@ def test_fixed_count_refresh_and_zero_do_not_run_extra_games():
     assert plan.detail_state("divergent_count", cfg, now=NOW) == "pending"
     cfg.universe_count = 0
     assert plan.detail_state("divergent_count", cfg, now=NOW) == "zero_count"
+
+
+def test_saved_order_is_normalized_and_keeps_daily_after_preparation():
+    assert plan.order_units([]) == plan.order_units(None) == plan.ORDER_UNITS
+    units = plan.order_units(["daily", "prepare", "bogus", 3, "divergent_count", "daily"])
+    assert units[:2] == ("prepare", "daily") and sorted(units) == sorted(plan.ORDER_UNITS)
+    # 漏写的项排在默认顺序里它前一项的后面。
+    assert plan.order_units(["weekly_currencywars", "prepare", "daily"])[:4] == (
+        "weekly_currencywars", "weekly_divergent", "fight", "universe")
+
+
+@pytest.mark.parametrize("category", ["divergent", "universe"])
+def test_custom_order_runs_in_that_order_and_claims_again_at_the_end(monkeypatch, category):
+    from tasks.daily import daily
+    cfg = Config(**DEFAULT)
+    for key in vars(cfg):
+        if key.endswith("_enable"):
+            setattr(cfg, key, True)
+        if key.endswith("_timestamp"):
+            setattr(cfg, key, 0)
+    cfg.universe_category = category
+    later = [key for key in plan.ORDER_UNITS if key not in ("prepare", "reward", "daily")]
+    cfg.full_run_order = ["prepare", "reward", "daily", *later]
+    monkeypatch.setattr(daily, "cfg", cfg)
+    group = []
+    by_name = {name: key for key, name in plan.STEP_NAMES.items()}
+
+    def collect(steps, **_):
+        for name, fn in steps:
+            if name == "日常准备":
+                fn()
+            else:
+                group.append(by_name[name])
+
+    monkeypatch.setattr(daily, "run_steps", collect)
+    daily.Daily.start()
+    universe = "divergent_count" if category == "divergent" else "universe"
+    tail = ["reward", "daily", *(universe if key == "universe" else key for key in later), "wrap_up"]
+    assert group[group.index("reward"):] == tail
+    assert set(group[:group.index("reward")]) <= set(plan.PREPARATION)
+    assert list(plan.plan_order(cfg)) == [*plan.PREPARATION, *tail]
+    assert [row.id for row in cards.preview(cfg, NOW)] == list(plan.plan_order(cfg))
+
+
+def test_wrap_up_claims_only_what_later_tasks_can_still_add(monkeypatch):
+    from tasks.daily import daily
+    cfg = Config(**DEFAULT)
+    cfg.reward_enable = cfg.reward_quest_enable = cfg.reward_srpass_enable = True
+    cfg.last_run_timestamp = 0
+    monkeypatch.setattr(daily, "cfg", cfg)
+    settle, srpass = Mock(return_value=True), Mock()
+    monkeypatch.setattr(daily.Quest, "settle", settle)
+    monkeypatch.setattr(daily.reward, "start_specific", srpass)
+
+    # 只有余烬兑换和已停用的光锥叠加排在后面时，不用收尾。
+    cfg.full_run_order = [key for key in plan.ORDER_UNITS if key not in ("ember", "lc3")] + ["ember", "lc3"]
+    assert plan.wrap_up_parts(plan.unit_order(cfg)) == () and "wrap_up" not in plan.main_order(cfg)
+
+    cfg.full_run_order = ["prepare", "daily", "weekly_currencywars", "reward"]
+    assert plan.wrap_up_claims(cfg) == ("daily",)
+    assert daily.Daily.wrap_up() is True
+    settle.assert_called_once_with()
+    srpass.assert_not_called()
+
+    # 实训今天已满：只剩实训要领时不再进实训页。
+    cfg.last_run_timestamp = datetime.now().timestamp()
+    assert plan.detail_state("wrap_up", cfg) == "done_day"
+    assert daily.Daily.wrap_up() is True
+    settle.assert_called_once_with()
+
+    cfg.full_run_order = ["prepare", "reward", "weekly_currencywars", "daily"]
+    assert plan.wrap_up_claims(cfg) == ("srpass",)
+    assert plan.detail_state("wrap_up", cfg) == "pending"
+    assert daily.Daily.wrap_up() is True
+    srpass.assert_called_once_with("srpass")
+    settle.assert_called_once_with()
+
+    cfg.reward_srpass_enable = False
+    assert plan.entry_state("wrap_up", cfg) == "disabled"

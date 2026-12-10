@@ -34,7 +34,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class AppServer {
     public static final String BUSY = "service_busy";
     public static final String ROOT_STDIN_READY = "M7A_APP_STDIN_READY";
+    public static final String TRACE_PREFIX = "M7A_APP_TRACE ";
     private static final long START_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(12);
+    /** 慢请求最多记这么多条，设备持续卡顿时不刷屏。 */
+    private static final int MAX_SLOW_TRACES = 30;
 
     private final ServerSocket listener;
     private final DeviceService service;
@@ -42,6 +45,9 @@ public final class AppServer {
     private final AtomicBoolean stopping = new AtomicBoolean();
     private volatile Socket peer;
     private volatile boolean authenticated;
+    private volatile RequestTrace inFlight;
+    private volatile RequestTrace lastRequest;
+    private int slowTraces;
 
     private AppServer(ServerSocket listener, DeviceService service, Handshake handshake) {
         this.listener = listener;
@@ -66,7 +72,7 @@ public final class AppServer {
             new Thread(server::serve, "m7a-app-loopback").start();
             new Handler(Looper.myLooper()).postDelayed(() -> {
                 if (!server.authenticated) {
-                    server.stop();
+                    server.stop("no authenticated connection before startup deadline");
                 }
             }, TimeUnit.NANOSECONDS.toMillis(START_TIMEOUT_NS));
             return server;
@@ -92,13 +98,15 @@ public final class AppServer {
     }
 
     /** 持有者断开时中断收发，等待正在处理的命令结束。 */
-    public void stop() {
+    private void stop(String reason) {
         if (!stopping.compareAndSet(false, true)) {
             return;
         }
+        Logger.i("APK service stopping: " + reason);
         Thread guard = new Thread(() -> {
             try {
                 Thread.sleep(8000);
+                Logger.w("APK service cleanup exceeded 8000 ms; forcing exit");
                 Runtime.getRuntime().halt(0);
             } catch (InterruptedException ignored) {
                 Thread.currentThread().interrupt();
@@ -123,6 +131,7 @@ public final class AppServer {
 
     private void serve() {
         long deadline = System.nanoTime() + START_TIMEOUT_NS;
+        int exitCode = 0;
         try {
             while (!stopping.get() && System.nanoTime() < deadline) {
                 try (Socket socket = listener.accept()) {
@@ -134,17 +143,21 @@ public final class AppServer {
                     // 没连上或未完成握手，仍受启动期限限制。
                 } catch (IOException error) {
                     if (!stopping.get() && listener.isClosed()) {
-                        Logger.i("APK session disconnected: " + Logger.describe(error));
+                        Logger.i("APK session disconnected: " + Logger.describe(error) + requestSuffix());
                         break;
                     }
                 } finally {
                     peer = null;
                 }
             }
+        } catch (Throwable error) {
+            exitCode = 1;
+            Logger.e("APK service loop failed" + requestSuffix(), error);
+            error.printStackTrace(System.err);
         } finally {
-            stop();
+            stop(service.shutdownRequested() ? "shutdown requested" : "control connection ended");
             service.close();
-            System.exit(0);
+            System.exit(exitCode);
         }
     }
 
@@ -188,14 +201,39 @@ public final class AppServer {
             while (!stopping.get() && !service.shutdownRequested()) {
                 Message request = MessageCodec.read(in, Protocol.MAX_HEADER_BYTES, Protocol.MAX_REQUEST_PAYLOAD_BYTES);
                 if (request == null) {
+                    Logger.i("APK control connection EOF" + requestSuffix());
                     break;
                 }
-                MessageCodec.write(out, service.handle(session, request));
+                RequestTrace trace = new RequestTrace(request.header, System.nanoTime());
+                inFlight = trace;
+                Message reply = service.handle(session, request);
+                trace.handled(System.nanoTime(), reply.payloadLength);
+                MessageCodec.write(out, reply);
+                trace.written(System.nanoTime());
+                inFlight = null;
+                lastRequest = trace;
+                if (trace.slow() && slowTraces < MAX_SLOW_TRACES) {
+                    // 走 TRACE 行，App 运行中就记进诊断日志，没断开的慢请求也留得下。
+                    slowTraces++;
+                    System.out.println(TRACE_PREFIX + "slow request " + trace.describe(System.nanoTime()));
+                    System.out.flush();
+                }
             }
             return true;
         } finally {
             service.closeSession(session);
         }
+    }
+
+    /** 断开时正在处理或最近处理完的请求：卡在处理、卡在写回，还是一直没收到新请求。 */
+    private String requestSuffix() {
+        long now = System.nanoTime();
+        RequestTrace current = inFlight;
+        if (current != null) {
+            return "; in flight " + current.describe(now);
+        }
+        RequestTrace last = lastRequest;
+        return last == null ? "" : "; last " + last.describe(now);
     }
 
     /** Root 和 Shizuku 共用的 shell UID 入口。令牌走 stdin，关闭管道时结束租约。 */
@@ -207,6 +245,11 @@ public final class AppServer {
             Logger.w("invalid app service entry: uid=" + uid + ", argc=" + args.length);
             System.exit(2);
         }
+        Thread.setDefaultUncaughtExceptionHandler((thread, error) -> {
+            Logger.e("uncaught exception in APK service thread " + thread.getName(), error);
+            error.printStackTrace(System.err);
+            Runtime.getRuntime().halt(1);
+        });
         Looper.prepareMainLooper();
         if (recoverAudioOnly) {
             try {
@@ -223,17 +266,24 @@ public final class AppServer {
             System.out.println(ROOT_STDIN_READY);
             System.out.flush();
             AppServer server = start(args[0], owner.readLine());
+            String lockFallback = Main.lockFallbackDiagnostic();
+            if (lockFallback != null && !lockFallback.isEmpty()) {
+                // DeviceProcess 会丢弃超过 512 字符的单行输出，这里预先收敛长度。
+                String line = lockFallback.length() <= 420 ? lockFallback : lockFallback.substring(0, 417) + "...";
+                System.out.println(TRACE_PREFIX + line);
+            }
             System.out.println("M7A_APP_PORT " + server.port());
             System.out.flush();
             new Thread(() -> {
+                String reason = "owner stdin EOF";
                 try {
                     while (owner.read() != -1) {
                         // 管道保持打开即表示应用进程仍持有租约。
                     }
-                } catch (IOException ignored) {
-                    // 视为租约结束。
+                } catch (IOException error) {
+                    reason = "owner stdin failed: " + Logger.describe(error);
                 } finally {
-                    server.stop();
+                    server.stop(reason);
                 }
             }, "m7a-app-owner").start();
             Looper.loop();

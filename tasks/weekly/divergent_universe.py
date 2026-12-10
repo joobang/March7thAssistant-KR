@@ -1,3 +1,4 @@
+from utils import paths
 from utils.game_options import game_option_enabled
 from utils.pause import pause_ctl
 from module.screen import screen
@@ -49,7 +50,7 @@ KOREAN_STAGE_MAX_RECOVERIES = 4
 KOREAN_SELECTION_TIMEOUT = 3 * 60
 KOREAN_MAX_CONSECUTIVE_DEFEATS = 3
 KOREAN_BATTLE_DOOR_PROMPT_THRESHOLD = 0.75
-KOREAN_STAGE_TIMER_FILE = Path(__file__).resolve().parents[2] / "userdata" / "logs" / "korean_stage_timer.json"
+KOREAN_STAGE_TIMER_FILE = Path(paths.logs_dir()) / "korean_stage_timer.json"
 
 
 class DivergentUniverse:
@@ -2501,7 +2502,6 @@ class DivergentUniverse:
                             try:
                                 from datetime import datetime
                                 from pathlib import Path
-                                from utils import paths
 
                                 probe_dir = Path(paths.error_screenshots_dir())
                                 probe_dir.mkdir(parents=True, exist_ok=True)

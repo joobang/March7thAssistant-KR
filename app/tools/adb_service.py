@@ -1,4 +1,5 @@
 """ADB 界面用到的工具准备、设备发现、环境检查和错误指引。"""
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -15,31 +16,59 @@ from module.config import cfg
 from module.config.platform import get_control_backend, get_ui_profile
 from module.game.adb import AdbGameController
 from module.game.adb_transport import (
-    RESOLUTION, Adb, AdbError, check_adb_environment, find_managed_adb, list_adb_devices,
+    RESOLUTION, Adb, AdbError, check_adb_environment, find_managed_adb, get_adb_game_client, list_adb_devices,
     managed_adb_directory, resolve_adb_path,
 )
+from module.game_clients import DEFAULT_GAME_CLIENT, find_game_client
 from module.localization import tr
 from module.logger import log
 from module.update.download_proxy import get_update_download_requests_proxies
 
 
+@dataclass(frozen=True)
+class _PlatformToolsPackage:
+    url: str
+    size: int
+    sha256: str
+    executable: str
+    files: tuple[str, ...]
+
+
 DEFAULT_NETWORK_PORT = 5555
 MUMU_ADDRESS = "127.0.0.1:16384"
 _PLATFORM_TOOLS_VERSION = "37.0.1"
-_PLATFORM_TOOLS_URL = f"https://dl.google.com/android/repository/platform-tools_r{_PLATFORM_TOOLS_VERSION}-win.zip"
-# 大小取自 Google SDK 索引，SHA-256 与 WinGet 清单核对。
-_PLATFORM_TOOLS_SIZE = 8_044_989
-_PLATFORM_TOOLS_SHA256 = "45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99"
-_PLATFORM_TOOLS_FILES = (
-    "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll", "NOTICE.txt", "source.properties",
-)
+_PLATFORM_TOOLS_PACKAGES = {
+    "win32": _PlatformToolsPackage(
+        url=f"https://dl.google.com/android/repository/platform-tools_r{_PLATFORM_TOOLS_VERSION}-win.zip",
+        # 大小取自 Google SDK 索引，SHA-256 与 WinGet 清单核对。
+        size=8_044_989,
+        sha256="45f4d63113e895ebde0c90f194099a4676b6ac653bd28d54314a9e022bbc1a99",
+        executable="adb.exe",
+        files=(
+            "adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll", "libwinpthread-1.dll",
+            "NOTICE.txt", "source.properties",
+        ),
+    ),
+    "darwin": _PlatformToolsPackage(
+        url=f"https://dl.google.com/android/repository/platform-tools_r{_PLATFORM_TOOLS_VERSION}-darwin.zip",
+        # 大小与 SHA-256 取自 Google 官方 platform-tools_r37.0.1-darwin.zip。
+        size=16_110_554,
+        sha256="ee39ad5967e95c2a07f04dbcbde96b1a0c916ba376096db5d2f498b7727a5d1d",
+        executable="adb",
+        files=("adb", "NOTICE.txt", "source.properties"),
+    ),
+}
+
+
+def supports_adb_download() -> bool:
+    return sys.platform in _PLATFORM_TOOLS_PACKAGES
 
 # 环境检查项的固定顺序。resolution 只对模拟器报告。
 CHECK_KEYS = ("adb", "server", "device", "android", "inject", "service", "display", "game", "resolution")
 
 PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
 
-_ADB_CONFIG_KEYS = ("adb_path", "adb_serial", "adb_device_type", "adb_service_jar", "adb_tap_ms")
+_ADB_CONFIG_KEYS = ("adb_path", "adb_serial", "adb_device_type", "adb_game_client", "adb_service_jar", "adb_tap_ms")
 
 
 @dataclass(frozen=True)
@@ -127,7 +156,7 @@ def backend_changes(backend, config=None):
 # ---------- 工具准备 ----------
 
 def download_adb(adb_path, *, cancelled) -> Path | None:
-    """从 Google 安装 Windows adb，完整校验后才将目录提供给自动查找。"""
+    """从 Google 安装 adb，完整校验后才将目录提供给自动查找。"""
     if cancelled():
         return None
     try:
@@ -135,19 +164,25 @@ def download_adb(adb_path, *, cancelled) -> Path | None:
     except AdbError as error:
         if error.code != "adb_not_found":
             raise
+    package_spec = _PLATFORM_TOOLS_PACKAGES.get(sys.platform)
+    if package_spec is None:
+        raise AdbError("adb_not_found", tr("未找到 adb"))
     root = managed_adb_directory()
     try:
         root.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".download-", dir=root) as directory:
             staging = Path(directory)
             archive = staging / "platform-tools.zip"
-            if not _download_platform_tools(archive, cancelled) or cancelled():
+            if not _download_platform_tools(archive, package_spec, cancelled) or cancelled():
                 return None
             with ZipFile(archive) as package:
-                for name in _PLATFORM_TOOLS_FILES:
+                for name in package_spec.files:
                     package.extract(f"platform-tools/{name}", staging)
             unpacked = staging / "platform-tools"
-            Adb(unpacked / "adb.exe").run("version")
+            executable = unpacked / package_spec.executable
+            if sys.platform != "win32":
+                os.chmod(executable, 0o755)
+            Adb(executable).run("version")
             if cancelled():
                 return None
             if path := find_managed_adb():
@@ -157,7 +192,7 @@ def download_adb(adb_path, *, cancelled) -> Path | None:
             installed = root / f"platform-tools-{_PLATFORM_TOOLS_VERSION}-{suffix}"
             unpacked.rename(installed)
             log.info(f"已安装 adb {_PLATFORM_TOOLS_VERSION}：{installed}")
-            return installed / "adb.exe"
+            return (installed / package_spec.executable).resolve()
     except requests.RequestException as error:
         log.warning(f"下载 adb 失败（{type(error).__name__}）")
         raise AdbError("adb_download_failed", tr("下载 adb 失败")) from error
@@ -171,13 +206,13 @@ def download_adb(adb_path, *, cancelled) -> Path | None:
         raise AdbError("adb_install_failed", tr("安装 adb 失败")) from error
 
 
-def _download_platform_tools(path: Path, cancelled) -> bool:
+def _download_platform_tools(path: Path, package_spec: _PlatformToolsPackage, cancelled) -> bool:
     # requests 的读取超时按单次读取计，另限制慢速下载的总耗时。
     deadline = monotonic() + 45
     digest = sha256()
     size = 0
     with requests.get(
-        _PLATFORM_TOOLS_URL, stream=True, timeout=(5, 10),
+        package_spec.url, stream=True, timeout=(5, 10),
         proxies=get_update_download_requests_proxies(), allow_redirects=False,
     ) as response:
         response.raise_for_status()
@@ -190,11 +225,11 @@ def _download_platform_tools(path: Path, cancelled) -> bool:
                 if monotonic() >= deadline:
                     raise requests.Timeout()
                 size += len(chunk)
-                if size > _PLATFORM_TOOLS_SIZE:
+                if size > package_spec.size:
                     break
                 digest.update(chunk)
                 file.write(chunk)
-    if size != _PLATFORM_TOOLS_SIZE or digest.hexdigest() != _PLATFORM_TOOLS_SHA256:
+    if size != package_spec.size or digest.hexdigest() != package_spec.sha256:
         raise AdbError("adb_download_failed", tr("下载文件校验失败"))
     return True
 
@@ -241,16 +276,30 @@ def connect_device(address, config=None):
 
 # ---------- 错误指引 ----------
 
+def configured_game_client(config=None):
+    """配置里的游戏客户端。值无效时按官服显示，运行时另有报错。"""
+    config = cfg if config is None else config
+    value = vars(config).get("adb_game_client") if isinstance(config, SimpleNamespace) else config.get_value("adb_game_client")
+    client = find_game_client(value or DEFAULT_GAME_CLIENT)
+    return client if client is not None and client.available else find_game_client(DEFAULT_GAME_CLIENT)
+
+
+def _install_guide(client):
+    return tr("在设备上安装{game}，并先手动登录一次账号。").format(game=tr(client.title))
+
+
 def error_guide(code, state=None):
     """错误码对应的下一步做法。未收录的错误码返回通用提示。"""
+    if code == "game_not_installed":
+        return _install_guide(configured_game_client())
     if code == "device_not_ready" and state == "unauthorized":
         return tr("手机上会弹出“允许 USB 调试吗？”，勾选“一律允许”后点“确定”。没有弹窗时重新插拔数据线，"
                   "或在开发者选项里点“撤销 USB 调试授权”后再连接。")
-    if code == "adb_not_found" and sys.platform == "win32":
+    if code == "adb_not_found" and supports_adb_download():
         return tr("在“Android 设备”中下载 adb，或在“高级设置”里选择已有的 adb。")
     guides = {
-        "adb_not_found": tr("安装 Android Platform-Tools 并把它加入 PATH，或在“高级设置”里指定 adb 的位置。"
-                            "装有 MuMu 等模拟器时会自动使用模拟器自带的 adb。"),
+        "adb_not_found": tr("安装 Android Platform-Tools 并把它加入 PATH，或在“高级设置”里指定 adb 的位置，"
+                            "也可以选模拟器自带的 adb。"),
         "adb_download_failed": tr("请检查网络连接是否正常"),
         "adb_install_failed": tr("请检查日志后重试"),
         "adb_server_restarted": tr("电脑上还有另一个版本的 adb（常见于模拟器和手机助手）在抢占服务端。"
@@ -267,7 +316,19 @@ def error_guide(code, state=None):
         "emulator_resolution": tr("在模拟器设置里把分辨率改成 1280×720（横屏、240 DPI），重启模拟器后重试。"),
         "emulator_input_unsupported": tr("这台模拟器的 Android 版本低于 14，不能直接使用模拟器画面。"
                                          "请在“高级设置”里把设备类型改回“自动判断”。"),
-        "game_not_installed": tr("在设备上安装国服《崩坏：星穹铁道》，并先手动登录一次账号。"),
+        "game_client": tr("请在“游戏客户端”里重新选择设备上安装的游戏。"),
+        "cloud_time_exhausted": tr("云·星穹铁道的可用时长不够了。等有新的免费时长后再运行；"
+                                   "有星云币时长又想用的话，在本页“云·星穹铁道”里打开“使用付费时长”。"),
+        "cloud_paid_time_disabled": tr("云·星穹铁道要求用星云币时长才能进入游戏。确定要用的话，"
+                                       "在本页“云·星穹铁道”里打开“使用付费时长”。"),
+        "cloud_time_unreadable": tr("在设备上打开云·星穹铁道，确认大厅能正常显示免费时长，然后重新运行。"),
+        "cloud_queue_timeout": tr("排队超过了“最大排队等待时间”。可以错开高峰再运行，或在本页“云·星穹铁道”里调大这个时间。"),
+        "cloud_queue_time_config": tr("在本页“云·星穹铁道”里重新设置“最大排队等待时间”。"),
+        "cloud_app_start_timeout": tr("在设备上打开云·星穹铁道，看看是否需要登录、网络是否正常、有没有弹窗挡住，然后重新运行。"),
+        "cloud_app_input_unconfirmed": tr("云·星穹铁道的页面一直没有响应点按。在设备上打开它，关掉弹窗后重新运行。"),
+        "cloud_mobile_data_disabled": tr("让设备连上 Wi-Fi 后重新运行。确定要用流量的话，在本页“云·星穹铁道”里打开“允许使用移动数据”。"),
+        "cloud_floating_ball": tr("运行过程中触发了云·星穹铁道的悬浮球，弹出的菜单遮挡了游戏界面。"
+                                  "请先在设备上手动打开云·星穹铁道，将悬浮球移动到不遮挡任何按钮位置的区域后再重新运行。"),
         "jar_not_found": tr("缺少设备端服务文件。请重新解压完整的程序包；"
                             "从源码运行时先在 Android 目录执行 gradlew :device-service:assemble。"),
         "service_busy": tr("设备正被另一个任务占用，或上一次运行还在收尾。"
@@ -276,7 +337,14 @@ def error_guide(code, state=None):
         "service_version": tr("设备端服务和本程序的版本不一致，请把程序更新到最新版本后重试。"),
         "protocol_mismatch": tr("设备端服务和本程序的版本不一致，请把程序更新到最新版本后重试。"),
         "inject_denied": tr("系统拒绝了触摸注入。小米、红米手机请在开发者选项里打开“USB 调试（安全设置）”，"
+                            "OPPO、一加、真我手机请打开“禁止权限监控”（新版 ColorOS 可能叫“禁用系统优化”），"
                             "其他品牌请打开名称相近的开关，然后重新插拔数据线。"),
+        "touch_unresponsive": tr("多次点按标题界面仍无响应。请先确认游戏里没有弹窗挡住画面；若画面正常却点不动，"
+                                 "请在开发者选项里打开对应品牌的模拟点击/权限开关（如 OPPO、一加、真我的“禁止权限监控”或“禁用系统优化”，"
+                                 "小米、红米的“USB 调试（安全设置）”），再重新连接重试。"),
+        "display_scale_abnormal": tr("检测到游戏已进入标题画面，但画面存在缩放或模糊导致无法识别按钮。"
+                                     "请先彻底退出游戏后台，关闭系统省电模式、护眼模式、智能分辨率，以及手机自带游戏助手/游戏空间的"
+                                     "分辨率调节、超分、低功耗画质选项（或将游戏移出游戏空间），再重新运行任务。"),
         "manual_action_required": tr("在手机屏幕或模拟器窗口里完成登录，然后重新运行任务。"
                                      "登录界面这时留在手机屏幕上是正常现象。"),
         "disconnected": tr("设备连接断开了。检查数据线，或确认模拟器还在运行，重新连接后再运行任务。"),
@@ -354,6 +422,13 @@ def run_environment_checks(report, config=None, controller_factory=None):
     """
     config = adb_config(config)
     pending = [key for key in CHECK_KEYS if key != "resolution"]
+    try:
+        client = get_adb_game_client(config)
+    except AdbError as error:
+        # 客户端配置无效时只标出这一项，其余按官服继续检查连接。
+        client = None
+        config = adb_config(config, adb_game_client=DEFAULT_GAME_CLIENT)
+        game_error = error
 
     def done(key, status, detail, guide=""):
         if key in pending:
@@ -407,10 +482,15 @@ def run_environment_checks(report, config=None, controller_factory=None):
         version=environment.android_version, sdk=environment.sdk))
     injection = _check_injection(environment)
     done(injection.key, injection.status, injection.detail, injection.guide)
-    if environment.game_installed:
-        done("game", PASS, tr("已安装国服《崩坏：星穹铁道》"))
+    if client is None:
+        done("game", FAIL, str(game_error), error_guide(game_error.code))
+    elif environment.game_installed:
+        done("game", PASS, tr("已安装{game}").format(game=tr(client.title)))
     else:
-        done("game", FAIL, tr("设备上没有安装国服《崩坏：星穹铁道》"), error_guide("game_not_installed"))
+        others = [other for name in environment.other_clients if (other := find_game_client(name))]
+        guide = (tr("设备上装的是{game}，可以在上方“游戏客户端”里改选。").format(
+            game="、".join(tr(other.label) for other in others)) if others else _install_guide(client))
+        done("game", FAIL, tr("设备上没有安装{game}").format(game=tr(client.title)), guide)
     if environment.device_type == "emulator":
         report(_check_resolution(environment, config))
 
@@ -421,6 +501,10 @@ def run_environment_checks(report, config=None, controller_factory=None):
             version = controller.get_runtime_status().service_version
         except AdbError as error:
             done("service", FAIL, str(error), error_guide(error.code))
+            return skip_rest()
+        if client is not None and client.cloud and "multiple_main_activities" not in controller.service_features():
+            done("service", FAIL, tr("启动云·星穹铁道 App 需要新版设备端服务，请更新 adb_service_jar"),
+                 error_guide("service_version"))
             return skip_rest()
         done("service", PASS, tr("设备端服务已启动，版本 {version}").format(version=version))
         try:

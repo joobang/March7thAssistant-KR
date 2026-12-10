@@ -59,7 +59,7 @@ def _close_item_reward(*, notify=None):
     if notify:
         notify_reward(auto, notify, crop=daily.REWARD_REPORT_CROP)
     with optional_reward("获得物品弹窗收尾"):
-        if auto.click_element(daily.REWARD_CLOSE_CROP, "crop"):
+        if screen.close_item_reward():
             return True
         log.warning("已确认到账，获得物品弹窗仍未关闭")
     return False
@@ -383,6 +383,8 @@ def routine(*, on_summary=None, full_run=False, on_step=None, only=None):
     """on_step(name, state, summary) 转发 run_steps 的步骤事件，summary 是该步的一行摘要。"""
     from tasks.touch import power
     from tasks.power.policy import SupportDemand
+    from tasks.daily.redemption import Redemption
+    from tasks.daily.buildtarget import BuildTarget
 
     summaries = []
     step_summaries = {}
@@ -403,6 +405,8 @@ def routine(*, on_summary=None, full_run=False, on_step=None, only=None):
         demand.pending = daily.support_demand(full_run=full_run).pending
 
     actions = {
+        "redemption": Redemption.get,
+        "build_target": BuildTarget.init_build_targets,
         "support": query_support,
         "echo": lambda: power.run_weekly_echo(borrow_for_daily=demand),
         "power": lambda: power.run(borrow_for_daily=demand, on_summary=collector("清体力")),

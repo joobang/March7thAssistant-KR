@@ -7,9 +7,11 @@ import time
 from PIL import ImageDraw
 
 from utils import paths
-from module.game.adb_ready import _load_template, _match, wait_for_game
+from module.automation import auto
+from module.game.adb_ready import wait_for_game
 from module.game.adb_transport import AdbError, resolve_adb_path
 from module.localization import tr
+from module.screen import screen
 from utils.pause import pause_ctl
 
 
@@ -31,19 +33,6 @@ def _measure_frames(controller, seconds=3):
     return frames, updates, time.monotonic() - started
 
 
-def _confirm_menu(controller, screen_name, point):
-    if screen_name == "main" and not controller.get_input_handler().mouse_click(*point):
-        raise AdbError("menu_input", tr("未能点开 Android 手机菜单，请检查游戏是否处于主界面"))
-    template = _load_template("menu")
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        pause_ctl.checkpoint()
-        if (frame := controller.capture_frame()) and _match(frame[0], "menu", template):
-            return frame[0]
-        time.sleep(0.15)
-    raise AdbError("menu_timeout", tr("ADB 自检未能在输入后的画面中确认手机菜单"))
-
-
 def run(controller):
     """执行 ADB 自检，保存已遮盖 UID 的截图并释放本次会话。"""
     adb_path = resolve_adb_path(controller.cfg.adb_path)
@@ -53,7 +42,8 @@ def run(controller):
         environment = controller.connect(adb_path=adb_path)
         device = environment.device
         print(tr("ADB 设备：{serial} · {model} · Android {version}（API {sdk}）").format(
-            serial=device.serial, model=device.model or device.serial, version=environment.android_version,
+            serial="***", model=device.model if device.model and device.model != device.serial else "***",
+            version=environment.android_version,
             sdk=environment.sdk,
         ), flush=True)
         status = controller.get_runtime_status()
@@ -68,7 +58,7 @@ def run(controller):
         started = time.monotonic()
         controller.start_game_process()
         print(tr("已在 display {display} 启动游戏，等待进入主界面").format(display=display_id), flush=True)
-        name, point = wait_for_game(controller, timeout=controller.cfg.start_game_timeout * 60)
+        wait_for_game(controller, timeout=controller.cfg.start_game_timeout * 60)
         print(tr("游戏界面就绪，用时 {seconds:.1f} 秒").format(seconds=time.monotonic() - started), flush=True)
 
         frames, updates, elapsed = _measure_frames(controller)
@@ -85,8 +75,10 @@ def run(controller):
         else:
             print(tr("本次启动未发生回迁"), flush=True)
 
-        # 测速前的 HUD 坐标仍对应固定菜单按钮，点击后必须重新识别菜单。
-        image = _confirm_menu(controller, name, point)
+        screen.change_to("menu")
+        if not screen.check_screen("menu"):
+            raise AdbError("menu_timeout", tr("ADB 自检未能在输入后的画面中确认手机菜单"))
+        image = auto.screenshot.copy()
         draw = ImageDraw.Draw(image)
         for region in _UID_REGIONS:
             draw.rectangle(region, fill="black")

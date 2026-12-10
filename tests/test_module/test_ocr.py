@@ -175,6 +175,54 @@ class TestOCRReplaceStrings:
         names = [name for group in instances.values() for name in group if name != "无"]
         rows = [{"txt": name} for name in names]
         assert [row["txt"] for row in ocr.replace_strings(rows)] == names
+        assert [row["txt"] for row in ocr.replace_strings(rows)] == names
+
+    @pytest.mark.parametrize("location,suffix", [
+        ("纷争荒墟", "悬锋城"),
+        ("白日梦", "酒店-梦境"),
+        ("世界尽头", "酒馆"),
+        ("辉痕圣林", "神悟树庭"),
+        ("葬忆彼岸", "时光归墟"),
+    ])
+    @pytest.mark.parametrize("opening,closing", [
+        ("", ""), ("「", ""), ("", "」"), ("「", "」"),
+        ("『", "』"), ("“", "”"), ('"', '"'), ("'", "'"),
+        ("「", "，"), ("", "："), ("“", ","),
+    ])
+    def test_partial_name_affixes_are_consumed_once(self, location, suffix, opening, closing):
+        ocr = self._create_ocr_with_mock_logger()
+        config = Path(__file__).resolve().parents[2] / "assets/config/ocr_replacements.json"
+        ocr.replacements = json.loads(config.read_text(encoding="utf-8"))
+        rows = [{"txt": f"{opening}{location}{closing}{suffix}"}]
+        expected = f"「{location}」{suffix}"
+        assert ocr.replace_strings(rows)[0]["txt"] == expected
+        assert ocr.replace_strings(rows)[0]["txt"] == expected
+
+    @pytest.mark.parametrize("text,expected", [
+        ("雷涌之径", "雳涌之径"), ("涌之径", "雳涌之径"),
+        ("翼风之形", "巽风之形"), ("风之形", "巽风之形"),
+        ("煜目之形", "烬日之形"), ("目之形", "烬日之形"),
+        ("苏乐达热砂海选会场", "苏乐达™热砂海选会场"),
+        ("苏乐达TM热砂海选会场", "苏乐达™热砂海选会场"),
+        ("「白日梦酒店—梦境", "「白日梦」酒店-梦境"),
+        ("「纷争荒墟」悬锋", "「纷争荒墟」悬锋城"),
+        ("刻律德菈1 刻律德1", "刻律德菈1 刻律德菈1"),
+    ])
+    def test_short_stems_and_existing_affixes_are_idempotent(self, text, expected):
+        ocr = self._create_ocr_with_mock_logger()
+        config = Path(__file__).resolve().parents[2] / "assets/config/ocr_replacements.json"
+        ocr.replacements = json.loads(config.read_text(encoding="utf-8"))
+        rows = [{"txt": text}]
+        assert ocr.replace_strings(rows)[0]["txt"] == expected
+        assert ocr.replace_strings(rows)[0]["txt"] == expected
+
+    def test_every_configured_replacement_reaches_a_fixed_point(self):
+        ocr = self._create_ocr_with_mock_logger()
+        config = Path(__file__).resolve().parents[2] / "assets/config/ocr_replacements.json"
+        ocr.replacements = json.loads(config.read_text(encoding="utf-8"))
+        rows = [{"txt": text} for group in ocr.replacements.values() for text in group]
+        first = [row["txt"] for row in ocr.replace_strings(rows)]
+        assert [row["txt"] for row in ocr.replace_strings(rows)] == first
 
     def test_calyx_name_corrections_restore_missing_quotes_once(self):
         ocr = self._create_ocr_with_mock_logger()
@@ -464,6 +512,31 @@ class TestRunSlowDegradeStateMachine:
         ocr._slow_threshold = 999999  # 恢复正常速度
         ocr.run(ocr.img)
         assert ocr._slow_count == 0
+
+    def test_non_dml_slow_call_logs_warning_without_dml_degrade(self, monkeypatch):
+        import sys
+        from unittest.mock import MagicMock
+
+        ocr_mod = sys.modules["module.ocr.ocr"]
+        ocr = self._create_running_ocr({"ocr_gpu_acceleration": "cpu"})
+        ocr._use_dml = False
+        ocr._resolved_mode = OCR_MODE_ONNX_CPU
+        ocr._slow_threshold = 5.0
+        ocr._disable_gpu_acceleration = MagicMock()
+
+        ticks = iter([100.0, 108.5])
+        monkeypatch.setattr(ocr_mod.time, "monotonic", lambda: next(ticks))
+
+        ocr.run(ocr.img)
+
+        ocr._disable_gpu_acceleration.assert_not_called()
+        assert ocr._slow_count == 0
+        assert ocr._dml_fallback is False
+        ocr.logger.warning.assert_called_once()
+        message = ocr.logger.warning.call_args.args[0]
+        assert "8.50s" in message
+        assert OCR_MODE_ONNX_CPU in message
+        assert "32x32" in message
 
 
 class TestWarmupDmlFallback:

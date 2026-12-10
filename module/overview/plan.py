@@ -4,6 +4,7 @@ from datetime import date
 import sys
 
 from utils.date import Date
+from module.connection_values import build_target_supported, configured_backend
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ STEP_NAMES = {
     "power": "清体力",
     "resin": "合成自塑尘脂",
     "ember": "余烬兑换",
-    "currencywars": "货币战争",
+    "weekly_currencywars": "货币战争积分奖励",
     "weekly_divergent": "差分宇宙积分奖励",
     "fight": "锄大地",
     "divergent_count": "差分宇宙固定次数",
@@ -37,6 +38,7 @@ STEP_NAMES = {
     "lc3": "三星光锥叠加",
     "reward": "日常领奖",
     "daily": "每日实训",
+    "wrap_up": "收尾领奖",
 }
 
 STEPS = {
@@ -50,7 +52,7 @@ STEPS = {
     "power": Step("UiIcon.BATTERY_CHARGE", "power_enable", ("power_enable",)),
     "resin": Step("UiIcon.BOX", "asset_self_molding_resin_enable", ("asset_manager_enable", "asset_self_molding_resin_enable"), "asset_self_molding_resin_timestamp", "month"),
     "ember": Step("UiIcon.COIN", "asset_manager_enable", ("asset_manager_enable",)),
-    "currencywars": Step("UiIcon.COIN_STACK", "currencywars_enable", ("currencywars_enable",), "currencywars_timestamp", "week"),
+    "weekly_currencywars": Step("UiIcon.COIN_STACK", "currencywars_enable", ("currencywars_enable",), "currencywars_timestamp", "week"),
     "weekly_divergent": Step("UiIcon.PLANET", "weekly_divergent_enable", ("weekly_divergent_enable",), "weekly_divergent_timestamp", "week"),
     "fight": Step("UiIcon.MAP", "fight_enable", ("fight_enable",), "fight_timestamp", "day"),
     "divergent_count": Step("UiIcon.PLANET", "universe_enable", ("universe_enable",), "universe_timestamp", "frequency"),
@@ -61,9 +63,17 @@ STEPS = {
     "lc3": Step("UiIcon.STACK", "asset_lc3_star_superimpose_enable", ("asset_manager_enable", "asset_lc3_star_superimpose_enable")),
     "reward": Step("UiIcon.GIFT", "reward_enable"),
     "daily": Step("UiIcon.CLIPBOARD_TASK", "daily_enable"),
+    "wrap_up": Step("UiIcon.GIFT", "reward_enable", ("reward_enable",)),
 }
 PREPARATION = ("redemption", "relic_cleanup", "build_target", "support", "activity", "echo", "power")
-TOUCH = ("support", "echo", "power", "reward", "daily")
+TOUCH = ("redemption", "build_target", "support", "echo", "power", "reward", "daily")
+# 完整运行里可以调整先后的单位，按账号保存在 full_run_order。日常准备整组移动：查询支援与活动、历战余响、清体力
+# 共用同一份支援需求，遗器清理和培养目标也要在开打前做完。universe 按 universe_category 换成差分宇宙固定次数。
+ORDER_KEY = "full_run_order"
+ORDER_UNITS = ("prepare", "resin", "ember", "weekly_currencywars", "weekly_divergent", "fight", "universe",
+               "forgottenhall", "purefiction", "apocalyptic", "lc3", "reward", "daily")
+# 余烬兑换和已停用的三星光锥叠加不会补上实训卡片或无名勋礼任务。
+NO_CLAIMS = ("ember", "lc3")
 EMBER_ITEMS = (
     ("星轨专票", "asset_ember_special_pass", 5),
     ("星轨通票", "asset_ember_regular_pass", 5),
@@ -71,14 +81,58 @@ EMBER_ITEMS = (
 )
 
 
+def order_units(value):
+    """整理保存的顺序：认不出的项丢掉，缺的项按默认位置补回，每日实训不早于日常准备。"""
+    units = []
+    for key in value if isinstance(value, (list, tuple)) else ():
+        if not isinstance(key, str):
+            continue
+        key = "universe" if key == "divergent_count" else key
+        if key in ORDER_UNITS and key not in units:
+            units.append(key)
+    for index, key in enumerate(ORDER_UNITS):
+        if key not in units:
+            # 以后新增的项排在默认顺序里它前一项的后面。
+            previous = next((k for k in reversed(ORDER_UNITS[:index]) if k in units), None)
+            units.insert(units.index(previous) + 1 if previous else 0, key)
+    if units.index("daily") < units.index("prepare"):
+        units.remove("daily")
+        units.insert(units.index("prepare") + 1, "daily")
+    return tuple(units)
+
+
+def unit_order(cfg):
+    get = getattr(cfg, "get_value", None)
+    return order_units(get(ORDER_KEY, ()) if callable(get) else getattr(cfg, ORDER_KEY, ()))
+
+
+def wrap_up_parts(units):
+    """每日实训、日常领奖后面还有任务时，它们可能补上实训卡片和无名勋礼任务，需要最后再领一次。
+    默认顺序里这两项排在最后，不追加收尾领奖。"""
+    def followed(unit, ignored):
+        return any(key not in ignored for key in units[units.index(unit) + 1:])
+
+    return tuple(part for part, needed in (("daily", followed("daily", NO_CLAIMS)),
+                                           ("srpass", followed("reward", (*NO_CLAIMS, "daily")))) if needed)
+
+
+def wrap_up_claims(cfg):
+    """收尾领奖实际要领的部分：顺序上需要，并且打开了对应的领取项。"""
+    enabled = {"daily": training_collect(cfg), "srpass": cfg.reward_enable and cfg.reward_srpass_enable}
+    return tuple(part for part in wrap_up_parts(unit_order(cfg)) if enabled[part])
+
+
 def main_order(cfg):
     universe = "divergent_count" if getattr(cfg, "universe_category", None) == "divergent" else "universe"
-    return ("prepare", "resin", "ember", "currencywars", "weekly_divergent", "fight", universe,
-            "forgottenhall", "purefiction", "apocalyptic", "lc3", "reward", "daily")
+    units = unit_order(cfg)
+    order = tuple(universe if key == "universe" else key for key in units)
+    return (*order, "wrap_up") if wrap_up_parts(units) else order
 
 
 def plan_order(cfg, touch=False):
-    return TOUCH if touch else PREPARATION + main_order(cfg)[1:]
+    if touch:
+        return TOUCH if build_target_supported(cfg, touch=True) else tuple(key for key in TOUCH if key != "build_target")
+    return tuple(step for key in main_order(cfg) for step in (PREPARATION if key == "prepare" else (key,)))
 
 
 def planned_steps(cfg, task, *, touch, backend):
@@ -102,10 +156,23 @@ def cycle_for(step, cfg):
     return step.cycle
 
 
+def rechecks_each_run(key):
+    return not STEPS[key].timestamp and key not in ("daily", "relic_cleanup", "ember")
+
+
 def entry_state(key, cfg, *, touch=False, full_run=True, now=None):
     """是否将该函数加入 run_steps。内层自行跳过的操作仍进入原有日志和恢复流程。"""
     step = STEPS[key]
+    if key == "redemption" and touch and configured_backend(cfg) != "adb":
+        return "unsupported"
+    if key == "build_target" and not build_target_supported(cfg, touch=touch):
+        return "unsupported"
     if not all(getattr(cfg, switch) for switch in step.switches):
+        return "disabled"
+    if key == "wrap_up" and not wrap_up_claims(cfg):
+        return "disabled"
+    if key == "build_target" and touch and not cfg.power_enable:
+        # 触屏只有历战余响和清体力用到培养目标，两者都随清体力关闭。
         return "disabled"
     if key == "support" and not cfg.power_enable:
         if touch or not (cfg.activity_enable and (cfg.activity_gardenofplenty_enable
@@ -181,6 +248,9 @@ def desktop_extra_supported(backend, is_headless):
 
 def detail_state(key, cfg, *, now=None, backend="local", headless=lambda: False):
     """已进入步骤后，游戏操作前已有的跳过条件。实时画面才能决定的内容留待运行确认。"""
+    if key == "lc3":
+        # Synthesis.lc3star_superimpose 已停用，即使旧配置仍然开启也只会跳过。
+        return "suspended"
     if key == "support" and not support_query_enabled(cfg, full_run=True, now=now):
         return "done_day" if cfg.daily_enable and not training_due(cfg, full_run=True, now=now) else "disabled"
     if key == "divergent_count":
@@ -204,6 +274,10 @@ def detail_state(key, cfg, *, now=None, backend="local", headless=lambda: False)
         if training_collect(cfg):
             return "claim_only"
         return "done_day" if cfg.daily_enable else "disabled"
+    if (key == "wrap_up" and wrap_up_claims(cfg) == ("daily",)
+            and not due("day", cfg.last_run_timestamp, cfg.refresh_hour, now)):
+        # 实训今天已满、又只剩实训要领时，不用再进实训页。
+        return "done_day"
     if (key == "activity" and not activity_enabled(cfg)) or (key == "reward" and not rewards_enabled(cfg)):
         return "disabled"
     if key in ("fight", "universe") and not desktop_extra_supported(lambda: backend, headless):
@@ -212,21 +286,29 @@ def detail_state(key, cfg, *, now=None, backend="local", headless=lambda: False)
 
 
 def select_steps(order, cfg, actions, *, full_run=True, touch=False, only=None):
-    from utils.runs import observe_step
+    from utils.runs import note_run_error, observe_step
 
     steps = []
     # 单项重试仅附带该项本来需要的准备工作，不启动同组的其他任务。
     prerequisites = set()
-    if only in ("echo", "power", "activity") and only in order:
-        if entry_state(only, cfg, full_run=full_run, touch=touch) != "pending":
+    if only is not None and only in order:
+        state = entry_state(only, cfg, full_run=full_run, touch=touch)
+        if state != "pending":
+            from module.logger import log
+            from .cards import STATUS_TEXT
+
+            message = f"未执行「{STEP_NAMES[only]}」：{STATUS_TEXT[state]}"
+            note_run_error(message)
+            log.error(message)
             return []
-        prerequisites.add("support")
-        if not touch:
-            prerequisites.add("build_target")
+        if only in ("echo", "power", "activity"):
+            prerequisites.add("support")
+            if build_target_supported(cfg, touch=touch):
+                prerequisites.add("build_target")
     for key in order:
         if only and key != only and key not in prerequisites and not (key == "prepare" and only in PREPARATION):
             continue
-        if entry_state(key, cfg, full_run=full_run, touch=touch) == "pending":
+        if key == only or entry_state(key, cfg, full_run=full_run, touch=touch) == "pending":
             action = actions[key]
             if key != "prepare":
                 def skipped(key=key):

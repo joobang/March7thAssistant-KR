@@ -2,7 +2,7 @@
 from PySide6.QtGui import QColor, QFont
 from qfluentwidgets import getFont, isDarkTheme
 
-from app.overview.style import accent, tone, with_alpha
+from app.overview.style import accent, notice_colors, tone, with_alpha
 from app.pages.common import is_evernight
 
 READING_WIDTH = 680
@@ -65,7 +65,7 @@ def blend(base, top, amount):
 
 def code_color(kind):
     if kind == "keyword" and is_evernight():
-        return QColor("#ec8087")
+        return link_color()
     return QColor(CODE_COLORS.get(kind, CODE_COLORS["plain"]))
 
 
@@ -74,8 +74,8 @@ def code_background():
     return QColor(background), QColor(border)
 
 
-def callout_colors(kind):
-    return tone(CALLOUT_TONES.get(kind, "info"), is_evernight())
+def callout_colors(kind, rect):
+    return notice_colors(CALLOUT_TONES.get(kind, "info"), is_evernight(), rect)
 
 
 def success():

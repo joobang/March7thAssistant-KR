@@ -9,17 +9,20 @@ from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout
 from qfluentwidgets import Action, CaptionLabel, DropDownPushButton, FluentIcon as FIF, IconWidget, InfoBarIcon, \
     PushButton, RoundMenu, SimpleCardWidget, StrongBodyLabel, BodyLabel, getFont, isDarkTheme, setFont
 
+from app.common.design_tokens import DARK, LIGHT
+from app.common.icon import NoticeIcon
 from module.localization import tr
+from module.overview.cards import STATUS_TEXT
 from module.overview.labels import result_label, trigger_label
 from module.overview.readings import POWER_CAP, SECONDS_PER_POWER, next_power_in, power_now
 
 from .style import CHECK_TONES, PLAN_TONES, RESULT_TONES, accent, brand, format_duration, format_when, resolve_icon, \
-    tone, with_alpha
-from .widgets import ElidedLabel, IconTile, LinkButton, MeterBar, Pill, RecoveryBadge
+    notice_colors, with_alpha
+from .widgets import ElidedLabel, IconTile, LinkButton, MeterBar, Pill, RecoveryBadge, TaskStatusPill
 
 SECONDARY = (QColor(96, 96, 96), QColor(206, 206, 206))
 CHEVRON = FIF.CHEVRON_RIGHT_MED.colored(QColor(138, 138, 138), QColor(160, 160, 160))
-FOLDED = ("disabled", "unsupported")
+FOLDED = ("disabled", "unsupported", "suspended")
 
 
 def secondary(label):
@@ -179,7 +182,7 @@ class PlanRow(QWidget):
         if item.link:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         kind = PLAN_TONES.get(item.status, "neutral")
-        muted = item.status in ("disabled", "unsupported")
+        muted = item.status in FOLDED
         self.tile = IconTile(self)
         self.tile.setIcon(resolve_icon(item.icon), "accent" if kind == "accent" else "neutral", evernight=evernight)
         self.nameLabel = StrongBodyLabel(item.name, self)
@@ -189,8 +192,8 @@ class PlanRow(QWidget):
             secondary(self.nameLabel)
         self.summaryLabel = secondary(ElidedLabel(self, size=13))
         self.summaryLabel.setFullText(item.summary)
-        self.pill = Pill(self, height=22)
-        self.pill.setPill(item.status_text, kind, evernight=evernight)
+        self.pill = TaskStatusPill(self)
+        self.pill.setStatus(item.status_text, kind, repeat=item.status == "done_repeat", evernight=evernight)
         self.chevron = IconWidget(CHEVRON, self)
         self.chevron.setFixedSize(10, 10)
         self.chevron.setVisible(bool(item.link))
@@ -237,6 +240,7 @@ class PlanRow(QWidget):
 
 class PlanCard(OverviewCard):
     """完整运行将执行：按实际顺序列出每一项。"""
+    orderRequested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -246,8 +250,12 @@ class PlanCard(OverviewCard):
         header.setSpacing(10)
         self.titleLabel = card_title(self)
         self.subtitleLabel = secondary(ElidedLabel(self, size=12))
+        self.orderLink = LinkButton("", self, size=13)
+        self.orderLink.clicked.connect(self.orderRequested)
+        self.orderLink.hide()
         header.addWidget(self.titleLabel)
         header.addWidget(self.subtitleLabel, 1)
+        header.addWidget(self.orderLink)
         self.rowsLayout = QVBoxLayout()
         self.rowsLayout.setSpacing(0)
         self.emptyLabel = secondary(CaptionLabel(self))
@@ -273,10 +281,12 @@ class PlanCard(OverviewCard):
 
     def retranslateUi(self):
         self.titleLabel.setText(tr("完整运行将执行"))
-        self.subtitleLabel.setFullText(tr("按当前设置，已完成和未开启的会自动跳过"))
+        self.orderLink.setText(tr("调整顺序"))
         self._rebuild()
 
-    def setItems(self, items, *, unavailable=False, evernight=False):
+    def setItems(self, items, *, unavailable=False, evernight=False, orderable=False):
+        self.orderLink.setEvernight(evernight)
+        self.orderLink.setVisible(orderable and not unavailable)
         self._items = tuple(items or ())
         self._unavailable = unavailable
         self._evernight = evernight
@@ -293,6 +303,8 @@ class PlanCard(OverviewCard):
             row.deleteLater()
         self.rows = []
         items = self._items
+        self.subtitleLabel.setFullText(tr("↻ 表示再次进行“完整运行”时，会重复执行") if any(item.status == "done_repeat" for item in items)
+                                       else tr("按当前设置预览下次完整运行"))
         folded = [item for item in items if item.status in FOLDED]
         shown = [item for item in items if self._showFolded or item.status not in FOLDED]
         metrics = QFontMetrics(getFont(14, QFont.Weight.DemiBold))
@@ -303,6 +315,13 @@ class PlanCard(OverviewCard):
             row.clicked.connect(self._emitLink)
             self.rowsLayout.addWidget(row)
             self.rows.append(row)
+        if self.rows:
+            # 尚无已完成任务时，也为当前语言的日、周、月完成状态预留列宽。
+            labels = [tr(STATUS_TEXT[key]) for key in ("done_day", "done_week", "done_month")]
+            labels.extend(item.status_text for item in shown)
+            pill_width = max(map(self.rows[0].pill.widthForText, labels))
+            for row in self.rows:
+                row.pill.setFixedWidth(pill_width)
         self.emptyLabel.setText(tr("暂时读不到完整运行清单") if self._unavailable else tr("完整运行没有要执行的项目"))
         self.emptyLabel.setVisible(not shown)
         self.foldLink.setEvernight(self._evernight)
@@ -338,10 +357,9 @@ class StepRow(QWidget):
 
     @staticmethod
     def _colors(kind, evernight):
-        from .style import LIGHT, DARK
         if kind == "accent":
-            return QColor(LIGHT.evernight_accent if evernight else LIGHT.deep_pink), \
-                QColor(DARK.evernight_accent if evernight else DARK.deep_pink)
+            return QColor(LIGHT.evernight_accent if evernight else LIGHT.accent_ink), \
+                QColor(DARK.evernight_accent if evernight else DARK.accent_ink)
         if kind in ("success", "error", "warning"):
             return QColor(getattr(LIGHT, kind)), QColor(getattr(DARK, kind))
         return QColor(138, 138, 138), QColor(160, 160, 160)
@@ -519,8 +537,7 @@ class CheckItem(QWidget):
         self._kind = CHECK_TONES.get(check.level, "info")
         self._evernight = evernight
         icon = {"error": InfoBarIcon.ERROR, "warning": InfoBarIcon.WARNING}.get(self._kind, InfoBarIcon.INFORMATION)
-        self.iconWidget = IconWidget(icon, self)
-        self.iconWidget.setFixedSize(16, 16)
+        self.iconWidget = NoticeIcon(icon, self, evernight=evernight)
         self.titleLabel = BodyLabel(check.title, self)
         setFont(self.titleLabel, 13, QFont.Weight.DemiBold)
         self.titleLabel.setWordWrap(True)
@@ -545,8 +562,9 @@ class CheckItem(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(tone(self._kind, self._evernight)[0])
-        painter.drawRoundedRect(QRectF(self.rect()), 6, 6)
+        rect = QRectF(self.rect())
+        painter.setBrush(notice_colors(self._kind, self._evernight, rect)[0])
+        painter.drawRoundedRect(rect, 6, 6)
 
 
 class ChecksCard(OverviewCard):

@@ -1,5 +1,6 @@
 package top.m7a
 
+import android.app.ActivityManager
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
@@ -23,17 +24,29 @@ import rikka.shizuku.Shizuku
 import java.io.File
 import java.io.OutputStream
 import java.time.LocalDate
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipInputStream
+import top.m7a.ui.errorInfo
+import top.m7a.ui.label
 
 enum class ServiceState { IDLE, RECOVERING, STARTING, CONNECTED, CLEANING }
 enum class GameState { OFF, STARTING, FLASHING, RETURNING, READY, MANUAL_LOGIN }
 enum class TaskPhase { IDLE, PREPARING, WAITING_FOR_GAME, RUNNING, STOPPING, CLEANING, SUCCEEDED, STOPPED, FAILED }
+/** 云·星穹铁道启动时所在的页面，Python 的 CloudAppStartup 按大厅、排队、进入游戏报来。 */
+enum class CloudStage { LOBBY, QUEUE, GAME }
 
 data class TaskState(
     val privilege: Privilege = Privilege.SHIZUKU,
     val permission: PermissionState = PermissionState.NOT_RUNNING,
+    val shizukuAndroid17Warning: Boolean = false,
+    /** Android 17 上装的是官方 13.6.0 及更早的 Shizuku，授权列表会显示为空，见 [officialShizukuOnAndroid17]。 */
+    val officialShizukuOnAndroid17: Boolean = false,
+    /** Android 17 上装的是任务开始后会停止服务的旧版 Shizuku，见 [shizukuStopsOnAndroid17]。与此刻是否已就绪无关。 */
+    val shizukuStopRisk: Boolean = false,
+    /** 上一轮是 Shizuku 服务中途停止导致的断开，错误卡据此说明怎么重新启动或换装。 */
+    val shizukuStopped: Boolean = false,
     val service: ServiceState = ServiceState.IDLE,
     val displayId: Int? = null,
     val gameDisplayId: Int? = null,
@@ -50,11 +63,59 @@ data class TaskState(
     /** Python 记下的上次完成每日实训和历战余响的时间（毫秒），没有记录时为空。 */
     val lastDailyDone: Long? = null,
     val lastEchoDone: Long? = null,
+    /** 手机上装了的游戏客户端，回到前台和开始前刷新。 */
+    val installedClients: Set<GameClient> = emptySet(),
+    /** 本轮云·星穹铁道的启动阶段和最新排队进度（Python 记录的原文），不是云游戏时为空。 */
+    val cloudStage: CloudStage? = null,
+    val cloudProgress: String? = null,
+    /** 进入「等待游戏就绪」阶段的 elapsedRealtime 毫秒时间戳，供首页 3 分钟慢启动轻提示计时。 */
+    val waitingForGameSince: Long? = null,
+    /** 启动阶段连续多次点按标题界面仍无响应，供首页提前显示排查提示。 */
+    val startupInputUnresponsive: Boolean = false,
+    /** 启动阶段检测到标题文字可见但 1:1 模板持续失配（画面缩放或模糊），供首页提前提醒。 */
+    val startupDisplayDegraded: Boolean = false,
+    /** 仅荣耀设备未确认关闭「智能分辨率」且本轮触发异常时为真，界面据此弹出强确认提示。 */
+    val honorSmartResolutionPrompt: Boolean = false,
+    /** 仅 OPPO / 一加 / 真我设备 Shizuku 模式未确认开启「禁止权限监控」且本轮触发异常时为真。 */
+    val oplusPermissionMonitoringPrompt: Boolean = false,
+    /** 检测到画面缩放/模糊导致无法识别标题按钮时为真，界面据此弹出排查指引。 */
+    val displayScalePrompt: Boolean = false,
+    /** 本轮或最近一轮启动画面退化诊断 JSON，用于展示已检出的只读诱因线索与随报告附带。 */
+    val displayScaleDetails: String? = null,
+    /** 本轮或最近一轮游戏退出归因摘要 JSON，用于按真实原因展示分级提示与随报告附带。 */
+    val gameExitDetails: String? = null,
 ) {
     val busy: Boolean
         get() = service == ServiceState.RECOVERING || phase in setOf(
             TaskPhase.PREPARING, TaskPhase.WAITING_FOR_GAME, TaskPhase.RUNNING, TaskPhase.STOPPING, TaskPhase.CLEANING
         )
+}
+
+internal fun shouldReportDeviceDiagnostic(disconnectReported: Boolean, closeFailed: Boolean, taskResult: String): Boolean =
+    disconnectReported || closeFailed || taskResult == "device_asleep"
+
+/** 使用统计里的失败原因：Shizuku 中途停止导致的断开单独记成 shizuku_stopped，和连接超时分开统计。 */
+internal fun usageReason(result: String, shizukuLost: Boolean): String =
+    if (result == "disconnected" && shizukuLost) "shizuku_stopped" else result
+
+/** 授权服务已经不在了：Binder 断开，不论管理器是否还装着。 */
+internal fun shizukuGone(permission: PermissionState?): Boolean =
+    permission == PermissionState.NOT_RUNNING || permission == PermissionState.NOT_INSTALLED
+
+/** 一次设备端诊断：写进日志的那一行，以及当时的授权状态，读不到时为空。 */
+private class DeviceDiagnosis(val line: String, val permission: PermissionState?)
+
+/** 更新配置时，若原先因客户端未安装失败且新选客户端已安装，清除过时的客户端错误状态。 */
+internal fun TaskState.withUpdatedConfig(config: TaskConfig): TaskState {
+    val resolvedMissingClient = phase == TaskPhase.FAILED &&
+        errorCode in setOf("game_not_installed", "game_client_other") &&
+        config.gameClient != this.config.gameClient &&
+        config.gameClient in installedClients
+    return if (resolvedMissingClient) {
+        copy(config = config, phase = TaskPhase.IDLE, errorCode = null)
+    } else {
+        copy(config = config)
+    }
 }
 
 internal class TaskCleanup(private val onUnconfirmed: (Throwable) -> Unit) {
@@ -92,6 +153,10 @@ class TaskController private constructor(private val context: Context) {
     private val diagnostics = RunDiagnostics(context.filesDir)
     private val tracebackFallback = context.getString(R.string.logs_traceback_summary)
     private val logLock = Any()
+    // 可见状态与日志共用锁，任务开始时也读取同一份状态。
+    private var appVisible = false
+    private var backgroundSince: Long? = null
+    private var lastReturnedForegroundAt: Long? = null
     // 偏好键与早期版本不同名，旧键留在文件里也不会被读到。
     private val stateData = MutableStateFlow(
         TaskState(
@@ -106,10 +171,18 @@ class TaskController private constructor(private val context: Context) {
         runCatching { logFile.readRunLog(LOG_LINES).map { it.forDisplay(tracebackFallback) } }.getOrDefault(emptyList())
     )
     private val previewData = MutableStateFlow<GamePreviewSource?>(null)
+    // Python 收尾时把遮挡过 UID 的出错画面写在这里，下一轮开始时和日志一起清空。
+    private val framesDir = File(context.filesDir, "run-frames")
+    private val recordFile = AtomicFile(File(context.filesDir, "last-run.json"))
+    private val recordData = MutableStateFlow(
+        runCatching { RunRecord.decode(recordFile.readFully().decodeToString()) }.getOrNull()
+    )
     private var active: TaskRun? = null
 
     val state: StateFlow<TaskState> = stateData.asStateFlow()
     val logs: StateFlow<List<LogEntry>> = logData.asStateFlow()
+    /** 最近一轮的概况，没有跑过任务时为空。 */
+    internal val lastRun: StateFlow<RunRecord?> = recordData.asStateFlow()
     internal val preview: StateFlow<GamePreviewSource?> = previewData.asStateFlow()
 
     /** 首次读取时从 project.zip 解析，和任务实际使用的数据是同一份。 */
@@ -135,7 +208,10 @@ class TaskController private constructor(private val context: Context) {
             refreshPermission()
             recover()
         }
-        Shizuku.addBinderDeadListener { refreshPermission() }
+        Shizuku.addBinderDeadListener {
+            active?.shizukuBinderDead()
+            refreshPermission()
+        }
         Shizuku.addRequestPermissionResultListener { code, _ ->
             if (code == DeviceAccess.PERMISSION_REQUEST) {
                 refreshPermission()
@@ -145,8 +221,51 @@ class TaskController private constructor(private val context: Context) {
     }
 
     fun refreshPermission() {
-        stateData.update { it.copy(permission = permissionFor(it.privilege)) }
+        stateData.update { checkedPermission(it) }
     }
+
+    internal fun appVisibilityChanged(visible: Boolean) {
+        val timeMs = System.currentTimeMillis()
+        val elapsed = SystemClock.elapsedRealtime()
+        synchronized(logLock) {
+            if (appVisible == visible) return
+            val backgroundMs = if (visible) backgroundSince?.let { (elapsed - it).coerceAtLeast(0) } else null
+            appVisible = visible
+            if (visible && backgroundSince != null) {
+                lastReturnedForegroundAt = elapsed
+            }
+            backgroundSince = if (visible) null else elapsed
+            // 空闲时只更新可见状态，避免把打开历史日志的动作写进上一轮报告。
+            if (active?.record == null || !state.value.busy) return
+            val event = if (visible) {
+                "应用返回前台" + (backgroundMs?.let { "，后台停留 ${it / 1000} 秒" } ?: "")
+            } else "应用进入后台"
+            val snapshot = state.value
+            val step = snapshot.steps.firstOrNull { it.status == StepStatus.RUNNING }?.let { "，当前步骤：${it.name}" } ?: ""
+            appendLog(logEntry(
+                timeMs, LogLevel.INFO, LogCategory.APP,
+                "$event，任务状态：${context.getString(snapshot.phase.label)}$step",
+            ))
+        }
+    }
+
+    private fun checkedPermission(state: TaskState, privilege: Privilege = state.privilege): TaskState {
+        val permission = permissionFor(privilege)
+        // 已就绪时也要读：旧版 Shizuku 在 Android 17 上是任务开始以后才停止的。
+        val manager = if (privilege == Privilege.SHIZUKU && Build.VERSION.SDK_INT >= 37) {
+            context.readShizukuManager(SHIZUKU_MANAGER_PACKAGE)
+        } else null
+        return state.copy(
+            privilege = privilege, permission = permission,
+            shizukuAndroid17Warning = needsAndroid17ShizukuWarning(Build.VERSION.SDK_INT, manager, permission),
+            officialShizukuOnAndroid17 = officialShizukuOnAndroid17(Build.VERSION.SDK_INT, manager),
+            shizukuStopRisk = shizukuStopsOnAndroid17(Build.VERSION.SDK_INT, manager),
+            installedClients = installedClients(),
+        )
+    }
+
+    private fun installedClients() =
+        GameClient.entries.filter { client -> client.packageName?.let(context::hasPackage) == true }.toSet()
 
     private fun permissionFor(privilege: Privilege) =
         if (privilege == Privilege.ROOT && rootProbeInFlight.get()) PermissionState.CHECKING else access.state(privilege)
@@ -156,7 +275,7 @@ class TaskController private constructor(private val context: Context) {
         val edit = prefs.edit().putBoolean("root", privilege == Privilege.ROOT)
         if (privilege == Privilege.ROOT && !prefs.contains(KEY_ROOT_VERIFIED)) edit.putBoolean(KEY_ROOT_VERIFIED, false)
         edit.apply()
-        stateData.update { it.copy(privilege = privilege, permission = permissionFor(privilege)) }
+        stateData.update { checkedPermission(it, privilege) }
         recover()
         return true
     }
@@ -198,7 +317,7 @@ class TaskController private constructor(private val context: Context) {
     fun updateConfig(config: TaskConfig): Boolean {
         if (state.value.busy || !config.isValid) return false
         prefs.edit().putString(KEY_CONFIG, config.encode()).apply()
-        stateData.update { it.copy(config = config) }
+        stateData.update { it.withUpdatedConfig(config) }
         return true
     }
 
@@ -212,13 +331,26 @@ class TaskController private constructor(private val context: Context) {
         }
         val steps = plannedSteps(snapshot.task, snapshot.config, LocalDate.now().dayOfWeek.value)
         if (steps.idle) return false
-        if (!context.hasPackage(DeviceAccess.GAME_PACKAGE)) return failToStart("game_not_installed")
+        val installed = installedClients()
+        stateData.update { it.copy(installedClients = installed) }
+        val client = snapshot.config.gameClient
+        if (client !in installed) {
+            // 装的是另一个客户端时，首页错误卡提供「改用」按钮。
+            return failToStart(if (installed.any { it != client }) "game_client_other" else "game_not_installed")
+        }
         if (context.getSystemService(KeyguardManager::class.java).isKeyguardLocked) {
             return failToStart("keyguard_locked")
         }
         active = TaskRun(snapshot)
         stateData.update {
-            it.copy(phase = TaskPhase.PREPARING, game = GameState.OFF, errorCode = null, summary = null, steps = steps)
+            it.copy(
+                phase = TaskPhase.PREPARING, game = GameState.OFF, errorCode = null, summary = null, steps = steps,
+                cloudStage = null, cloudProgress = null, waitingForGameSince = null,
+                startupInputUnresponsive = false, startupDisplayDegraded = false,
+                honorSmartResolutionPrompt = false, oplusPermissionMonitoringPrompt = false,
+                displayScalePrompt = false, displayScaleDetails = null, gameExitDetails = null,
+                shizukuStopped = false,
+            )
         }
         return try {
             context.startForegroundService(Intent(context, TaskRunnerService::class.java))
@@ -232,17 +364,100 @@ class TaskController private constructor(private val context: Context) {
     fun stop() {
         val run = active ?: return
         if (!run.cancelled.compareAndSet(false, true)) return
+        run.stoppedAt = SystemClock.elapsedRealtime()
         if (state.value.phase != TaskPhase.CLEANING) stateData.update { it.copy(phase = TaskPhase.STOPPING) }
         // Python 和 native OCR 无法安全地从别的线程终止。超时结束整个宿主，租约随宿主一起关闭。
         main.postDelayed(run.stopTimeout, 60_000)
     }
 
-    /** 在 I/O 线程调用，复制当前一轮的 UTF-8 日志。流由调用者关闭。 */
-    fun exportLog(output: OutputStream) {
-        synchronized(logLock) {
-            logFile.inputStream().use { it.copyTo(output) }
-            diagnostics.exportTo(output)
+    /** 关闭本次荣耀「智能分辨率」提示弹窗；仅用户明确确认已关闭时持久化，以后不再弹出。 */
+    fun dismissHonorSmartResolutionPrompt(confirmedClosed: Boolean) {
+        if (confirmedClosed && isHonorDevice()) {
+            prefs.edit().putBoolean(KEY_HONOR_SMART_RESOLUTION_CONFIRMED, true).apply()
         }
+        stateData.update { it.copy(honorSmartResolutionPrompt = false) }
+    }
+
+    private fun honorSmartResolutionConfirmedOrNull(): Boolean? =
+        if (isHonorDevice()) prefs.getBoolean(KEY_HONOR_SMART_RESOLUTION_CONFIRMED, false) else null
+
+    /** 关闭本次 OPPO / 一加 / 真我「禁止权限监控」提示弹窗；仅用户明确确认已开启时持久化，以后不再弹出。 */
+    fun dismissOplusPermissionMonitoringPrompt(confirmedEnabled: Boolean) {
+        if (confirmedEnabled && isOplusDevice()) {
+            prefs.edit().putBoolean(KEY_OPLUS_PERMISSION_MONITORING_CONFIRMED, true).apply()
+        }
+        stateData.update { it.copy(oplusPermissionMonitoringPrompt = false) }
+    }
+
+    private fun oplusPermissionMonitoringConfirmedOrNull(): Boolean? =
+        if (isOplusDevice()) prefs.getBoolean(KEY_OPLUS_PERMISSION_MONITORING_CONFIRMED, false) else null
+
+    /** 关闭本次「画面缩放或模糊」排查指引弹窗。 */
+    fun dismissDisplayScalePrompt() {
+        stateData.update { it.copy(displayScalePrompt = false) }
+    }
+
+    /** 在 I/O 线程调用，把最近一轮的日志、出错画面和手机信息打成反馈 zip。流由调用者关闭。 */
+    internal fun writeFeedback(output: OutputStream, includeFrames: Boolean) {
+        val snapshot = state.value
+        val environment = context.environmentSnapshot(
+            snapshot.privilege, snapshot.permission, snapshot.config.gameClient,
+            honorSmartResolutionConfirmed = honorSmartResolutionConfirmedOrNull(),
+            oplusPermissionMonitoringConfirmed = oplusPermissionMonitoringConfirmedOrNull(),
+            displayScaleDiagnosis = parseDisplayScaleMap(snapshot.displayScaleDetails),
+            gameExitDiagnosis = parseGameExitMap(snapshot.gameExitDetails),
+        )
+        synchronized(logLock) {
+            val sources = FeedbackSources(
+                recordData.value, logFile, diagnostics.files(), readFeedbackFrames(framesDir),
+                environment, snapshot.config.feedbackSettings(),
+            )
+            writeFeedbackZip(output, sources, includeFrames)
+        }
+    }
+
+    /** 在 I/O 线程调用，读最近一轮保存的出错画面。 */
+    internal fun feedbackFrames(): List<FeedbackFrame> = readFeedbackFrames(framesDir)
+
+    /** 在后台线程调用，把最近一轮打成待上传的报告写进 directory。内容和反馈文件是同一份。 */
+    internal fun prepareReport(directory: File, runId: String, includeFrames: Boolean, note: String): ReportPackage {
+        val snapshot = state.value
+        val environment = context.environmentSnapshot(
+            snapshot.privilege, snapshot.permission, snapshot.config.gameClient,
+            honorSmartResolutionConfirmed = honorSmartResolutionConfirmedOrNull(),
+            oplusPermissionMonitoringConfirmed = oplusPermissionMonitoringConfirmedOrNull(),
+            displayScaleDiagnosis = parseDisplayScaleMap(snapshot.displayScaleDetails),
+            gameExitDiagnosis = parseGameExitMap(snapshot.gameExitDetails),
+        )
+        synchronized(logLock) {
+            val record = recordData.value
+            val sources = FeedbackSources(
+                record, logFile, diagnostics.files(), readFeedbackFrames(framesDir),
+                environment, snapshot.config.feedbackSettings(),
+            )
+            // 没有正常结束的一轮记录里没有结果，错误码看界面上的（比如 interrupted）。
+            val code = record?.result?.takeUnless { it == "success" || it == "stopped" }
+                ?: snapshot.errorCode.takeIf { record?.result == null }
+            val input = ReportInput(
+                sources, includeFrames, note, code, record?.privilege ?: snapshot.privilege,
+                record?.client ?: snapshot.config.gameClient, BuildConfig.VERSION_NAME,
+            )
+            return writeReportPackage(directory, runId, input)
+        }
+    }
+
+    private fun saveRecord(record: RunRecord) {
+        runCatching {
+            val stream = recordFile.startWrite()
+            try {
+                stream.write(record.encode().encodeToByteArray())
+                recordFile.finishWrite(stream)
+            } catch (error: Exception) {
+                recordFile.failWrite(stream)
+                throw error
+            }
+        }.onFailure { Log.w("M7ATask", "Cannot save run record", it) }
+        recordData.value = record
     }
 
     internal fun begin(onFinished: () -> Unit): Boolean {
@@ -254,9 +469,44 @@ class TaskController private constructor(private val context: Context) {
             main.post {
                 main.removeCallbacks(run.stopTimeout)
                 active = null
+                val honorConfirmed = honorSmartResolutionConfirmedOrNull()
+                val oplusConfirmed = oplusPermissionMonitoringConfirmedOrNull()
+                val waitingDurationMs = run.waitingForGameStartedAt?.let { start ->
+                    ((run.stoppedAt ?: SystemClock.elapsedRealtime()) - start).coerceAtLeast(0L)
+                }
+                val promptHonor = honorConfirmed != null && shouldPromptHonorSmartResolution(
+                    honorDevice = true,
+                    alreadyConfirmed = honorConfirmed,
+                    result = result,
+                    waitingForGameDurationMs = waitingDurationMs,
+                    gameReadyReached = run.gameReadyReached,
+                    manualLoginSeen = run.manualLoginSeen,
+                    inCloudQueue = run.inCloudQueue,
+                )
+                val promptDisplayScale = shouldPromptDisplayScaleAbnormal(
+                    result = result,
+                    startupDisplayDegraded = run.startupDisplayDegraded,
+                    honorPromptShown = promptHonor,
+                    gameReadyReached = run.gameReadyReached,
+                    manualLoginSeen = run.manualLoginSeen,
+                    inCloudQueue = run.inCloudQueue,
+                )
+                val promptOplus = !promptDisplayScale && oplusConfirmed != null && shouldPromptOplusPermissionMonitoring(
+                    oplusDevice = true,
+                    privilege = run.privilege,
+                    alreadyConfirmed = oplusConfirmed,
+                    result = result,
+                    startupInputUnresponsive = run.startupInputUnresponsive,
+                    startupDisplayDegraded = run.startupDisplayDegraded,
+                    waitingForGameDurationMs = waitingDurationMs,
+                    gameReadyReached = run.gameReadyReached,
+                    manualLoginSeen = run.manualLoginSeen,
+                    inCloudQueue = run.inCloudQueue,
+                )
+                // 首次断连时授权服务已经不在，才算 Shizuku 中途停止；连接超时而 Shizuku 还在的不算。
+                val shizukuStopped = run.shizukuLost && result == "disconnected"
                 stateData.update {
-                    it.copy(
-                        permission = access.state(it.privilege),
+                    checkedPermission(it).copy(
                         service = ServiceState.IDLE,
                         displayId = null,
                         gameDisplayId = null,
@@ -270,7 +520,28 @@ class TaskController private constructor(private val context: Context) {
                         errorCode = result.takeUnless { it == "success" || it == "stopped" },
                         summary = run.summary.takeIf { result == "success" },
                         steps = it.steps.finished(result),
+                        waitingForGameSince = null,
+                        startupInputUnresponsive = false,
+                        startupDisplayDegraded = false,
+                        honorSmartResolutionPrompt = promptHonor,
+                        oplusPermissionMonitoringPrompt = promptOplus,
+                        displayScalePrompt = promptDisplayScale,
+                        displayScaleDetails = run.displayScaleDetails,
+                        gameExitDetails = run.gameExitDetails.takeIf { result == "game_exited" },
+                        shizukuStopped = shizukuStopped,
                     )
+                }
+                run.record?.let { started ->
+                    val finished = started.copy(
+                        finishedAt = System.currentTimeMillis(), result = result,
+                        summary = run.summary, steps = state.value.steps,
+                        // 记录会原样进反馈文件和上报的 meta，只留去标识后的一行。
+                        failure = run.failure?.let { scrubPrivateText(errorLine(it)).take(FAILURE_LIMIT) },
+                        disconnect = run.firstDisconnect?.let(::scrubPrivateText),
+                        cleanup = run.cleanupError,
+                        shizukuStopped = shizukuStopped,
+                    )
+                    worker.execute { saveRecord(finished) }
                 }
                 onFinished()
             }
@@ -282,8 +553,39 @@ class TaskController private constructor(private val context: Context) {
         val current = state.value
         usage.preflightError(current.task, current.privilege, code)
         // 没开始的一轮不显示上一轮的步骤结果。
-        stateData.update { it.copy(phase = TaskPhase.FAILED, errorCode = code, summary = null, steps = emptyList()) }
+        stateData.update {
+            it.copy(
+                phase = TaskPhase.FAILED, errorCode = code, summary = null, steps = emptyList(),
+                waitingForGameSince = null, startupInputUnresponsive = false, startupDisplayDegraded = false,
+                honorSmartResolutionPrompt = false, oplusPermissionMonitoringPrompt = false,
+                displayScalePrompt = false, displayScaleDetails = null, gameExitDetails = null,
+                shizukuStopped = false,
+            )
+        }
+        worker.execute { recordFailedStart(current, code) }
         return false
+    }
+
+    /** 开始前就出错也记成一轮，首页点「上报问题」报的是这次出错，而不是上一轮。 */
+    private fun recordFailedStart(snapshot: TaskState, code: String) {
+        val client = snapshot.config.gameClient
+        val now = System.currentTimeMillis()
+        val title = errorInfo(code, client = client)?.let { context.getString(it.title) } ?: code
+        val message = context.getString(R.string.log_task_not_started, title, code)
+        val record = RunRecord(
+            UUID.randomUUID().toString(), snapshot.task, snapshot.privilege, client, now, BuildConfig.VERSION_NAME,
+            context.environmentLine(snapshot.privilege, context.getString(client.label)), finishedAt = now, result = code,
+            failure = message,
+        )
+        synchronized(logLock) {
+            logFile.writeText("")
+            diagnostics.clear()
+            framesDir.deleteRecursively()
+            logData.value = emptyList()
+        }
+        saveRecord(record)
+        appLog(LogLevel.INFO, record.environment)
+        appLog(LogLevel.ERROR, message)
     }
 
     internal fun recover() {
@@ -323,13 +625,38 @@ class TaskController private constructor(private val context: Context) {
     }
 
     inner class TaskRun internal constructor(private val snapshot: TaskState) {
+        internal val privilege: Privilege get() = snapshot.privilege
         internal var started = false
         internal val cancelled = AtomicBoolean()
+        @Volatile internal var stoppedAt: Long? = null
+        @Volatile internal var waitingForGameStartedAt: Long? = null
+        @Volatile internal var startupInputUnresponsive = false
+        @Volatile internal var startupDisplayDegraded = false
+        @Volatile internal var displayScaleDetails: String? = null
+        @Volatile internal var gameExitDetails: String? = null
+        @Volatile internal var manualLoginSeen = false
+        @Volatile internal var gameReadyReached = false
+        @Volatile internal var inCloudQueue = false
+        /** 运行中 Shizuku 服务停止了：首次断连时授权服务已不在，或收尾开始前收到了 Binder 断开。 */
+        @Volatile internal var shizukuLost = false
+        /** 收尾开始前最后一条错误。上报摘要用它，收尾时的清理异常不会把它顶掉。 */
+        @Volatile internal var failure: String? = null
+            private set
+        /** 首次断连时的诊断：设备端进程状态和授权状态。 */
+        @Volatile internal var firstDisconnect: String? = null
+            private set
+        /** 收尾没能确认的原因，比如 Shizuku 已断开时的 DeadObjectException。 */
+        @Volatile internal var cleanupError: String? = null
+            private set
+        @Volatile private var cleaningStarted = false
+        @Volatile private var binderDeathLogged = false
         internal val stopTimeout = Runnable { if (active === this) Process.killProcess(Process.myPid()) }
         private var device: DeviceLease? = null
         private var deviceError: String? = null
+        private var disconnectReported = false
         private val cleanup = TaskCleanup { error ->
-            appLog(LogLevel.ERROR, context.getString(R.string.log_task_cleanup_unconfirmed, error))
+            cleanupError = error.toString()
+            appLog(LogLevel.ERROR, "$CLEANUP_UNCONFIRMED_LOG$error")
         }
         private var audioPending = marker.baseFile.exists()
         private var movingBack = false
@@ -337,6 +664,8 @@ class TaskController private constructor(private val context: Context) {
         private var usageStage = UsageStage.PREPARING
         private val timings = mutableMapOf<String, Long>()
         internal var summary: String? = null
+            private set
+        internal var record: RunRecord? = null
             private set
         private val token = newToken()
 
@@ -358,12 +687,35 @@ class TaskController private constructor(private val context: Context) {
             )
             var result = "runtime_error"
             try {
-                usageRun = usage.startTask(snapshot.task, snapshot.privilege, snapshot.config.panelOff)
+                usageRun = usage.startTask(snapshot.task, snapshot.privilege, snapshot.config.panelOff, snapshot.config.gameClient)
                 synchronized(logLock) {
                     logFile.writeText("")
                     diagnostics.clear()
+                    framesDir.deleteRecursively()
                     logData.value = emptyList()
                 }
+                val client = snapshot.config.gameClient
+                record = RunRecord(
+                    UUID.randomUUID().toString(), snapshot.task, snapshot.privilege, client, System.currentTimeMillis(),
+                    BuildConfig.VERSION_NAME, context.environmentLine(snapshot.privilege, context.getString(client.label)),
+                ).also {
+                    saveRecord(it)
+                    // 日志开头写一行手机和版本，只截日志页的反馈也带着它。
+                    appLog(LogLevel.INFO, it.environment)
+                }
+                synchronized(logLock) {
+                    appLog(LogLevel.INFO, "任务开始时应用在${if (appVisible) "前台" else "后台"}")
+                }
+                val power = runCatching { context.getSystemService(PowerManager::class.java) }.getOrNull()
+                val activities = runCatching { context.getSystemService(ActivityManager::class.java) }.getOrNull()
+                val ignoringBattery = runCatching { power?.isIgnoringBatteryOptimizations(context.packageName) }.getOrNull()
+                val backgroundRestricted = runCatching { activities?.isBackgroundRestricted }.getOrNull()
+                val powerSave = runCatching { power?.isPowerSaveMode }.getOrNull()
+                appLog(
+                    LogLevel.DEBUG,
+                    "启动电池与后台环境：ignore_battery_optimizations=$ignoringBattery, background_restricted=$backgroundRestricted, power_save_mode=$powerSave",
+                )
+                appLog(LogLevel.DEBUG, context.lastProcessExitDescription())
                 val markerStream = marker.startWrite()
                 try {
                     markerStream.write(snapshot.privilege.name.toByteArray())
@@ -375,7 +727,9 @@ class TaskController private constructor(private val context: Context) {
                 renewal.start()
                 result = if (isCancelled()) "stopped" else runPython()
             } catch (error: Exception) {
-                appLog(LogLevel.ERROR, "任务执行失败：${error.message}")
+                val message = "任务执行失败：${error.message}"
+                noteFailure(message)
+                appLog(LogLevel.ERROR, message)
                 result = if (isCancelled()) "stopped" else "runtime_error"
             } finally {
                 val taskResult = result
@@ -383,7 +737,17 @@ class TaskController private constructor(private val context: Context) {
                     result = cleanup.finish(taskResult) {
                         renewal.use {
                             cleaning()
-                            device?.close()
+                            var closeFailed = false
+                            try {
+                                device?.close()
+                            } catch (error: Exception) {
+                                closeFailed = true
+                                throw error
+                            } finally {
+                                if (shouldReportDeviceDiagnostic(disconnectReported, closeFailed, taskResult)) {
+                                    reportDeviceDiagnostic("收尾后的状态", LogLevel.DEBUG)
+                                }
+                            }
                         }
                     }
                 } finally {
@@ -396,12 +760,12 @@ class TaskController private constructor(private val context: Context) {
                     }
                     usage.finishTask(
                         usageRun, outcome, if (result == taskResult) usageStage else UsageStage.CLEANUP,
-                        result, steps.firstOrNull { it.status == StepStatus.FAILED }?.step, timings,
+                        usageReason(result, shizukuLost), steps.firstOrNull { it.status == StepStatus.FAILED }?.step, timings,
                     )
                     if (cleanup.confirmed && !audioPending) marker.delete()
                 }
                 val level = if (result == "success" || result == "stopped") LogLevel.INFO else LogLevel.ERROR
-                appLog(level, "本轮结束：$result")
+                appLog(level, "$RUN_END_LOG$result")
             }
             return result
         }
@@ -423,13 +787,20 @@ class TaskController private constructor(private val context: Context) {
             val result = module.callAttr(
                 "run", workspace.path, token, Build.VERSION.SDK_INT, Build.VERSION.RELEASE, Build.MODEL,
                 "x86_64" in Build.SUPPORTED_ABIS, snapshot.task.name, settings, config.panelOff, config.muteGame,
-                language, this
+                language, this, framesDir.path,
             ).toString()
             return if (result == "runtime_error") deviceError ?: result else result
         }
 
         // 以下方法由同一工作线程上的 Python 调用。
         fun isCancelled(): Boolean = cancelled.get()
+
+        /** 当前在后台，或刚在 10 秒内从后台返回前台时返回 true，用于识别解冻瞬间的后台冻结事件。 */
+        fun wasInBackgroundRecently(): Boolean = synchronized(logLock) {
+            if (!appVisible) return@synchronized true
+            val returned = lastReturnedForegroundAt ?: return@synchronized false
+            (SystemClock.elapsedRealtime() - returned) in 0L..10_000L
+        }
 
         private fun observeStage(stage: UsageStage) {
             usageStage = stage
@@ -444,7 +815,14 @@ class TaskController private constructor(private val context: Context) {
         }
 
         fun log(timeMs: Long, level: String, category: String, message: String, heading: Boolean) {
-            appendLog(logEntry(timeMs, LogLevel.valueOf(level), LogCategory.valueOf(category), message, heading))
+            val entry = logEntry(timeMs, LogLevel.valueOf(level), LogCategory.valueOf(category), message, heading)
+            if (entry.level == LogLevel.ERROR) noteFailure(message)
+            appendLog(entry)
+        }
+
+        /** 收尾开始前的错误才是这一轮出错的原因，之后的清理异常不算。 */
+        private fun noteFailure(message: String) {
+            if (!cleaningStarted) failure = message
         }
 
         fun reportSummary(text: String) {
@@ -456,7 +834,7 @@ class TaskController private constructor(private val context: Context) {
             stateData.update { it.copy(steps = it.steps.onStepEvent(name, state, detail)) }
         }
 
-        /** 体力计划的剩余次数和完成时间。不回写的话，已经打掉的次数下一轮会被恢复。 */
+        /** 体力计划的剩余次数、完成时间和已使用的兑换码。不回写的话，已经打掉的次数下一轮会被恢复。 */
         fun reportProgress(json: String) {
             val progress = parseProgress(json)
             if (progress == null) {
@@ -465,7 +843,7 @@ class TaskController private constructor(private val context: Context) {
             }
             stateData.update {
                 it.copy(
-                    config = progress.plan?.let { plan -> it.config.copy(powerPlan = plan) } ?: it.config,
+                    config = it.config.withProgress(progress),
                     lastDailyDone = progress.lastDailyDone,
                     lastEchoDone = progress.lastEchoDone,
                 )
@@ -495,11 +873,47 @@ class TaskController private constructor(private val context: Context) {
                 return opened.port
             } catch (error: DeviceFailure) {
                 deviceError = error.code
-                appLog(LogLevel.ERROR, "启动设备端服务：${error.message}")
+                val message = "启动设备端服务：${error.message}"
+                noteFailure(message)
+                appLog(LogLevel.ERROR, message)
                 error.suppressed.forEach(cleanup::unconfirmed)
                 throw error
             }
         }
+
+        fun deviceDisconnected(detail: String) {
+            if (disconnectReported) return
+            disconnectReported = true
+            appLog(LogLevel.DEBUG, "首次断连请求：$detail")
+            val diagnosis = reportDeviceDiagnostic("首次断连", LogLevel.WARNING)
+            firstDisconnect = diagnosis?.line
+            // 断开时授权服务已经不在，是 Shizuku 自己停了，不是小助手和设备端之间的连接超时。
+            if (snapshot.privilege == Privilege.SHIZUKU && shizukuGone(diagnosis?.permission)) shizukuLost = true
+        }
+
+        /** 主线程调用：Shizuku 的 Binder 断开了。收尾开始前收到才算任务中途停止，日志里记下这一刻。 */
+        internal fun shizukuBinderDead() {
+            if (snapshot.privilege != Privilege.SHIZUKU || cleaningStarted || binderDeathLogged) return
+            binderDeathLogged = true
+            shizukuLost = true
+            appLog(LogLevel.WARNING, "Shizuku 服务停止了（Binder 已断开）")
+        }
+
+        private fun reportDeviceDiagnostic(reason: String, level: LogLevel): DeviceDiagnosis? =
+            // 诊断失败不能覆盖原始断连或清理结果，尤其是 Shizuku Binder 已死亡时。
+            runCatching {
+                val diagnostic = device?.diagnostic(reason) ?: "设备服务 $reason，未取得进程租约"
+                val state = runCatching { access.state(snapshot.privilege) }
+                val permission = state.map { it.name }.getOrElse { "未知（${it.javaClass.simpleName}）" }
+                val line = "${diagnostic.substringBefore('\n')}，授权状态=$permission"
+                appLog(level, line)
+                diagnostic.substringAfter('\n', "").takeIf { it.isNotEmpty() }?.let {
+                    appLog(LogLevel.DEBUG, it)
+                }
+                DeviceDiagnosis(line, state.getOrNull())
+            }.onFailure {
+                appLog(LogLevel.DEBUG, "设备服务 $reason 诊断未完成：${it.javaClass.simpleName}: ${it.message}")
+            }.getOrNull()
 
         fun audioRecoveryPending(pending: Boolean) {
             audioPending = pending
@@ -511,10 +925,15 @@ class TaskController private constructor(private val context: Context) {
 
         fun displayReady(id: Int) {
             observeStage(UsageStage.GAME_START)
+            val cancelledNow = isCancelled()
+            val waitStart = if (!cancelledNow) {
+                waitingForGameStartedAt ?: SystemClock.elapsedRealtime().also { waitingForGameStartedAt = it }
+            } else waitingForGameStartedAt
             stateData.update {
                 it.copy(
                     service = ServiceState.CONNECTED, displayId = id, game = GameState.STARTING,
-                    phase = if (isCancelled()) it.phase else TaskPhase.WAITING_FOR_GAME
+                    phase = if (cancelledNow) it.phase else TaskPhase.WAITING_FOR_GAME,
+                    waitingForGameSince = if (cancelledNow) it.waitingForGameSince else waitStart,
                 )
             }
         }
@@ -523,6 +942,7 @@ class TaskController private constructor(private val context: Context) {
             when (event) {
                 "move_back_started" -> movingBack = true
                 "move_back_succeeded", "move_back_failed", "game_exited" -> movingBack = false
+                "manual_action_required" -> manualLoginSeen = true
             }
             val location = display.takeIf { it >= 0 }
             stateData.update {
@@ -552,13 +972,65 @@ class TaskController private constructor(private val context: Context) {
             },
         )
 
+        /** stage 是 lobby、queue 或 game。progress 是排队进度原文，只在排队时有，可能为空。 */
+        fun cloudState(stage: String, progress: String?) {
+            val value = CloudStage.entries.firstOrNull { it.name.equals(stage, ignoreCase = true) } ?: return
+            val wasQueued = inCloudQueue
+            inCloudQueue = value == CloudStage.QUEUE
+            val restarted = if (wasQueued && value == CloudStage.GAME) {
+                // 排完队才真正开始等待进入游戏，重置计时避免把排队时长算作启动卡死。
+                SystemClock.elapsedRealtime().also { waitingForGameStartedAt = it }
+            } else null
+            stateData.update {
+                it.copy(
+                    cloudStage = value,
+                    cloudProgress = if (value == CloudStage.QUEUE) progress ?: it.cloudProgress else null,
+                    waitingForGameSince = restarted ?: it.waitingForGameSince,
+                )
+            }
+        }
+
+        /** 启动期连续点按标题界面仍无响应时由 Python 通知，供首页提前显示排查提示。 */
+        fun startupInputUnresponsive() {
+            startupInputUnresponsive = true
+            stateData.update {
+                if (it.phase == TaskPhase.WAITING_FOR_GAME) it.copy(startupInputUnresponsive = true) else it
+            }
+        }
+
+        /** 启动期检测到标题文字可见但 1:1 模板持续失配（画面缩放或模糊）时由 Python 通知。 */
+        fun startupDisplayDegraded(detailsJson: String?) {
+            startupDisplayDegraded = true
+            val details = detailsJson?.takeIf { it.isNotBlank() }
+            if (details != null) displayScaleDetails = details
+            stateData.update {
+                if (it.phase == TaskPhase.WAITING_FOR_GAME) {
+                    it.copy(
+                        startupDisplayDegraded = true,
+                        displayScaleDetails = details ?: it.displayScaleDetails,
+                    )
+                } else it
+            }
+        }
+
+        /** 游戏退出或回迁熔断时由 Python 传入只读归因摘要，供首页展示针对性排查建议。 */
+        fun gameExitDetails(detailsJson: String?) {
+            val details = detailsJson?.takeIf { it.isNotBlank() } ?: return
+            gameExitDetails = details
+        }
+
         fun gameReady(elapsedMs: Long) {
+            gameReadyReached = true
+            inCloudQueue = false
             timings["game_ready_seconds"] = elapsedMs
             observeStage(UsageStage.TASK)
             stateData.update {
                 it.copy(
                     game = GameState.READY, gameDisplayId = it.displayId,
-                    phase = if (isCancelled()) it.phase else TaskPhase.RUNNING
+                    phase = if (isCancelled()) it.phase else TaskPhase.RUNNING,
+                    waitingForGameSince = null,
+                    startupInputUnresponsive = false,
+                    startupDisplayDegraded = false,
                 )
             }
         }
@@ -568,10 +1040,16 @@ class TaskController private constructor(private val context: Context) {
         }
 
         fun cleaning() {
+            cleaningStarted = true
             // 保留任务产生错误时的阶段，并为清理期间的进程中断记录实际阶段。
             if (state.value.service != ServiceState.CLEANING) usage.taskStage(usageRun, UsageStage.CLEANUP, timings)
             previewData.value = null
-            stateData.update { it.copy(service = ServiceState.CLEANING, phase = TaskPhase.CLEANING) }
+            stateData.update {
+                it.copy(
+                    service = ServiceState.CLEANING, phase = TaskPhase.CLEANING,
+                    waitingForGameSince = null, startupInputUnresponsive = false, startupDisplayDegraded = false,
+                )
+            }
         }
     }
 
@@ -628,7 +1106,10 @@ class TaskController private constructor(private val context: Context) {
         private const val KEY_ROOT_VERIFIED = "root-probe-verified"
         private const val KEY_DAILY_DONE = "last-daily-done"
         private const val KEY_ECHO_DONE = "last-echo-done"
+        private const val KEY_HONOR_SMART_RESOLUTION_CONFIRMED = "honor-smart-resolution-confirmed"
+        private const val KEY_OPLUS_PERMISSION_MONITORING_CONFIRMED = "oplus-permission-monitoring-confirmed"
         private const val LOG_LINES = 200
+        private const val FAILURE_LIMIT = 1000
         private const val INSTANCE_NAMES = "assets/config/instance_names.json"
         private const val CHARACTER_NAMES = "assets/config/character_names.json"
         @Volatile private var instance: TaskController? = null

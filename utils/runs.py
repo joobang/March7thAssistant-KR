@@ -200,6 +200,30 @@ def cleanup_old_runs(keep: int = KEEP_RUNS):
                 pass
 
 
+_screenshots_cleaned = False
+
+
+def cleanup_old_screenshots():
+    """每进程清理一次，只删除小助手生成且超过 30 天的诊断图。"""
+    global _screenshots_cleaned
+    if _screenshots_cleaned or paths.readonly_role():
+        return
+    _screenshots_cleaned = True
+    cutoff = time.time() - 30 * 24 * 60 * 60
+    try:
+        with os.scandir(paths.error_screenshots_dir()) as entries:
+            for entry in entries:
+                if not re.fullmatch(r"(?:error_.*|adb-check-.*|unknowable_.*)\.png", entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                        os.remove(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
 # ---------- 运行锁 ----------
 
 def _lock_path() -> str:
@@ -402,6 +426,7 @@ def exit_code_of(exc: SystemExit) -> int:
 
 
 _current_session = None
+_failure_screenshot_count = 0
 
 
 def publish_progress(**fields):
@@ -413,6 +438,44 @@ def publish_progress(**fields):
             _current_session.update_record(**fields)
         except Exception:
             logging.getLogger("March7thAssistant").warning("本次运行进度未能保存", exc_info=True)
+
+
+def failure_screenshot_marker():
+    """步骤开始前记下截图，避免重复取帧；成功重试撤回图片后标记也随之恢复。"""
+    if _current_session:
+        return _current_session, _current_session.record.get("screenshot")
+    return None, _failure_screenshot_count
+
+
+def register_failure_screenshot(path, *, error=None, kind="task"):
+    """截图保存成功后立即绑定所在运行和步骤，兼顾返回 False 而不抛异常的任务。"""
+    if not path:
+        return
+    global _failure_screenshot_count
+    _failure_screenshot_count += 1
+    if _current_session:
+        session = _current_session
+        frames = list(session.record.get("frames", ()))
+        step = session.record.get("current_step")
+        frame = next((frame for frame in frames if frame["file"] == path), None)
+        if frame is None:
+            frame = {"file": path, "step": step, "time": _now_iso(),
+                     "error": str(error if error is not None else session.last_error or "")[:300], "kind": kind}
+            frames.append(frame)
+        else:
+            # 恢复异常沿用任务刚保存的同一张图，补充原因，不重复占用名额。
+            step = frame["step"]
+            frames[frames.index(frame)] = dict(frame, kind=kind,
+                                               error=str(error if error is not None else frame["error"])[:300])
+        if len(frames) > 3:
+            frames = [frames[0], *frames[-2:]]
+        publish_progress(screenshot=path, screenshot_step=step, frames=frames)
+
+
+def note_run_error(error):
+    """显式保存运行失败原因，优先于收尾时从日志提取的错误。"""
+    if _current_session is not None:
+        _current_session.note(error=error)
 
 
 DETAIL_TEXT = {"instance": "{name} 第 {index} / {total} 次", "challenge": "第 {level} 层"}
@@ -439,16 +502,23 @@ def set_after_finish(run_id, action):
     _atomic_write_json(run_file(target, ".after-finish"), {"action": action})
 
 
+def session_after_finish(action, *, invoker=None):
+    """分身只允许退出本会话的游戏，主桌面的配置原值留在共享文件中。"""
+    if (os.environ.get("MARCH7TH_DESKTOP_TWIN") or invoker == INVOKER_DESKTOP_TWIN) and action != "Exit":
+        return "None"
+    return action
+
+
 def effective_after_finish(default, run_id=None):
     if run_id is None and _current_session:
         if _current_session.record.get("parent_run_id"):
             return "None"
         run_id = _current_session.run_id
-    if not is_valid_run_id(run_id):
-        return default
-    data = _read_json(run_file(run_id, ".after-finish")) or {}
-    action = data.get("action")
-    return action if action in AFTER_FINISH_CHOICES else default
+    if is_valid_run_id(run_id):
+        data = _read_json(run_file(run_id, ".after-finish")) or {}
+        if data.get("action") in AFTER_FINISH_CHOICES:
+            default = data["action"]
+    return session_after_finish(default)
 
 
 def observe_step(key, action, skipped=None):
@@ -458,6 +528,12 @@ def observe_step(key, action, skipped=None):
 
     def observed():
         started = time.monotonic()
+        previous_image = session.record.get("screenshot"), session.record.get("screenshot_step")
+        previous_frames = list(session.record.get("frames", ()))
+        screenshot_marker = failure_screenshot_marker()
+        previous_error = session.last_error
+        error = None
+        failure_image = None
         item = {"id": key, "status": "running"}
         items = list(session.record.get("steps", ()))
         items.append(item)
@@ -472,12 +548,26 @@ def observe_step(key, action, skipped=None):
                     logging.getLogger("March7thAssistant").debug("无法判断步骤跳过原因", exc_info=True)
             result = action()
             state = "failed" if result is False else "skipped" if skip else "success"
+            if state == "failed":
+                error = session.last_error if session.last_error != previous_error else f"{key}未完成"
             return result
-        except Exception:
+        except Exception as exc:
             state = "failed"
+            error = str(exc)
+            failure_image = getattr(exc, "screenshot", None)
+            if failure_image:
+                register_failure_screenshot(failure_image, error=error, kind="recovery")
             raise
         finally:
-            item.update(status=state, seconds=round(time.monotonic() - started, 2))
+            item.update(status=state, seconds=round(time.monotonic() - started, 2), ended_at=_now_iso())
+            if state == "failed" and not failure_image:
+                from utils.screenshot_util import save_error_screenshot
+                save_error_screenshot(logging.getLogger("March7thAssistant"), error=error,
+                                      kind="step", since=screenshot_marker)
+            elif state in ("success", "skipped"):
+                # 步骤内部重试成功后，不要把已恢复的画面归给后续失败。
+                session.record["screenshot"], session.record["screenshot_step"] = previous_image
+                session.record["frames"] = previous_frames
             publish_progress(current_step=None, steps=items)
 
     return observed
@@ -515,6 +605,7 @@ class RunSession:
         try:
             os.makedirs(runs_dir(), exist_ok=True)
             cleanup_old_runs()
+            cleanup_old_screenshots()
         except Exception:
             pass
         log_path = run_file(run_id, ".log")
@@ -551,6 +642,7 @@ class RunSession:
             "reason": None,
             "error": None,
             "screenshot": None,
+            "frames": [],
             "lock": None,
             "lock_error": None,
             "log_file": log_path,
@@ -665,6 +757,11 @@ class RunSession:
         error = self._pending.get("error")
         if error is None and status != STATUS_SUCCESS:
             error = self.last_error
+        screenshot = self._pending.get("screenshot")
+        if status == STATUS_FAILED and not screenshot:
+            screenshot = self.record.get("screenshot")
+        if not screenshot or screenshot != self.record.get("screenshot"):
+            self.record.pop("screenshot_step", None)
         self.record.update({
             "phase": "finish",
             "detail": None,
@@ -672,7 +769,7 @@ class RunSession:
             "status": status,
             "reason": self._pending.get("reason", reason),
             "error": error,
-            "screenshot": self._pending.get("screenshot"),
+            "screenshot": screenshot,
             "exit_code": exit_code,
             "ended_at": _now_iso(),
         })

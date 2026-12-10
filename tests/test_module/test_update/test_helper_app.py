@@ -129,3 +129,41 @@ class TestVersionCheckCancel:
         assert window._current_result.kind == "cancelled"
         helper_app.user32.MessageBoxW.assert_not_called()
         helper_app.user32.DestroyWindow.assert_called_once()
+
+
+class TestCleanupBackupLongPath:
+    def test_run_cleanup_backup_uses_long_path(self, tmp_path, monkeypatch):
+        from module.update import helper_app
+        from module.update.extractor import to_windows_long_path
+
+        backup = tmp_path / "March7th Updater.old.exe"
+        backup.write_bytes(b"backup")
+        removed = []
+        orig_remove = helper_app.os.remove
+
+        def spy_remove(path):
+            removed.append(path)
+            return orig_remove(path)
+
+        monkeypatch.setattr(helper_app.os, "remove", spy_remove)
+        opts = helper_app.parse_args(["--mode", "cleanup-backup", "--cleanup-backup-path", str(backup)])
+        assert helper_app.run_cleanup_backup(opts) == 0
+        assert removed == [to_windows_long_path(str(backup))]
+        assert removed[0].startswith("\\\\?\\")
+        assert not backup.exists()
+
+
+class TestBlockedErrorLogging:
+    def test_blocked_error_logs_locked_file_paths(self, helper_app, make_window, engine, monkeypatch):
+        info = UpdateInfo(source="GitHub", url="https://example.com/a.7z", file_name="a.7z", version="v9.9.9")
+        engine.run_full_update.side_effect = helper_app.UpdateBlockedError(
+            "目标文件被占用", [r"C:\Games\March7th Updater.exe"]
+        )
+        logged = []
+        monkeypatch.setattr(helper_app.log, "error", lambda msg: logged.append(msg))
+        window = make_window(Mock(return_value=info))
+
+        window._worker_main()
+
+        assert window._current_result.kind == "blocked"
+        assert any("March7th Updater.exe" in msg for msg in logged)

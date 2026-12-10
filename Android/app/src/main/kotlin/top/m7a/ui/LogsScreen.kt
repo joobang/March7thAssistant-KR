@@ -2,7 +2,6 @@ package top.m7a.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -35,6 +34,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,7 +50,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -59,26 +58,58 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import top.m7a.GameClient
 import top.m7a.LogCategory
 import top.m7a.LogEntry
 import top.m7a.LogLevel
+import top.m7a.Privilege
 import top.m7a.R
+import top.m7a.RunRecord
+import top.m7a.TaskPhase
 import top.m7a.TaskState
 
 private enum class LogsSection { LOG, HELP }
 
+/** 只有出错时才在日志页顶部显示版本和机型，方便截图反馈；重新开始任务、成功或主动停止后隐藏。 */
+internal fun shouldShowRunEnvironment(state: TaskState, lastRun: RunRecord?): Boolean {
+    if (lastRun == null || state.busy) return false
+    return when (state.phase) {
+        TaskPhase.FAILED -> true
+        TaskPhase.SUCCEEDED, TaskPhase.STOPPED -> false
+        TaskPhase.IDLE -> lastRun.result != "success" && lastRun.result != "stopped"
+        else -> false
+    }
+}
+
 @Composable
-internal fun LogsScreen(state: TaskState, logs: List<LogEntry>, actions: AppActions) {
+internal fun LogsScreen(
+    state: TaskState,
+    logs: List<LogEntry>,
+    lastRun: RunRecord?,
+    device: DeviceInfo,
+    navigator: Navigator,
+) {
     var section by rememberSaveable { mutableStateOf(LogsSection.LOG) }
     var helpTarget by remember { mutableStateOf<String?>(null) }
     Column(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 12.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.evernightBackground(), verticalAlignment = Alignment.CenterVertically) {
             ScreenTitle(tr(R.string.logs_title), Modifier.weight(1f))
-            OutlinedButton(actions.exportLog, Modifier.heightIn(min = 44.dp), enabled = logs.isNotEmpty()) {
-                Icon(M7Icons.Download, null, Modifier.size(18.dp))
+            OutlinedButton(
+                { navigator.open(SubPage.FEEDBACK) }, Modifier.heightIn(min = 44.dp),
+                enabled = logs.isNotEmpty() || lastRun != null,
+            ) {
+                Icon(M7Icons.Feedback, null, Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text(tr(R.string.export_log))
+                Text(tr(R.string.feedback_open))
             }
+        }
+        // 出错时在日志页顶部显示版本和机型，方便截图反馈；重新开始新任务后隐藏。
+        if (lastRun != null && shouldShowRunEnvironment(state, lastRun)) {
+            Text(
+                lastRun.environment, Modifier.padding(horizontal = 4.dp),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+            )
         }
         Spacer(Modifier.height(10.dp))
         Segmented(
@@ -94,7 +125,12 @@ internal fun LogsScreen(state: TaskState, logs: List<LogEntry>, actions: AppActi
                 helpTarget = state.errorCode
                 section = LogsSection.HELP
             }
-            LogsSection.HELP -> HelpList(state.errorCode, helpTarget)
+            LogsSection.HELP -> HelpList(
+                state.errorCode, helpTarget, state.shizukuAndroid17Warning, state.config.gameClient,
+                state.privilege, device, state.shizukuStopped, state.shizukuStopRisk,
+            ) {
+                navigator.open(SubPage.FEEDBACK)
+            }
         }
     }
 }
@@ -112,7 +148,8 @@ private fun LogList(state: TaskState, logs: List<LogEntry>, onHelp: () -> Unit) 
         val term = query.trim()
         entries.filter { (level == null || it.level == level) && it.message.contains(term, ignoreCase = true) }
     }
-    val error = errorInfo(state.errorCode).takeUnless { state.busy }
+    val error = errorInfo(state.errorCode, shizukuStopped = state.shizukuStopped, shizukuStopRisk = state.shizukuStopRisk)
+        .takeUnless { state.busy }
 
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (error != null) {
@@ -165,7 +202,7 @@ private fun LogList(state: TaskState, logs: List<LogEntry>, onHelp: () -> Unit) 
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
-                    Image(painterResource(R.drawable.chibi_ok), null, Modifier.width(150.dp))
+                    MascotImage(R.drawable.chibi_ok, themeArt(R.drawable.chibi_ok), null, Modifier.width(150.dp))
                     Spacer(Modifier.height(12.dp))
                     Text(
                         tr(if (logs.isEmpty()) R.string.logs_empty else R.string.logs_no_match),
@@ -314,8 +351,18 @@ private fun SearchField(value: String, onChange: (String) -> Unit, modifier: Mod
 }
 
 @Composable
-private fun HelpList(current: String?, target: String?) {
-    val currentTitle = errorInfo(current)?.title
+private fun HelpList(
+    current: String?,
+    target: String?,
+    shizukuAndroid17Warning: Boolean,
+    client: GameClient,
+    privilege: Privilege,
+    device: DeviceInfo,
+    shizukuStopped: Boolean,
+    shizukuStopRisk: Boolean,
+    onReport: () -> Unit,
+) {
+    val currentTitle = errorInfo(current, shizukuStopped = shizukuStopped, shizukuStopRisk = shizukuStopRisk)?.title
     val targetTitle = errorInfo(target)?.title
     // 共用同一条说明的错误码只列一次，也按说明匹配跳转目标。
     val codes = remember(current, target) {
@@ -337,7 +384,18 @@ private fun HelpList(current: String?, target: String?) {
             BodyText(tr(R.string.help_intro), Modifier.padding(horizontal = 4.dp))
         }
         items(codes, key = { it }) { code ->
-            val info = errorInfo(code) ?: return@items
+            val info = errorInfo(
+                code,
+                shizukuAndroid17Warning = shizukuAndroid17Warning,
+                client = client,
+                privilege = privilege,
+                honor = device.honor,
+                oplus = device.oplus,
+                miui = device.miui,
+                // 只有本次遇到的这一条按这一轮的情况细分，其余条目是通用说明。
+                shizukuStopped = shizukuStopped && code == current,
+                shizukuStopRisk = shizukuStopRisk,
+            ) ?: return@items
             val active = currentTitle == info.title
             var open by rememberSaveable { mutableStateOf(active || targetTitle == info.title) }
             PanelCard(onClick = { open = !open }, padding = PaddingValues(16.dp)) {
@@ -361,6 +419,19 @@ private fun HelpList(current: String?, target: String?) {
                             style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                }
+            }
+        }
+        // 照着做了还不行的，在列表最后一步进反馈页上报。
+        item {
+            PanelCard(padding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp)) {
+                Text(tr(R.string.help_more_title), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    tr(R.string.help_more_detail), Modifier.padding(top = 4.dp),
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onReport) { Text(tr(R.string.report_problem)) }
                 }
             }
         }

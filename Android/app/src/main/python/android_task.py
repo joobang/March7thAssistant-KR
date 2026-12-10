@@ -1,5 +1,6 @@
 """Chaquopy 入口。游戏任务、界面图、OCR 和 Android 控制器都来自仓库。"""
-from functools import lru_cache
+from datetime import datetime
+from functools import lru_cache, reduce
 from hashlib import file_digest
 import importlib
 import json
@@ -17,15 +18,17 @@ _MODELS = {
     "Cls": ("ch_ppocr_mobile_v2.0_cls_infer.onnx", "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c"),
 }
 
-# 与 main.py 的 touch_actions 保持一致，tests/test_tasks/test_android_entry.py 会对照。
+# 前三项与 main.py 的 touch_actions 一致，兑换码与 main.py 的 redemption 子任务一致。
+# tests/test_tasks/test_android_entry.py 会对照。
 TASK_TARGETS = {
     "ROUTINE": ("tasks.touch.rewards", "routine"),
     "DAILY": ("tasks.touch.rewards", "run_daily_training"),
     "POWER": ("tasks.touch.power", "run_standalone"),
+    "REDEEM": ("tasks.daily.redemption", "Redemption.start"),
 }
-# 单任务入口的步骤名，与 routine 里的步骤名相同。
-SINGLE_STEPS = {"DAILY": "每日实训", "POWER": "清体力"}
-PROGRESS_KEYS = ("power_plan", "last_run_timestamp", "echo_of_war_timestamp")
+# 单任务入口的步骤名，与 module.overview.plan 的步骤名相同。
+SINGLE_STEPS = {"DAILY": "每日实训", "POWER": "清体力", "REDEEM": "兑换码"}
+PROGRESS_KEYS = ("power_plan", "last_run_timestamp", "echo_of_war_timestamp", "already_used_codes")
 # 手机上固定的配置。game_optimization_enable 只用来放行自动战斗检测。
 FIXED_SETTINGS = {
     "control_backend": "adb",
@@ -33,17 +36,23 @@ FIXED_SETTINGS = {
     "notification_enable": False,
     "game_optimization_enable": True,
 }
+# 虚拟屏的画面尺寸。出错时只保存整屏画面，局部截图不留。
+FRAME_SIZE = (1280, 720)
+_MISSING = object()
 # Kotlin 的 TaskConfig.toSettings() 每轮都写全这些键，界面契约里有对照表。
 SETTING_KEYS = frozenset({
     "power_enable", "power_plan", "power_plan_keep", "power_plan_continue",
     "instance_type", "instance_names", "use_reserved_trailblaze_power", "use_fuel",
+    "build_target_enable", "build_target_scheme", "build_target_ornament_weekly_count",
+    "build_target_use_user_instance_when_only_erosion_and_ornament",
     "instance_team_enable", "instance_team_number", "instance_teams",
     "borrow_enable", "borrow_character_enable", "borrow_friends", "borrow_scroll_times",
     "echo_of_war_enable", "echo_of_war_start_day_of_week",
     "tp_before_instance", "relic_bag_cleanup_enable", "instance_names_challenge_count", "auto_battle_detect_enable",
     "reward_enable", "reward_dispatch_enable", "reward_mail_enable", "reward_assist_enable",
-    "reward_quest_enable", "reward_srpass_enable", "reward_message_enable",
-    "daily_enable", "daily_material_enable",
+    "reward_quest_enable", "reward_srpass_enable", "reward_redemption_code_enable", "reward_message_enable",
+    "redemption_code", "already_used_codes", "daily_enable", "daily_material_enable",
+    "adb_game_client", "cloud_game_use_paid_time", "cloud_game_max_queue_time", "cloud_game_use_mobile_data",
 })
 
 
@@ -79,17 +88,37 @@ def _ocr_parameters():
 
 
 class _TaskLog(logging.Handler):
-    """把任务日志转给 Kotlin，并记下当前步骤里最后一条错误，作为这一步失败的原因。"""
+    """把任务日志转给 Kotlin，并记下当前步骤里最后一条错误，作为这一步失败的原因。
+
+    日志先去掉 UID 再交给 Kotlin。出错时优先获取新整屏，失败才用缓存，只留在内存里，
+    收尾时遮挡 UID 后才写入文件，给「反馈」里的一键上报和打包用。
+    """
+
+    # 第一次出错时的画面和最近两次的。
+    MAX_FRAMES = 3
+    # 收尾时用 OCR 找画面里其他位置的账号标识，超时后剩下的画面只遮固定位置。
+    MASK_SECONDS = 10
 
     def __init__(self, bridge, visible_level=logging.INFO):
+        from utils.logger.colorcodefilter import ColorCodeFilter
+        from utils.privacy import scrub_text
+
         super().__init__(logging.DEBUG)
-        self.setFormatter(logging.Formatter())
+        self.setFormatter(ColorCodeFilter())
+        self.scrub = scrub_text
         self.bridge = bridge
         self.visible_level = visible_level
         self.step = None
         self.last_error = None
         self.diagnostics = []
         self.last_flush = time.monotonic()
+        self.screen = None
+        self.screen_time = 0
+        self.screen_seq = None
+        self.frames = []
+        self.skipped_sensitive_frames = 0
+        self.capture_error_screen = None
+        self._capturing_error = False
 
     def begin_step(self, name):
         self.step = name
@@ -97,7 +126,8 @@ class _TaskLog(logging.Handler):
 
     def emit(self, record):
         title = getattr(record, "section_title", None)
-        message = title if title is not None else self.format(record)
+        message = self.formatter.color_pattern.sub("", title) if title is not None else self.format(record)
+        message = self.scrub(message)
         time_ms = int(record.created * 1000)
         if record.levelno < logging.INFO:
             stamp = self.formatter.formatTime(record, "%H:%M:%S")
@@ -112,7 +142,10 @@ class _TaskLog(logging.Handler):
             level = "ERROR"
             # run_steps 补的「<步骤名>未完成」不含原因，保留它之前的那条。
             if title is None and message != f"{self.step}未完成":
+                self.keep_frame(time_ms, message)
                 self.last_error = message
+            elif title is None and self.last_error is None:
+                self.keep_frame(time_ms, message)
         elif record.levelno >= logging.WARNING:
             level = "WARNING"
         else:
@@ -126,21 +159,218 @@ class _TaskLog(logging.Handler):
             self.diagnostics.clear()
             self.last_flush = time.monotonic()
 
+    def remember_screen(self, image, *, seq=None):
+        """记下最近的整屏，报错时无法取得新画面便回退到它。"""
+        valid_seq = type(seq) is int and seq > 0
+        repeated = valid_seq and self.screen is not None and seq == self.screen_seq
+        self.screen = image
+        self.screen_seq = seq if valid_seq else None
+        if not repeated:
+            self.screen_time = int(time.time() * 1000)
+
+    def keep_frame(self, time_ms, message):
+        if self._capturing_error:
+            return
+        self._capturing_error = True
+        try:
+            cached = True
+            reason = None
+            if self.capture_error_screen is not None and not self.bridge.isCancelled():
+                try:
+                    result = self.capture_error_screen()
+                    if result and getattr(result[0], "size", None) == FRAME_SIZE:
+                        self.remember_screen(result[0])
+                        cached = False
+                    else:
+                        reason = "未取得可用的整屏画面"
+                except Exception as error:
+                    reason = self.scrub(_error_caption(str(error)))
+            screen = self.screen
+            if screen is None or any(frame[2] is screen for frame in self.frames):
+                return
+            frame_seq = self.screen_seq
+            frame = (time_ms, self.screen_time, screen, _error_caption(message), cached, frame_seq)
+            if len(self.frames) < self.MAX_FRAMES:
+                self.frames.append(frame)
+            else:
+                self.frames[1:] = [self.frames[2], frame]
+            if cached and reason is not None:
+                stamp = datetime.fromtimestamp(self.screen_time / 1000).strftime("%Y-%m-%d %H:%M:%S")
+                age = max(0, time_ms - self.screen_time) / 1000
+                sequence = f"，seq={frame_seq}" if frame_seq is not None else ""
+                self.bridge.log(time_ms, "WARNING", "TASK",
+                                f"报错时获取新整屏截图失败，使用 {stamp} 的缓存画面（距报错 {age:.1f} 秒{sequence}）：{reason}", False)
+        finally:
+            self._capturing_error = False
+
+    def save_frames(self, directory, ocr=None, cloud=False):
+        """遮挡 UID 后把出错画面写进 directory，frames.json 记下每张的时间和对应的错误。"""
+        from utils.privacy import is_sensitive_login_screen, mask_touch_frame
+
+        frames, self.frames = self.frames, []
+        self.skipped_sensitive_frames = 0
+        if not frames:
+            return []
+        folder = Path(directory)
+        deadline = time.monotonic() + self.MASK_SECONDS
+        index = []
+        for error_time, screen_time, screen, caption, cached, frame_seq in frames:
+            image = screen.convert("RGB")
+            lines = None
+            if ocr is not None and time.monotonic() < deadline:
+                try:
+                    lines = ocr.recognize_multi_lines(image) or []
+                except Exception:
+                    # OCR 自己会记下原因；这张只遮固定位置，App 里会提示用户点开检查。
+                    lines = None
+            login_caption = any(token in caption for token in ("手动登录", "manual_action_required", "登录或安全验证"))
+            if (lines is not None and is_sensitive_login_screen(lines)) or (lines is None and login_caption):
+                self.skipped_sensitive_frames += 1
+                continue
+            if not index:
+                folder.mkdir(parents=True, exist_ok=True)
+            mask_touch_frame(image, lines, cloud)
+            name = f"error-{len(index) + 1}.png"
+            partial = folder / f"{name}.part"
+            image.save(partial, "PNG")
+            os.replace(partial, folder / name)
+            index.append({"file": name, "error_time": error_time, "frame_time": screen_time,
+                          "message": caption, "ocr": lines is not None, "cached": cached})
+            if frame_seq is not None:
+                index[-1]["frame_seq"] = frame_seq
+        if index:
+            (folder / "frames.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
+        return index
+
+
+def _error_caption(message):
+    """一条错误日志的简短说明：异常栈取最后一行，其余取第一行。"""
+    lines = [line.strip() for line in message.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return (lines[-1] if lines[0].startswith("Traceback") else lines[0])[:160]
+
+
+def _extract_game_exit_summary(event):
+    """从看门狗退出或回迁熔断事件提取精简、脱敏的归因摘要，供 App 展示分级排查建议。"""
+    name = event.get("event")
+    summary = {}
+    if name == "move_back_failed" and event.get("final") and event.get("reason") == "game_exited_after_move_back":
+        summary["exit_context"] = "after_move_back"
+        if event.get("pulled_to_primary") is True:
+            summary["pulled_to_primary"] = True
+        return summary
+    if name != "game_exited":
+        return None
+    diagnostics = event.get("diagnostics")
+    assessment = diagnostics.get("assessment") if isinstance(diagnostics, dict) else None
+    if isinstance(assessment, dict):
+        for key in ("category", "basis", "caller_hint"):
+            value = assessment.get(key)
+            if isinstance(value, str) and value:
+                summary[key] = value
+        for key in ("reason", "status"):
+            value = assessment.get(key)
+            if type(value) is int:
+                summary[key] = value
+        exit_info = assessment.get("exit_info")
+        if isinstance(exit_info, dict):
+            if "reason" not in summary and type(exit_info.get("reason")) is int:
+                summary["reason"] = exit_info["reason"]
+            if "status" not in summary and type(exit_info.get("status")) is int:
+                summary["status"] = exit_info["status"]
+    observation = event.get("observation")
+    if isinstance(observation, dict):
+        context = observation.get("exit_context")
+        if isinstance(context, str) and context:
+            summary["exit_context"] = context
+        if observation.get("pulled_to_primary_without_sdk") is True:
+            summary["pulled_to_primary"] = True
+    return summary or None
+
+
+def _remember_screens(handler, controller):
+    """启动和任务每次取到整屏画面时交给 handler，返回撤掉这层包装的函数。"""
+    previous = vars(controller).get("capture_frame", _MISSING)
+    capture_frame = controller.capture_frame
+
+    def take_and_remember(*args, **kwargs):
+        result = capture_frame(*args, **kwargs)
+        if result and getattr(result[0], "size", None) == FRAME_SIZE:
+            handler.remember_screen(result[0], seq=getattr(controller, "frame_sequence", None))
+        return result
+
+    controller.capture_frame = take_and_remember
+
+    def restore():
+        if previous is _MISSING:
+            vars(controller).pop("capture_frame", None)
+        else:
+            controller.capture_frame = previous
+
+    return restore
+
+
+def _save_error_frames(handler, directory, ocr, cloud, log):
+    """收尾时把出错画面遮挡后存下。这一步失败不影响任务结果，只记一条警告。"""
+    try:
+        saved = handler.save_frames(directory, ocr, cloud)
+    except Exception as error:
+        log.warning(f"出错时的游戏画面未能保存：{error}")
+        return
+    if saved:
+        log.info(f"已保存出错时的游戏画面 {len(saved)} 张，UID 已遮挡。需要反馈时，点「反馈」一键上报")
+        unchecked = sum(not item["ocr"] for item in saved)
+        if unchecked:
+            log.info(f"其中 {unchecked} 张没能用文字识别复查，只遮了固定位置，发出去之前请点开看一眼")
+    elif handler.last_error and handler.screen is None:
+        log.warning("本轮未取得可用的整屏游戏画面，无法保存出错截图")
+    if getattr(handler, "skipped_sensitive_frames", 0):
+        log.info(f"为保护账号隐私，已跳过保存 {handler.skipped_sensitive_frames} 张登录或验证页面截图")
+
+
+def _report_device_disconnect(bridge, error):
+    from module.logger import log
+
+    try:
+        bridge.deviceDisconnected(str(error))
+    except Exception as diagnostic_error:
+        log.warning(f"设备服务断连诊断未能取得：{diagnostic_error}")
+
 
 class _AppSession:
-    _AUDIO_TIMEOUT = 7
+    # 覆盖设备端善后进程首次冷启动就绪（3s）+ 静音执行（5s）与余量，避免服务端未返回前客户端先拆连接。
+    _AUDIO_TIMEOUT = 10
+    # 设备端偶尔卡顿几秒才回包（实测有约 8.5 秒才写回取帧响应的），过了请求时限再多等这么久，
+    # 不要 4 秒一到就拆连接、中断整轮任务。收尾时不再多等。
+    _LATE_REPLY_GRACE = 8.0
 
     def __init__(self, client, bridge):
         self.client = client
+        client.late_reply_grace = self._LATE_REPLY_GRACE
         self.bridge = bridge
         self._muted_package = None
+        self._disconnect_reported = False
+        # 收尾时即使已经按了停止，也要能关闭云·星穹铁道。
+        self.cleaning = False
 
     def request(self, command, **params):
+        from module.game.adb_transport import AdbError
         from utils.pause import RunStopRequested
 
-        if self.bridge.isCancelled() and params.get("action") != "up":
+        if self.bridge.isCancelled() and not self.cleaning and params.get("action") != "up":
             raise RunStopRequested()
-        return self.client.request(command, **params)
+        try:
+            return self.client.request(command, **params)
+        except AdbError as error:
+            if error.code == "disconnected":
+                self.report_disconnection(error)
+            raise
+
+    def report_disconnection(self, error):
+        if not self._disconnect_reported:
+            self._disconnect_reported = True
+            _report_device_disconnect(self.bridge, error)
 
     def set_game_mute(self, package, on):
         if on:
@@ -153,14 +383,46 @@ class _AppSession:
 
     def record_event(self, event):
         name = event["event"]
+        if name == "cloud_state":
+            # 云·星穹铁道的大厅、排队和进入游戏，进度原文 Python 日志里已经记过。
+            self.bridge.cloudState(str(event.get("state") or ""), event.get("progress"))
+            return
+        if name == "startup_input_unresponsive":
+            # 启动期连续点按标题无响应，提示文字已由任务日志记录，这里只通知 App 提前展示排查提示。
+            self.bridge.startupInputUnresponsive()
+            return
+        if name == "startup_display_degraded":
+            # 启动期检测到标题文字可见但画面存在缩放或模糊，提示文字已由任务日志记录，这里通知 App 提前展示排查提示。
+            details = event.get("details")
+            payload = json.dumps(details, ensure_ascii=False) if isinstance(details, dict) and details else None
+            self.bridge.startupDisplayDegraded(payload)
+            return
         if name in {"game_exited", "recovery_failed"} or (name == "move_back_failed" and event.get("final")):
             level = "ERROR"
         elif name in {"watchdog_error", "manual_action_required", "move_back_failed",
-                      "move_back_frame_timeout", "frames_stalled", "relaunch_failed"}:
+                      "move_back_frame_timeout", "frames_stalled", "relaunch_failed"} or (
+            name == "device_wake" and (event.get("tripped") or event.get("error") or event.get("panel_reapplied") is False)
+        ):
             level = "WARNING"
         else:
             level = "INFO"
-        self.bridge.log(int(time.time() * 1000), level, "DEVICE", f"ADB 看门狗 {name}：{event}", False)
+        diagnostics = event.get("diagnostics")
+        visible_event = {key: value for key, value in event.items() if key != "diagnostics"}
+        self.bridge.log(int(time.time() * 1000), level, "DEVICE", f"ADB 看门狗 {name}：{visible_event}", False)
+        if name == "device_wake" and event.get("panel_reapplied") is False and event.get("panel_off", False) is False:
+            self.bridge.panelChanged(False)
+            self.bridge.log(int(time.time() * 1000), "WARNING", "DEVICE",
+                            "唤醒后未能重新关闭实体面板，已切换为保持亮屏状态", False)
+        if isinstance(diagnostics, dict):
+            # 独立写入诊断日志，原始系统记录及两次复核都随「上报问题」上传，不挤占可见日志。
+            for section, evidence in diagnostics.items():
+                self.bridge.log(int(time.time() * 1000), "DEBUG", "DEVICE",
+                                f"游戏退出诊断 {section}：{evidence}", False)
+        exit_summary = _extract_game_exit_summary(event)
+        if exit_summary:
+            notify_exit = getattr(self.bridge, "gameExitDetails", None)
+            if callable(notify_exit):
+                notify_exit(json.dumps(exit_summary, ensure_ascii=False))
         if name == "watchdog_started":
             display = (event.get("task") or {}).get("display_id")
         elif name == "task_display_changed":
@@ -175,6 +437,7 @@ class _AppSession:
 
     def close(self):
         from module.game.adb_transport import AdbError
+        from module.logger import log
 
         try:
             if self._muted_package is not None and not self.client.closed:
@@ -190,7 +453,9 @@ class _AppSession:
             self.client.close()
 
 
-def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_off, mute_game, language, bridge):
+def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_off, mute_game, language, bridge,
+        frames_dir=None):
+    """frames_dir 不为空时，收尾时把遮挡过 UID 的出错画面存到这里。"""
     os.chdir(workdir)
     if workdir not in sys.path:
         sys.path.insert(0, workdir)
@@ -211,8 +476,10 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
     log.logger.setLevel(min(effective_level, logging.DEBUG))
     for logger in loggers:
         logger.addHandler(handler)
-    controller = session = ocr = None
-    configured = False
+    controller = session = ocr = restore_capture = None
+    configured = ocr_ready = game_ready = keep_awake_enabled = False
+    # 认不出客户端时按云·星穹铁道多遮一块。
+    cloud = True
 
     def report_progress():
         try:
@@ -224,7 +491,9 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
         if bridge.isCancelled():
             raise RunStopRequested()
         module_name, entry = TASK_TARGETS[task]
-        cfg.set_values(build_settings(settings))
+        values = build_settings(settings)
+        cfg.set_values(values)
+        cloud = values.get("adb_game_client") == "cloud"
 
         # 每批结算先写入配置，再交回 App，缩短任务进程被杀时的进度丢失窗口。
         set_value = cfg.set_value
@@ -241,16 +510,20 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
         load_language(language)
 
         from module.game import get_game_controller
-        from module.game.adb_ready import wait_for_game
+        from module.game.adb_ready import ProcessFreezeTracker, wait_for_game
         from module.game.adb_transport import (
-            GAME_PACKAGE, AdbDevice, AdbEnvironment, AdbError, ServiceClient, check_service_hello)
+            AdbDevice, AdbEnvironment, AdbError, ServiceClient, check_service_hello, get_adb_game_client)
         from module.ocr import ocr
-        target = getattr(importlib.import_module(module_name), entry)
-
+        target = reduce(getattr, entry.split("."), importlib.import_module(module_name))
+        # App 进程会连续执行多轮，培养目标读到的副本缓存在类上。每轮和电脑版一样重新读取。
+        build_target = sys.modules.get("tasks.daily.buildtarget")
+        if build_target is not None:
+            build_target.BuildTarget.reset()
         # 等 Python 模块可用再请 Kotlin 启动设备端服务，避免冷导入耗尽握手期限。
         bridge.ocrStarting()
         started = time.monotonic()
         ocr.instance_ocr(force_onnx=True, runtime_params=_ocr_parameters())
+        ocr_ready = True
         elapsed = time.monotonic() - started
         bridge.ocrReady(round(elapsed * 1000))
         log.info(f"OCR 运行时就绪，用时 {elapsed:.2f} 秒")
@@ -266,40 +539,77 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
         environment = AdbEnvironment(None, AdbDevice("android", "device", model), sdk, version,
                                      "physical", (0, 0), True, is_emulator)
         controller = get_game_controller("adb")
+        restore_capture = _remember_screens(handler, controller)
+        if frames_dir:
+            handler.capture_error_screen = controller.capture_error_frame
         controller.attach_virtual_session(environment, session, on_event=session.record_event)
         display_id = controller.prepare_display()
         bridge.displayReady(display_id)
         log.info(f"已创建 1280×720 虚拟屏，display {display_id}")
         if "keep_awake" in session.client.hello.get("features", ()):
             try:
-                session.request("keep_awake", on=True)
+                keep_awake_result, _ = session.request("keep_awake", on=True)
+                keep_awake_enabled = True
+                if isinstance(keep_awake_result, dict) and keep_awake_result.get("keep_awake"):
+                    log.debug(f"已开启设备端防息屏保活：{keep_awake_result['keep_awake']}")
             except AdbError as error:
+                if error.code in {"disconnected", "invalid_response"}:
+                    raise
                 log.warning(f"未能保持系统唤醒：{error}")
         else:
             log.warning("设备端服务不支持保持系统唤醒")
-        # 关闭时也发一次，让设备端修复旧版本留下的静音记录。静音失败不影响任务。
+        # 关闭时也发一次，让设备端修复旧版本留下的静音记录。静音失败不影响任务，但传输已断连时立即中止。
         try:
-            result = session.set_game_mute(GAME_PACKAGE, mute_game)
+            result = session.set_game_mute(get_adb_game_client(cfg).package, mute_game)
             if mute_game:
                 log.info("已静音游戏，任务结束后恢复")
             elif result["original_mode"] == "ignore":
                 log.warning("系统设置里游戏的声音已被关闭，小助手不会改动它")
         except AdbError as error:
+            if error.code in {"disconnected", "invalid_response"}:
+                raise
             log.warning(f"未能设置游戏静音：{error}")
         started = time.monotonic()
-        startup_deadline = started + min(cfg.start_game_timeout * 60, 180)
-        controller.start_game_process(recover_startup=True)
-        wait_for_game(controller, startup_deadline - time.monotonic(), recover_without_frame=controller.recover_game_start)
-        controller.finish_game_startup()
+        startup_budget = min(cfg.start_game_timeout * 60, 600)
+        startup_deadline = started + startup_budget
+        freeze_tracker = ProcessFreezeTracker(
+            stage="launch",
+            was_in_background=lambda: bridge.wasInBackgroundRecently(),
+        )
+        freeze_tracker.start()
+        try:
+            controller.start_game_process(recover_startup=True)
+            freeze_tracker.set_stage("wait_for_game")
+            wait_for_game(
+                controller,
+                startup_deadline - time.monotonic(),
+                recover_without_frame=controller.recover_game_start,
+                freeze_tracker=freeze_tracker,
+                total_budget=startup_budget,
+            )
+            controller.finish_game_startup()
+        finally:
+            freeze_tracker.stop()
         if bridge.isCancelled():
             raise RunStopRequested()
         elapsed = time.monotonic() - started
         log.info(f"游戏画面就绪，用时 {elapsed:.1f} 秒")
         bridge.gameReady(round(elapsed * 1000))
+        game_ready = True
         if panel_off:
-            result, _ = session.request("screen_power", on=False)
-            bridge.panelChanged(result["panel_off"])
-            log.info("已关闭实体面板，保持系统唤醒")
+            try:
+                result, _ = session.request("screen_power", on=False)
+            except AdbError as error:
+                if error.code not in {"unsupported", "cleanup_unavailable"}:
+                    raise
+                bridge.panelChanged(False)
+                log.warning(f"这台设备暂不支持关闭屏幕，将保持亮屏继续任务：{error}")
+            else:
+                bridge.panelChanged(result["panel_off"])
+                if result["panel_off"]:
+                    log.info("已关闭实体面板，保持系统唤醒")
+                else:
+                    log.warning("设备未关闭屏幕，将保持亮屏继续任务")
 
         summary = None
 
@@ -325,6 +635,10 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
             step = SINGLE_STEPS[task]
             report_step(step, "started")
             succeeded = target(on_summary=keep_summary)
+            if succeeded is False and not bridge.isCancelled():
+                from module.automation import auto
+                from module.game.adb_cloud import raise_if_cloud_floating_ball
+                raise_if_cloud_floating_ball(cfg, auto, logger=log, take_screenshot=True)
             report_step(step, "failed" if succeeded is False else "succeeded", summary)
         if bridge.isCancelled():
             return "stopped"
@@ -339,11 +653,53 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
     except Exception as error:
         if bridge.isCancelled():
             return "stopped"
-        if getattr(error, "code", None) == "disconnected":
-            log.error(str(error))
-        log.error(traceback.format_exc())
+        if game_ready and ocr_ready and cloud and not getattr(error, "code", None):
+            try:
+                from module.automation import auto
+                from module.game.adb_cloud import CLOUD_FLOATING_BALL_ERROR_CODE, raise_if_cloud_floating_ball
+                raise_if_cloud_floating_ball(cfg, auto, logger=log, take_screenshot=True)
+            except RunStopRequested:
+                log.info("任务已停止")
+                return "stopped"
+            except Exception as floating_error:
+                if getattr(floating_error, "code", None) == CLOUD_FLOATING_BALL_ERROR_CODE:
+                    error = floating_error
+        if getattr(error, "code", None) == "device_asleep" and session is not None and not session.client.closed:
+            try:
+                power_status, _ = session.client.request("status", timeout=2)
+                log.debug(f"息屏中止时设备电源快照：{power_status.get('power')}")
+            except Exception as status_error:
+                log.debug(f"息屏中止时读取设备电源快照失败：{status_error}")
+        if (getattr(error, "code", None) in {
+                "frame_timeout", "virtual_display_black", "game_start_timeout",
+                "display_scale_abnormal", "game_stuck_off_display"}
+                and controller is not None and session is not None and not session.client.closed
+                and not bridge.isCancelled()):
+            collector = getattr(controller, "log_frame_timeout_evidence", None)
+            if callable(collector):
+                try:
+                    collector(timeout=5.0)
+                except RunStopRequested:
+                    log.info("任务已停止")
+                    return "stopped"
+                except Exception as evidence_error:
+                    log.debug(f"启动或停帧中止时补采系统诊断失败：{evidence_error}")
+        try:
+            if getattr(error, "code", None) == "disconnected":
+                if session is not None:
+                    session.report_disconnection(error)
+                else:
+                    _report_device_disconnect(bridge, error)
+                log.error(str(error))
+            log.error(traceback.format_exc())
+        except RunStopRequested:
+            log.info("任务已停止")
+            return "stopped"
+        if bridge.isCancelled():
+            return "stopped"
         return getattr(error, "code", "runtime_error")
     finally:
+        handler.capture_error_screen = None
         if configured:
             if had_set_value_override:
                 cfg.set_value = set_value
@@ -352,14 +708,28 @@ def run(workdir, token, sdk, version, model, is_emulator, task, settings, panel_
             report_progress()
         bridge.cleaning()
         try:
+            if session is not None:
+                session.cleaning = True
+                # 收尾只尽力而为，设备端没回应就按原时限放弃。
+                session.client.late_reply_grace = 0.0
+                if keep_awake_enabled and not session.client.closed:
+                    try:
+                        session.client.request("keep_awake", on=False, timeout=2)
+                    except Exception:
+                        pass
             if controller is not None:
-                controller.close()
+                # 云·星穹铁道每轮结束都关闭 App；按了停止时不再走正常退出，直接强行停止。
+                controller.finish_run(graceful=not bridge.isCancelled())
             if session is not None and not session.client.closed:
                 session.close()
         except Exception as error:
             log.warning(f"设备端连接结束：{error}")
         finally:
             try:
+                if restore_capture is not None:
+                    restore_capture()
+                if frames_dir:
+                    _save_error_frames(handler, frames_dir, ocr if ocr_ready else None, cloud, log)
                 if ocr is not None:
                     ocr.exit_ocr()
             finally:

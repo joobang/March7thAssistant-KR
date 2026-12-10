@@ -836,6 +836,33 @@ class KoreanFrame:
         # heading/action label. Combine that instruction with either its action
         # bar or reroll control so it is still handled instead of stalling in
         # the previous room.
+        recruitment_instruction = any(
+            compact(text) == "채용단계구역을선택하세요" and score >= MIN_CONFIDENCE
+            for _, (text, score) in self.in_area(n150_area(200, 55, 625, 75))
+        )
+        if recruitment_instruction:
+            deck_view = any(
+                compact(text) == "덱보기" and score >= MIN_CONFIDENCE
+                for _, (text, score) in self.in_area(n150_area(850, 0, 174, 115))
+            )
+            station_names = set()
+            for label in STATIONS:
+                expected, verified = korean_label("station_1", label, self.registry)
+                if verified:
+                    station_names.update((expected, *map(compact, label.variants)))
+            card_rows = [
+                box for box, (text, score) in self.in_area(n150_area(130, 330, 770, 240))
+                if score >= MIN_CONFIDENCE and compact(text) in station_names
+            ]
+            centers = []
+            width = self.resolution[0] * self.viewport[2]
+            for box in card_rows:
+                center = sum(point[0] for point in box) / len(box)
+                if all(abs(center - previous) >= width * 0.10 for previous in centers):
+                    centers.append(center)
+            if deck_view and len(centers) >= 2:
+                return True
+
         instruction = any(
             compact(text) == "스테이션카드1장을선택하세요" and score >= MIN_CONFIDENCE
             for _, (text, score) in self.in_area(n150_area(300, 150, 424, 95))
@@ -897,7 +924,7 @@ class KoreanFrame:
                         aliases.setdefault(spelling, set()).add(label.id)
 
         possible = []
-        for box, (text, score) in self.in_area(n150_area(255, 336, 525, 223)):
+        for box, (text, score) in self.in_area(n150_area(130, 330, 770, 240)):
             matches = aliases.get(compact(text), ())
             if len(matches) == 1 and score >= MIN_CONFIDENCE:
                 possible.append((box, next(iter(matches))))

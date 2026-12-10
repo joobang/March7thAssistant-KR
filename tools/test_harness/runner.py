@@ -26,18 +26,11 @@ import time
 import uuid
 from xml.etree import ElementTree
 
-from tools.test_harness import retention
+from tools.test_harness import divergent, retention
+from tools.test_harness.divergent import CheckpointUnavailable, Progress
 
 ROOT = Path(__file__).resolve().parents[2]
 RUN_ID = re.compile(r"\d{8}-\d{6}-[a-f0-9]{4}\Z")
-ERROR = re.compile(r"Traceback \(most recent call last\)|\| (?:ERROR|CRITICAL) \|.*|차분화 우주 중지[^\r\n]*")
-REPAIR_FILES = {"tasks/weekly/divergent_universe.py", "tools/localization/du_recognition.py"}
-PROTECTED = ("du_observer", "prepare_korean_fresh_exploration", "def check_korean_settlement",
-             "def finish_korean_run", "self.result =", "record_completed_run", "M7A_N150_VERIFY_SAVED")
-PYTEST = ["tests/test_tasks/test_divergent_stage_recovery.py",
-          "tests/test_tasks/test_divergent_stale_cycle.py", "tests/test_harness"]
-REPLAY = "tests/test_localization/test_du_replay.py"
-TITLE = "차분화 우주 일반 연산"
 VALIDATION_PHASES = {
     "baseline.log": "기준본 OCR 재생",
     "validation.log": "하네스·구역 복구 테스트",
@@ -53,20 +46,12 @@ class Blocked(Exception):
     pass
 
 
-class CheckpointUnavailable(Exception):
-    """The saved exploration cannot reproduce the interrupted room."""
-
-
 class RepairRetry(Exception):
     """A failed candidate that can be revised without restarting the GUI."""
 
 
 class CommandTimeout(Blocked):
     pass
-
-
-def repairable(reason):
-    return not any(word in reason for word in ("연결 끊", "로그인", "서버와", "보상 수령 증거 불충분"))
 
 
 def read_tail(path, limit=6000):
@@ -173,93 +158,6 @@ def version(root, python):
     return {"sha": git("rev-parse", "HEAD", root=root), "runtime": fingerprint.hexdigest()}
 
 
-class Progress:
-    def __init__(self, now, checkpoint=None):
-        self.takeover = checkpoint is not None
-        self.checkpoint = tuple(checkpoint) if checkpoint else None
-        if self.checkpoint and not (len(self.checkpoint) == 2
-                                    and all(type(value) is int for value in self.checkpoint)
-                                    and 1 <= self.checkpoint[0] <= self.checkpoint[1] == 13):
-            raise CheckpointUnavailable("저장 구역 정보가 13구역 일반 연산과 일치하지 않습니다.")
-        self.checkpoint_seen = False
-        self.takeover_room = None
-        self.phase = "startup"
-        self.last = self.sample = now
-        self.first_combat = None
-        self.room = self.objective = None
-        self.fresh = self.launched = self.settled = self.reward = self.returned = False
-        self.visited = set()
-        self.goals = {}
-        self.total = 13
-
-    def update(self, event, now):
-        name = event["event"]
-        self.sample = now
-        if name == "fresh_ready":
-            self.fresh = True
-        elif name == "navigation_recovered":
-            self.phase = "room"
-            self.last = now
-        elif name == "launch":
-            self.launched = self.fresh and event["mode"] == "normal"
-            self.last = now
-        elif name == "combat":
-            if self.first_combat is None:
-                self.first_combat = now
-            self.phase = name
-        elif name == "room":
-            self.phase = name
-            room, goal = event.get("room"), event.get("objective")
-            if not self.settled and room and 1 <= room[0] <= room[1]:
-                if self.takeover and not self.checkpoint_seen and room[1] == self.total:
-                    self.checkpoint_seen = True
-                    self.takeover_room = tuple(room)
-                    # The live HUD is the starting point for this takeover.
-                    self.visited.update(range(1, room[0]))
-                    self.last = now
-                if ((self.launched or self.checkpoint_seen)
-                        and room[1] == self.total and room[0] == len(self.visited) + 1):
-                    self.visited.add(room[0])
-                    self.last = now
-                    self.first_combat = None
-                self.room = room
-                self.objective = self.goals.get(tuple(room))
-                if goal and 0 <= goal[0] <= goal[1]:
-                    if self.objective is None or goal[0] > self.objective[0]:
-                        self.last = now if goal[0] > 0 else self.last
-                        self.objective = goal
-                        self.goals[tuple(room)] = goal
-                        if goal[0] > 0:
-                            self.first_combat = None
-        elif name == "settled":
-            self.phase = name
-            self.settled = bool(event.get("frame")) and (
-                len(self.visited) == self.total or (self.takeover and not self.checkpoint_seen))
-            self.last = now
-        elif name == "reward_received":
-            self.reward = self.settled and not self.returned and bool(event.get("frame"))
-        elif name == "returned":
-            self.returned = self.reward and event["success"] and bool(event.get("frame"))
-
-    def checkpoint_verified(self):
-        return self.checkpoint_seen or (self.takeover and self.settled)
-
-    def done(self):
-        return ((self.launched or self.checkpoint_verified())
-                and (len(self.visited) == self.total or (self.takeover and not self.checkpoint_seen)) and self.settled
-                and self.reward and self.returned)
-
-    def stalled(self, now, limits):
-        if now - self.sample >= limits["sample_seconds"]:
-            return "화면 관측 중단"
-        if self.phase == "combat" and self.first_combat is not None:
-            if now - self.first_combat >= limits["combat_seconds"]:
-                return "전투 목표 진행 정지"
-        elif now - self.last >= limits["progress_seconds"]:
-            return "구역 또는 전투 목표 진행 정지"
-        return None
-
-
 class Store:
     def __init__(self, root):
         self.root = root
@@ -306,14 +204,14 @@ def valid_patch(patch):
     for line in patch.splitlines():
         if line.startswith("diff --git "):
             header = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", line)
-            if not header or header[1] != header[2] or header[1] not in REPAIR_FILES:
+            if not header or header[1] != header[2] or header[1] not in divergent.REPAIR_FILES:
                 return False
             names.add(header[1])
         elif line.startswith(("new file mode", "deleted file mode", "rename ", "copy ", "GIT binary patch",
                               "old mode", "new mode")):
             return False
         elif line[:1] in {"+", "-"} and not line.startswith(("+++", "---")):
-            if any(mark in line for mark in PROTECTED):
+            if any(mark in line for mark in divergent.PROTECTED):
                 return False
     return bool(names)
 
@@ -382,7 +280,10 @@ class Harness:
         self.psutil = psutil
         self.limits = limits
         self.root = Path(limits.get("install") or ROOT).resolve()
-        self.python = Path(limits.get("python") or self.root / ".venv/Scripts/python.exe").resolve()
+        self.python = Path(limits.get("python") or sys.executable).resolve()
+        if self.root != ROOT or Path(sys.executable).resolve() != self.python:
+            raise SystemExit("하네스와 GUI는 같은 체크아웃 및 Python에서 실행해야 합니다.")
+        self.common_dir = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir", root=self.root))
         self.data = self.root / ".harness"
         self.data.mkdir(exist_ok=True)
         self.codex_settings = CodexSettings(self.data)
@@ -416,10 +317,44 @@ class Harness:
                 self.attempt = previous["attempt"] if continuing else 0
                 self.continuing = continuing
                 self.command = None
-                self.thread = Thread(target=self.campaign, daemon=True)
+                self.thread = Thread(target=self.run_on_work_branch, daemon=True)
                 self.thread.start()
             elif active and action in {"pause", "stop"}:
                 self.command = action
+
+    def work_branch(self, expected=None):
+        branch = git("branch", "--show-current", root=self.root)
+        if not branch or branch in {"main", "develop"}:
+            raise Blocked("작업 브랜치에서만 하네스를 실행할 수 있습니다.")
+        if expected is not None and branch != expected:
+            raise Blocked(f"하네스 작업 브랜치가 바뀌었습니다 ({expected} → {branch}).")
+        if git("status", "--porcelain", "--untracked-files=normal", root=self.root):
+            raise Blocked("작업 트리에 커밋되지 않은 변경이 있습니다.")
+        return branch
+
+    def run_on_work_branch(self):
+        try:
+            self.branch = self.work_branch()
+            with (self.common_dir / "harness-game.lock").open("a+b") as lease:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    lease.seek(0)
+                    try:
+                        msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+                    except OSError as error:
+                        raise Blocked("다른 KR 작업 브랜치에서 게임 하네스를 실행 중입니다.") from error
+                manifest = self.data / f"{self.run}-source.json"
+                source = {"branch": self.branch, "root": str(self.root), "content": divergent.TASK}
+                saved = load(manifest)
+                if saved is not None and saved != source:
+                    raise Blocked("저장된 실행의 작업 브랜치 또는 경로가 현재 환경과 다릅니다.")
+                put(manifest, source)
+                self.campaign()
+        except (Blocked, OSError, subprocess.SubprocessError) as error:
+            put(self.data / "result.json", {"state": "BLOCKED", "reason": str(error),
+                                            "run": self.run, "attempt": self.attempt, "at": stamp()})
+            self.record("BLOCKED", str(error))
 
     def check(self):
         if self.command:
@@ -450,6 +385,7 @@ class Harness:
         outfile = (folder / "gui.log").open("wb")
         try:
             env = {**os.environ, "M7A_N150_GUI_SESSION_DIR": str(folder), "PYTHONUTF8": "1"}
+            env.pop("PYTHONPATH", None)
             env["M7A_N150_VERIFY_SAVED"] = "1" if verify_saved else "0"
             self.gui = subprocess.Popen([str(self.python), str(self.root / "app.py"), "--no-silent"],
                                         cwd=self.root, stdout=outfile, stderr=subprocess.STDOUT, env=env)
@@ -471,6 +407,8 @@ class Harness:
                 process = self.psutil.Process(self.gui_pid)
                 status["command_line"] = process.cmdline()
                 status["process_cwd"] = process.cwd()
+                if Path(status["process_cwd"]).resolve() != self.root:
+                    raise Blocked("GUI 프로세스의 실제 작업 경로가 다릅니다.")
                 return status
             if (code := self.gui.poll()) is not None:
                 raise Blocked(f"삼칠이 GUI가 시작 확인 전에 종료됐습니다 (종료 코드 {code}). gui.log를 확인하세요.")
@@ -489,8 +427,9 @@ class Harness:
             raise Blocked("이전 실제 GUI 프로세스가 아직 실행 중입니다.")
 
     def monitor(self, folder, status, checkpoint=None):
+        self.work_branch(self.branch)
         progress = Progress(time.monotonic(), checkpoint)
-        put(folder / "request.json", {"session": status["session"], "task": "divergent"})
+        put(folder / "request.json", {"session": status["session"], "task": divergent.TASK})
         try:
             self.observe_attempt(folder, status, progress)
         except Failure as error:
@@ -528,7 +467,7 @@ class Harness:
                         if run and event["pid"] != run["pid"]:
                             raise Blocked("GUI 작업자 PID와 탐사 관측 PID가 일치하지 않습니다.")
                         if event["event"] == "launch":
-                            if Path(event["module"]).resolve() != self.root / "tasks/weekly/divergent_universe.py":
+                            if Path(event["module"]).resolve() != self.root / divergent.MODULE:
                                 raise Blocked("차분화 우주 작업 모듈의 로드 경로가 일치하지 않습니다.")
                         before = (progress.room, progress.objective)
                         progress.update(event, now)
@@ -571,7 +510,7 @@ class Harness:
                     raise Failure("완주 확인 캡처 누락")
                 return
             if run and run.get("status") not in {"running", "success"}:
-                match = ERROR.search(tail)
+                match = divergent.ERROR.search(tail)
                 diagnostic = match.group(0)[-500:] if match else f"작업 종료 ({run.get('status')})"
                 raise Failure(run.get("error") or diagnostic)
             if warning := progress.stalled(now, self.limits):
@@ -626,18 +565,20 @@ class Harness:
                     process.wait(timeout=10)
 
     def repair_prompt(self, folder, reason, base, retry, feedback):
-        prompt = (ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
+        prompt = (ROOT / divergent.PROMPT).read_text(encoding="utf-8")
         sections = [prompt, f"Failure: {reason}\nRoom: {self.room} Objective: {self.objective}\nBase: {base}"]
         for name in ("task-tail.log", "gui.log", "progress.jsonl"):
             if excerpt := read_tail(folder / name):
                 sections.append(f"--- {name} ---\n{excerpt}")
-        for name in sorted(REPAIR_FILES):
+        for name in sorted(divergent.REPAIR_FILES):
             sections.append(f"--- {name} ---\n{repair_source(self.root / name, reason, retry, self.room)}")
         if feedback:
             sections.append(f"--- Previous candidate and validation feedback ---\n{feedback}")
         return "\n\n".join(sections)
 
     def repair(self, folder, reason, remaining):
+        if hasattr(self, "branch"):
+            self.work_branch(self.branch)
         codex = shutil.which(self.limits.get("codex", "codex"))
         if not codex:
             raise Blocked("Codex CLI를 찾을 수 없습니다.")
@@ -729,24 +670,24 @@ class Harness:
     def apply_validated_repair(self, folder, trial, patch, base, validator):
         self.git_apply(patch, validator, "--check")
         baseline = trial / "baseline.xml"
-        if self.run_command([str(self.python), "-m", "pytest", "-v", REPLAY, "--junitxml", str(baseline)],
+        if self.run_command([str(self.python), "-m", "pytest", "-v", divergent.REPLAY, "--junitxml", str(baseline)],
                             trial / "baseline.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
             raise Blocked("OCR 재생 기준 검사가 실행되지 않았습니다.")
         old = replay_report(baseline)
         self.git_apply(patch, validator)
         files = git("diff", "--name-only", root=validator).splitlines()
-        if not files or not set(files) <= REPAIR_FILES:
+        if not files or not set(files) <= divergent.REPAIR_FILES:
             raise RepairRetry("패치의 실제 변경 파일이 허용 범위를 벗어났습니다.")
         try:
             git("diff", "--check", root=validator)
         except subprocess.CalledProcessError as error:
             raise RepairRetry(f"git diff --check 실패: {error.output.decode('utf-8', errors='replace')}") from error
-        if self.run_command([str(self.python), "-m", "pytest", "-v", *PYTEST],
+        if self.run_command([str(self.python), "-m", "pytest", "-v", *divergent.PYTEST],
                             trial / "validation.log", self.limits["validation_seconds"], cwd=validator):
             raise RepairRetry("후보 패치가 회귀 테스트를 통과하지 못했습니다.")
         self.check()
         candidate = trial / "candidate.xml"
-        if self.run_command([str(self.python), "-m", "pytest", "-v", REPLAY, "--junitxml", str(candidate)],
+        if self.run_command([str(self.python), "-m", "pytest", "-v", divergent.REPLAY, "--junitxml", str(candidate)],
                             trial / "candidate.log", self.limits["validation_seconds"], cwd=validator) not in (0, 1):
             raise RepairRetry("후보 OCR 재생 검사가 실행되지 않았습니다.")
         try:
@@ -767,6 +708,8 @@ class Harness:
         shutil.copyfile(patch, folder / "repair.diff")
         put(folder / "repair-commit.json", {"sha": commit})
         self.record("APPLYING", "검증된 패치를 실제 GUI 소스에 반영", artifact=folder.name)
+        if hasattr(self, "branch"):
+            self.work_branch(self.branch)
         git("merge", "--ff-only", commit, root=self.root)
         self.record("RESTARTING", "수정 커밋 완료", files=files, **version(self.root, self.python))
 
@@ -819,7 +762,7 @@ class Harness:
             if observed_room:
                 break
         if observed_room and (not persisted or
-                              observed_room["room"][0] >= persisted.get("room", [0])[0]):
+                              observed_room["room"][0] >= (persisted.get("room") or [0])[0]):
             recovery = {"phase": "verify", "attempt": self.attempt,
                         "room": observed_room["room"], "objective": observed_room.get("objective")}
             self.save_recovery(recovery)
@@ -829,7 +772,7 @@ class Harness:
         # Older campaigns persisted the failure only in the dashboard history.
         failed = next((event for event in previous if event["attempt"] == self.attempt
                        and event["state"] == "FAILED"), None)
-        if not self.recovery_path().exists() and failed and repairable(failed["message"]):
+        if not self.recovery_path().exists() and failed and divergent.repairable(failed["message"]):
             recovery = {"phase": "repair", "attempt": self.attempt, "reason": failed["message"],
                         "room": failed.get("room"), "objective": failed.get("objective")}
             self.save_recovery(recovery)
@@ -880,19 +823,23 @@ class Harness:
         if checkpoint is not None:
             self.record("VERIFYING", "현재 게임 화면에서 중간 인수", artifact=folder.name)
         else:
-            self.record("RUNNING", f"{TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
+            self.record("RUNNING", f"{divergent.TITLE} {self.attempt}번째 시도 준비", artifact=folder.name)
         first = version(self.root, self.python) if self.python.is_file() else None
         failure = None
         try:
+            self.work_branch(self.branch)
             status = self.launch(folder, verify_saved=checkpoint is not None)
             put(folder / "deployment.json", {**status, **first})
-            self.record("RUNNING", "실제 GUI 실행 경로와 빌드 기준 확인", **first, artifact=folder.name)
+            self.record("RUNNING", "실제 GUI 실행 경로와 빌드 기준 확인", **first,
+                        branch=self.branch, root=str(self.root), content=divergent.TASK, artifact=folder.name)
+            if version(self.root, self.python) != first:
+                raise Blocked("GUI 시작 중 실제 소스가 변경되었습니다.")
             self.monitor(folder, status, checkpoint)
             if version(self.root, self.python) != first:
                 raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
         except Failure as error:
             failure = str(error)
-            if repairable(failure):
+            if divergent.repairable(failure):
                 self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
                                     "room": self.room, "objective": self.objective})
             try:
@@ -961,7 +908,7 @@ class Harness:
                 errors[fingerprint] += 1
                 self.record("FAILED", failure, fingerprint=fingerprint, repeat=errors[fingerprint],
                             room=self.room, objective=self.objective, artifact=folder.name)
-                if not repairable(failure):
+                if not divergent.repairable(failure):
                     self.save_recovery({"phase": "verify", "attempt": self.attempt,
                                         "room": self.room, "objective": self.objective})
                     raise Blocked(failure)
@@ -1134,10 +1081,10 @@ updateEffort();
             model, effort = self.harness.codex_settings.current()
             configured = html.escape(f"{model or 'CLI 기본 모델'} · {effort or 'CLI 기본 추론'}")
             self.respond((f'<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta http-equiv="refresh" content="5">'
-                          f'<title>{TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
+                          f'<title>{divergent.TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
                           'padding:0 1rem}td,th{padding:.45rem;text-align:left}button{margin-right:.5rem}'
                           'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}</style>'
-                          f'<h1>{TITLE}</h1><p>{status} · 누적 완주 {completed}회 · 시도 {current.get("attempt", 0)}회 · '
+                          f'<h1>{divergent.TITLE}</h1><p>{status} · 누적 완주 {completed}회 · 시도 {current.get("attempt", 0)}회 · '
                           f'경과 {elapsed // 60}분 · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
                           f'<form method="post" action="/control"><input type="hidden" name="csrf" '
                           f'value="{html.escape(self.credentials["csrf"], quote=True)}">'
@@ -1184,7 +1131,7 @@ updateEffort();
 
 
 def main():
-    parser = argparse.ArgumentParser(description=TITLE)
+    parser = argparse.ArgumentParser(description=divergent.TITLE)
     parser.add_argument("--config", type=Path, default=ROOT / "tools/test_harness/config.example.json")
     parser.add_argument("--start", action="store_true")
     parser.add_argument("--resume", action="store_true")

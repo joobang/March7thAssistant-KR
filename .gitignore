@@ -125,6 +125,7 @@ celerybeat.pid
 # Environments
 .env
 .venv
+/.venv-kr/
 localization/recordings/
 localization/candidates/
 localization/reports/

@@ -207,7 +207,7 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
     harness.record = lambda state, message, **_fields: events.append((state, message))
     monkeypatch.setattr(runner.shutil, "which", lambda _name: "codex")
     monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "commit" if args[0] == "rev-parse" else "")
-    for name in runner.REPAIR_FILES:
+    for name in runner.divergent.REPAIR_FILES:
         path = tmp_path / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("source context", encoding="utf-8")
@@ -493,6 +493,8 @@ def test_timeout_closing_gui_preserves_original_error_for_resume(tmp_path, monke
     harness.python.touch()
     events = []
     harness.record = lambda state, message, **fields: events.append((state, message, fields))
+    harness.branch = "fix/du"
+    harness.work_branch = lambda _expected: harness.branch
     harness.launch = lambda *_args, **_kwargs: {}
     harness.collect_error_image = lambda _folder: None
     monkeypatch.setattr(runner, "version", lambda *_args: {"sha": "tested"})
@@ -512,3 +514,22 @@ def test_timeout_closing_gui_preserves_original_error_for_resume(tmp_path, monke
     assert recovery["phase"] == "repair" and recovery["room"] == [1, 13]
     assert recovery["reason"] == "battle progress stalled"
     assert events[-1][2]["original_error"] == "battle progress stalled"
+
+
+@pytest.mark.parametrize("branch,dirty,expected,allowed", [
+    ("", "", None, False),
+    ("main", "", None, False),
+    ("develop", "", None, False),
+    ("fix/du", "?? local.py", None, False),
+    ("fix/other", "", "fix/du", False),
+    ("fix/du", "", "fix/du", True),
+])
+def test_work_branch_guard(tmp_path, monkeypatch, branch, dirty, expected, allowed):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    monkeypatch.setattr(runner, "git", lambda *args, **kwargs: branch if args[0] == "branch" else dirty)
+    if allowed:
+        assert harness.work_branch(expected) == branch
+    else:
+        with pytest.raises(runner.Blocked):
+            harness.work_branch(expected)

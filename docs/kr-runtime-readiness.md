@@ -72,6 +72,16 @@ KR의 현재 로컬 설정에는 `game_language` 항목이 없고, N150은 `ko_K
 
 Codex 복구 호출은 이제 각 회차에 분리된 임시 Git worktree에서 `workspace-write`로 실행한다. Codex는 전체 저장소를 검색하고 전체 로그 사본 및 오류 스크린샷을 조사하며 해당 worktree 안에서 직접 소스·기존 테스트를 수정하고 지정된 Python으로 관련 pytest를 실행한다. supervisor는 실제 Git diff를 수집하고 소스 2개 및 지정된 테스트 3개 외의 수정, stage, commit 또는 새 파일을 거부한다. 이후 기존 별도 검증 worktree에서 기준 재생, 지정 회귀 pytest, 후보 재생과 차등 비교를 계속 수행하고 통과한 커밋만 실제 작업 브랜치로 fast-forward한다. 다섯 번의 수정 예산, 실패 분류, BLOCKED handoff JSON은 유지했다.
 
-Codex 내부 명령 실행은 아직 재검증할 수 없다. elevated sandbox 재설정과 PowerShell MSI 설치는 관리자 세션에서 사용자 실행이 필요해 결과를 기다리는 중이다. 이후 Codex 앱을 완전히 재시작한 뒤 `codex doctor`, 실제 shell/Git/소스·로그·스크린샷 읽기, 직접 파일 수정 및 pytest, 하네스 diff 수집과 재실행을 순서대로 검증해야 한다. 현재 Codex 0.172.0 실행부의 PowerShell 탐색은 [Codex 이슈 #18937](https://github.com/openai/codex/issues/18937)의 WindowsApps `pwsh.exe` 경로 문제와 유사하며, elevated process launch 실패 사례는 [이슈 #9062](https://github.com/openai/codex/issues/9062)에도 보고되어 있다. 현재 머신의 doctor 출력은 별도로 elevated sandbox 미프로비저닝을 지목한다.
+실제 `codex sandbox setup --elevated --user ...`는 사용자가 관리자 PowerShell에서 실행했으나 helper가 종료 코드 1을 반환했다. 재확인한 `codex doctor`는 elevated sandbox 프로비저닝 미완료를 계속 보고하며 setup marker도 갱신되지 않았다. 이 설치를 성공으로 처리하지 않는다. 다만 이후 공식 updater로 standalone CLI를 0.172.0에서 0.175.0으로 올린 뒤, 기존 WindowsApps 런타임 `pwsh.exe` 경로에서 Codex 실제 shell 실행과 파일 쓰기가 성공했다. 따라서 MSI 설치를 필수 전제 삼지 않는다. 자동 검토가 안전한 worktree 쓰기를 허용하는 실제 경로를 사용할 수 있다.
 
-새 임시 worktree 및 자율 에이전트 수집 흐름을 포함한 `tests/test_harness`는 KR `.venv-kr`에서 48개가 통과했다. 전체 10,376개 회귀는 변경 파일의 관련 범위에 직접 닿지 않아 이번 실행에서는 다시 돌리지 않았다. 예약 작업 KR 전환과 N150 운영 종료는 실제 Codex 패치·재실행 검증 전까지 보류한다.
+CLI가 알려준 `--approve-for-me`와 `--sandbox`는 함께 지정할 수 없었다. 또한 `-a never`가 켜진 비대화형 실행에서는 승인 요청을 완료하지 못해 `approval request failed`가 발생했다. 하네스는 명시적 `-a never`와 `--sandbox`를 빼고 공식 `--approve-for-me`를 사용하도록 조정했다. Codex는 임시 worktree에서 필요한 작업만 자동 검토를 거쳐 실행하고, 감독 프로세스가 변경 파일을 제한하고 실제 diff와 독립 pytest 결과를 다시 확인한다. 이 방식은 sandbox 비활성화나 시스템 보안 정책 변경을 하지 않는다.
+
+독립 임시 Git 저장소에서 Codex CLI 0.175.0 / `gpt-6-luna`가 저장소와 전체 관련 파일을 읽고, 최초 pytest 실패를 확인하고, 실제 소스를 직접 수정하고, 정확한 KR `.venv-kr` Python으로 같은 pytest를 통과시킨 뒤 Git diff와 status를 확인했다. 변경 파일 하나, unstaged이며 미커밋 상태였다. 같은 CLI의 WindowsApps `pwsh.exe`가 모든 명령에 사용됐다. 앞선 첫 smoke는 전역 Python에 pytest가 없어 실패했으며, 이에 따라 다음 smoke에는 실제 KR 인터프리터를 명시했다.
+
+실제 하네스 `repair()`를 격리 Git 저장소에서 구동했다. 0.175.0 / `gpt-6-luna`가 evidence PNG와 로그를 직접 읽고 기존 pytest가 입증한 정체 상황을 수정했으며, 하네스는 기준 재생 실패를 확인한 뒤 후보 회귀 및 재생 pytest를 실행하고 실제 diff를 수집했다. 검증 커밋을 fast-forward하고 재실행 pytest까지 통과했다. 이벤트 순서는 `REPAIRING → VALIDATING → APPLYING → RESTARTING`이었다. 첫 제한 실행은 사용자 `.codex` state DB 접근이 거부되어 종료됐고, 승인된 재실행에서 완료했다. 임시 저장소만 수정했다.
+
+실제 하네스 호출 연결에서 추가 결함을 찾았다. `repair()`가 `run_command(..., env=...)`로 PowerShell 실행환경을 넘기는데 `run_command()`가 이 인자를 받지 않아 Codex 호출이 `TypeError`로 중단될 수 있었다. `run_command()`가 전달 환경을 자식 프로세스 기본 환경에 병합하도록 수정했다. 테스트 주입으로 기존 사용자 PATH 등을 덮어쓰지 않으며 UTF-8과 Qt 설정을 유지한다. 전체 하네스 테스트 48개가 통과했다. 그중 대시보드 루프백 테스트는 제한 실행에서 포트 권한 오류를 보여 승인된 환경에서 다시 실행해 통과했다. pytest 종료 시 전역 임시 폴더의 `pytest-current` 링크 정리는 권한 오류 경고를 냈지만 테스트 결과에는 영향을 주지 않았다.
+
+20번째 실패 자료를 재확인한 결과, 기존 설명의 일부가 서로 다른 실행 증거를 혼합하고 있었다. 당시 백업한 20번째 타임라인/로그는 2026-12-10 11:10경 4/13 보스 구역에서 전투가 아닌 상태로 12분 watchdog에 걸려 탐사를 나갔다 재시도한 경로를 기록한다. `last-normal.png`도 4/13 보스 접근 화면이다. 별도 `error_2026-12-09_03-51-43.png`는 5/13 HUD 화면이므로 해당 20번째 실패의 캡처로 볼 수 없다. 이 스크린샷에는 계정 식별값도 표시되어 있어 실제 Codex에 전달하지 않았다. 20번째 시도에서 `process_battle_stage`가 실행됐다는 근거는 아직 확인되지 않았으며, 관측된 증거만으로 전투 함수 결함이라 단정하지 않는다. 20번째 로그·진행 기록·식별값을 가린 관련 정상 화면을 대상으로 Codex 실제 재조사는 계속한다.
+
+이번 실행은 Codex 자동수정 경로를 검증했지만 실제 게임 재실행은 하지 않았다. KR 예약 작업 전환은 20번째 로그 재조사와 운영 하네스의 실제 패치·재실행 경로 확인 전까지 보류한다. 전체 10,376개 회귀는 기존 완료 결과를 유지하며 이번에는 관련 하네스 48개를 다시 실행했다.

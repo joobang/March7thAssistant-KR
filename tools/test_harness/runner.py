@@ -570,13 +570,13 @@ class Harness:
                 raise Failure(warning)
             time.sleep(1)
 
-    def run_command(self, command, output, timeout, *, cwd=None, stdin=None):
+    def run_command(self, command, output, timeout, *, cwd=None, stdin=None, env=None):
         deadline = time.monotonic() + timeout
         phase = VALIDATION_PHASES.get(output.name)
         progress = {"phase": phase, "started_at": time.time(), "timeout": timeout}
         heartbeat = 0
         last_length = None
-        env = {**os.environ, "PYTHONUTF8": "1", "QT_QPA_PLATFORM": "offscreen"}
+        env = {**os.environ, **(env or {}), "PYTHONUTF8": "1", "QT_QPA_PLATFORM": "offscreen"}
         if phase:
             env["PYTHONUNBUFFERED"] = "1"
         with output.open("wb") as destination:
@@ -674,8 +674,8 @@ class Harness:
                 folder, reason, base, retry, feedback, workspace=agent_root, evidence=evidence), encoding="utf-8")
             patch = trial / "repair.diff"
             summary = trial / "agent-summary.txt"
-            command = [codex, "-a", "never", "exec", "--sandbox", "workspace-write", "--ignore-user-config",
-                       "--ephemeral", "-C", str(agent_root), "-o", str(summary)]
+            command = [codex, "exec", "--approve-for-me", "--ignore-user-config", "--ephemeral",
+                       "-C", str(agent_root), "-o", str(summary)]
             model, effort = self.codex_settings.current()
             if model:
                 command.extend(("--model", model))

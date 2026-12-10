@@ -272,7 +272,7 @@ def test_blocked_handoff_preserves_resume_context_and_evidence(tmp_path, monkeyp
 def test_repair_prompt_supports_autonomous_repository_investigation():
     prompt = (runner.ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
 
-    assert "workspace-write permission" in prompt
+    assert "grant workspace-write only for approved operations" in prompt
     assert "Inspect the complete repository" in prompt
     assert "Read the full relevant failure logs" in prompt
     assert "modify only" in prompt
@@ -327,7 +327,8 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
         else:
             assert "--model" not in command and "-c" not in command
         agent_root = Path(command[command.index("-C") + 1])
-        assert command[command.index("--sandbox") + 1] == "workspace-write"
+        assert "--approve-for-me" in command
+        assert "--sandbox" not in command and "-a" not in command
         assert "PATH" in env
         assert command[-4:] == ["--image", str(agent_root / ".harness/codex-evidence/error.png"), "--", "-"]
         summary = Path(command[command.index("-o") + 1])

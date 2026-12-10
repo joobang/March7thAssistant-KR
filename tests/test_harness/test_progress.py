@@ -1,6 +1,10 @@
 import base64
 from functools import partial
 from ipaddress import ip_network
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 from threading import Thread
 from types import SimpleNamespace
 from urllib.error import HTTPError
@@ -134,6 +138,30 @@ def test_repair_scope_guards_evidence_and_result_processing():
     header = "diff --git a/tasks/weekly/divergent_universe.py b/tasks/weekly/divergent_universe.py\n"
     assert not valid_patch(header + '+du_observer.emit("settled")')
     assert valid_patch(header + "-search_radius = 8\n+search_radius = 10")
+    test_patch = ("diff --git a/tests/test_tasks/test_divergent_stage_recovery.py "
+                  "b/tests/test_tasks/test_divergent_stage_recovery.py\n+def test_regression(): pass")
+    assert valid_patch(test_patch)
+    assert not valid_patch(test_patch.replace("test_divergent_stage_recovery.py", "test_unrelated.py"))
+
+
+def test_codex_environment_prefers_normal_msi_shell_path(tmp_path):
+    executable = tmp_path / "PowerShell/7/pwsh.exe"
+    executable.parent.mkdir(parents=True)
+    executable.touch()
+    environment = runner.codex_environment([executable])
+
+    assert environment["M7_CODEX_PWSH"] == str(executable)
+    assert environment["PATH"].split(";")[0] == str(executable.parent)
+
+
+@pytest.mark.parametrize(("log", "code", "category"), [
+    ("CreateProcess blocked by policy", 1, "execution_environment_blocked"),
+    ("You have hit your usage limit", 1, "codex_usage_limited"),
+    ("agent process exited", 2, "codex_cli_failed"),
+    ("", 0, "model_declined_or_unspecified"),
+])
+def test_codex_execution_failure_categories(log, code, category):
+    assert runner.codex_failure_category(log, code) == category
 
 
 def test_git_apply_recounts_inaccurate_hunk_lengths(tmp_path):
@@ -241,39 +269,56 @@ def test_blocked_handoff_preserves_resume_context_and_evidence(tmp_path, monkeyp
     assert handoff["sha"] == "a1b2c3d4"
 
 
-def test_repair_prompt_allows_read_only_repository_search():
+def test_repair_prompt_supports_autonomous_repository_investigation():
     prompt = (runner.ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
 
-    assert "Read-only shell and file-search tools are allowed" in prompt
-    assert "search the repository first" in prompt
-    assert "without calling shell tools" not in prompt
+    assert "workspace-write permission" in prompt
+    assert "Inspect the complete repository" in prompt
+    assert "Read the full relevant failure logs" in prompt
+    assert "modify only" in prompt
+    assert "Do not stage or commit" in prompt
+
+
+def make_git_checkout(path):
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "test@example.invalid"], check=True)
+    (path / ".gitignore").write_text(".harness/\n", encoding="utf-8")
+    for name in runner.divergent.REPAIR_FILES:
+        source = path / name
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("search_radius = 8\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-qm", "base"], check=True)
 
 
 def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    make_git_checkout(root)
     harness = runner.Harness.__new__(runner.Harness)
-    harness.root = tmp_path
+    harness.root = root
+    harness.data = root / ".harness"
+    harness.run = "r" * 32
     harness.limits = {"codex_seconds": 30}
     harness.codex_settings = make_codex_settings(tmp_path)
     harness.codex_settings.save("test/model", "high")
     harness.room = harness.objective = None
+    harness.python = Path(sys.executable)
     harness.check = lambda: None
     events = []
     harness.record = lambda state, message, **fields: events.append((state, message, fields))
     monkeypatch.setattr(runner.shutil, "which", lambda _name: "codex")
-    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "commit" if args[0] == "rev-parse" else "")
-    for name in runner.divergent.REPAIR_FILES:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("source context", encoding="utf-8")
-    folder = tmp_path / "first-attempt"
-    folder.mkdir()
+    folder = harness.data / "first-attempt"
+    folder.mkdir(parents=True)
     (folder / "task-tail.log").write_text("observed error", encoding="utf-8")
     (folder / "error.png").touch()
-    patch = ("diff --git a/tasks/weekly/divergent_universe.py b/tasks/weekly/divergent_universe.py\n"
-             "-search_radius = 8\n+search_radius = 10\n")
     prompts = []
+    calls = 0
 
-    def generate(command, output, _timeout, *, stdin):
+    def generate(command, logfile, _timeout, *, stdin, env):
+        nonlocal calls
+        calls += 1
         prompts.append(stdin.read().decode("utf-8"))
         if len(prompts) == 1:
             assert command[command.index("--model") + 1] == "test/model"
@@ -281,13 +326,23 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
             harness.codex_settings.save("", "")
         else:
             assert "--model" not in command and "-c" not in command
-        assert command[-4:] == ["--image", str(folder / "error.png"), "--", "-"]
-        (output.parent / "repair.diff").write_text(
-            "NO_PATCH: no mode evidence" if len(prompts) == 1 else patch.rstrip("\n"), encoding="utf-8")
+        agent_root = Path(command[command.index("-C") + 1])
+        assert command[command.index("--sandbox") + 1] == "workspace-write"
+        assert "PATH" in env
+        assert command[-4:] == ["--image", str(agent_root / ".harness/codex-evidence/error.png"), "--", "-"]
+        summary = Path(command[command.index("-o") + 1])
+        if calls == 1:
+            summary.write_text("NO_PATCH: no mode evidence", encoding="utf-8")
+        else:
+            (agent_root / "tasks/weekly/divergent_universe.py").write_text(
+                "search_radius = 10\n", encoding="utf-8")
+            summary.write_text("Fixed based on the saved evidence; tests passed.", encoding="utf-8")
+        logfile.write_text("Codex run completed", encoding="utf-8")
         return 0
 
     def validate(_folder, trial, patch_file, _base):
         assert patch_file.read_bytes().endswith(b"\n")
+        assert runner.valid_patch(patch_file.read_text(encoding="utf-8"))
         if trial.name == "repair-02":
             (trial / "validation.log").write_text("OCR regression detail", encoding="utf-8")
             raise runner.RepairRetry("OCR regression")
@@ -296,32 +351,45 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
     harness.validate_repair = validate
 
     assert harness.repair(folder, "failed to select mode", 3) == 3
-    assert all("observed error" in prompt and "source context" in prompt for prompt in prompts)
+    assert all("observed error" in prompt and "search_radius = 8" in prompt for prompt in prompts)
+    assert all("workspace-write" in prompt and "Python interpreter" in prompt for prompt in prompts)
     assert "no mode evidence" in prompts[1]
     assert "OCR regression detail" in prompts[2]
     assert [state for state, _, _ in events] == [
         "REPAIRING", "REPAIR_FAILED", "REPAIRING", "REPAIR_FAILED", "REPAIRING"]
-    assert "NO_PATCH" in events[1][1]
+    assert "실제 파일 변경을 만들지 않았습니다" in events[1][1]
     assert events[1][2]["repair_failure"] == "runtime_evidence_insufficient"
-    assert (folder / "repair-01/repair.diff").read_text(encoding="utf-8").startswith("NO_PATCH")
+    assert not (folder / "repair-01/repair.diff").exists()
+    assert not list(Path(tempfile.gettempdir()).glob("march7th-codex-rrrrrrrr-*"))
 
 
 def test_repair_blocks_after_remaining_budget_without_validating_missing_patch(tmp_path, monkeypatch):
+    root = tmp_path / "repo"
+    make_git_checkout(root)
     harness = runner.Harness.__new__(runner.Harness)
-    harness.root = tmp_path
+    harness.root = root
+    harness.data = root / ".harness"
+    harness.run = "s" * 32
     harness.limits = {"codex_seconds": 30}
     harness.codex_settings = runner.CodexSettings(tmp_path)
     harness.check = lambda: None
     harness.record = lambda *_args, **_kwargs: None
-    harness.repair_prompt = lambda *_args: "diagnose the failure"
+    harness.repair_prompt = lambda *_args, **_kwargs: "diagnose the failure"
     monkeypatch.setattr(runner.shutil, "which", lambda _name: "codex")
-    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "commit" if args[0] == "rev-parse" else "")
-    harness.run_command = lambda *_args, **_kwargs: 0
+    def no_patch(command, logfile, _timeout, *, stdin, env):
+        stdin.read()
+        assert "PATH" in env
+        Path(command[command.index("-o") + 1]).write_text("NO_PATCH: still missing runtime evidence", encoding="utf-8")
+        logfile.write_text("Codex run completed", encoding="utf-8")
+        return 0
+
+    harness.run_command = no_patch
     harness.validate_repair = lambda *_args: pytest.fail("unexpected validation")
 
     with pytest.raises(runner.Blocked, match="Codex 복구 한도 도달"):
         harness.repair(tmp_path, "failed to select mode", 2)
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["repair-01", "repair-02"]
+    assert sorted(path.name for path in tmp_path.glob("repair-*")) == ["repair-01", "repair-02"]
+    assert not list(Path(tempfile.gettempdir()).glob("march7th-codex-ssssssss-*"))
 
 
 @pytest.mark.parametrize("current", [1, 5, 11, 12, 13])

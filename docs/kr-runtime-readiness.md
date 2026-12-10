@@ -63,3 +63,15 @@ KR `develop` 최종 전체 Windows 실행 결과는 핵심 7,947개 통과 및 9
 이 차단으로 하네스 실행본과 Codex 패치 대상을 실제로 연결하는 통합 검사에 도달하지 못했다. `March7thAssistantNoUAC`와 `March7thN150Dashboard`는 N150 경로를 참조한 채 백업 XML을 보존하고 있다. KR 전환과 N150 활성 실행 종료는 보류 중이다.
 
 KR의 현재 로컬 설정에는 `game_language` 항목이 없고, N150은 `ko_KR`을 사용한다. KR에서 한국어 게임 작업을 실제로 검증할 때는 `game_language: ko_KR`을 확인한 뒤 시작한다. 이관 기록의 최근 시도는 20번에서 중단됐으며, 재개 정보는 4/13 구역의 수정 단계로 보존되어 있다.
+
+## 2026-12-10 Codex 복구 경로 후속 수정
+
+현재 설치 정보는 standalone CLI `0.172.0`, Codex 앱 `26.1201.5006.0`이다. `codex doctor --json`은 `[windows].sandbox = "elevated"` 상태에서 elevated sandbox 프로비저닝이 미완료/오래됐다고 진단하고, 공식 `codex sandbox setup --elevated --user ... --codex-home ...` 명령을 remediation으로 반환했다. 보안 이벤트 채널을 검사할 수 없다는 경고가 있어 AppLocker/WDAC 차단으로 확정하지 않는다. 실행 정책은 `Undefined`이며, 이는 `CreateProcess ... blocked by policy`와 별개의 설정이다. 시스템 보안 정책은 바꾸지 않았다.
+
+`where.exe pwsh` 및 `Get-Command pwsh -All`은 Codex 런타임의 WindowsApps PowerShell을 첫 경로로 선택하며 일반 MSI PowerShell 7은 설치되어 있지 않다. Codex CLI 도움말과 `codex doctor`에서 고정 셸 실행파일을 지정하는 공식 설정은 확인되지 않았다. PowerShell 설치만으로 Codex가 그 셸을 선택한다고 간주하지 않는다. 자동 복구 하네스는 표준 MSI 위치가 실제 존재할 때만 Codex 자식 프로세스의 PATH 앞에 그 디렉터리를 추가하고, 선택된 경로를 `REPAIRING` 이벤트에 기록하도록 변경했다.
+
+Codex 복구 호출은 이제 각 회차에 분리된 임시 Git worktree에서 `workspace-write`로 실행한다. Codex는 전체 저장소를 검색하고 전체 로그 사본 및 오류 스크린샷을 조사하며 해당 worktree 안에서 직접 소스·기존 테스트를 수정하고 지정된 Python으로 관련 pytest를 실행한다. supervisor는 실제 Git diff를 수집하고 소스 2개 및 지정된 테스트 3개 외의 수정, stage, commit 또는 새 파일을 거부한다. 이후 기존 별도 검증 worktree에서 기준 재생, 지정 회귀 pytest, 후보 재생과 차등 비교를 계속 수행하고 통과한 커밋만 실제 작업 브랜치로 fast-forward한다. 다섯 번의 수정 예산, 실패 분류, BLOCKED handoff JSON은 유지했다.
+
+Codex 내부 명령 실행은 아직 재검증할 수 없다. elevated sandbox 재설정과 PowerShell MSI 설치는 관리자 세션에서 사용자 실행이 필요해 결과를 기다리는 중이다. 이후 Codex 앱을 완전히 재시작한 뒤 `codex doctor`, 실제 shell/Git/소스·로그·스크린샷 읽기, 직접 파일 수정 및 pytest, 하네스 diff 수집과 재실행을 순서대로 검증해야 한다. 현재 Codex 0.172.0 실행부의 PowerShell 탐색은 [Codex 이슈 #18937](https://github.com/openai/codex/issues/18937)의 WindowsApps `pwsh.exe` 경로 문제와 유사하며, elevated process launch 실패 사례는 [이슈 #9062](https://github.com/openai/codex/issues/9062)에도 보고되어 있다. 현재 머신의 doctor 출력은 별도로 elevated sandbox 미프로비저닝을 지목한다.
+
+새 임시 worktree 및 자율 에이전트 수집 흐름을 포함한 `tests/test_harness`는 KR `.venv-kr`에서 48개가 통과했다. 전체 10,376개 회귀는 변경 파일의 관련 범위에 직접 닿지 않아 이번 실행에서는 다시 돌리지 않았다. 예약 작업 KR 전환과 N150 운영 종료는 실제 Codex 패치·재실행 검증 전까지 보류한다.

@@ -4,6 +4,11 @@ import re
 
 ERROR = re.compile(r"Traceback \(most recent call last\)|\| (?:ERROR|CRITICAL) \|.*|차분화 우주 중지[^\r\n]*")
 REPAIR_FILES = {"tasks/weekly/divergent_universe.py", "tools/localization/du_recognition.py"}
+REPAIR_TEST_FILES = {
+    "tests/test_tasks/test_divergent_stage_recovery.py",
+    "tests/test_tasks/test_divergent_stale_cycle.py",
+    "tests/test_localization/test_du_replay.py",
+}
 PROTECTED = ("du_observer", "prepare_korean_fresh_exploration", "def check_korean_settlement",
              "def finish_korean_run", "self.result =", "record_completed_run", "M7A_N150_VERIFY_SAVED")
 PYTEST = ["tests/test_tasks/test_divergent_stage_recovery.py",

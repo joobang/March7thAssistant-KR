@@ -21,6 +21,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 from threading import Lock, Thread
 import time
 import uuid
@@ -144,6 +145,31 @@ def no_patch_category(detail):
     return "model_declined_or_unspecified"
 
 
+def codex_failure_category(log, exit_code):
+    if any(term in log for term in ("blocked by policy", "createprocess", "sandbox", "실행 정책")):
+        return "execution_environment_blocked"
+    if "usage limit" in log or "rate limit" in log:
+        return "codex_usage_limited"
+    if exit_code:
+        return "codex_cli_failed"
+    return "model_declined_or_unspecified"
+
+
+def codex_environment(powershell_candidates=None):
+    environment = os.environ.copy()
+    if os.name == "nt":
+        candidates = powershell_candidates or (
+            Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "PowerShell/7/pwsh.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/PowerShell/7/pwsh.exe",
+        )
+        for executable in candidates:
+            if executable.is_file():
+                environment["PATH"] = f"{executable.parent};{environment.get('PATH', '')}"
+                environment["M7_CODEX_PWSH"] = str(executable)
+                break
+    return environment
+
+
 def load(path, default=None):
     try:
         return json.loads(path.read_text(encoding="utf-8-sig"))
@@ -225,7 +251,8 @@ def valid_patch(patch, content=divergent):
     for line in patch.splitlines():
         if line.startswith("diff --git "):
             header = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", line)
-            if not header or header[1] != header[2] or header[1] not in content.REPAIR_FILES:
+            allowed = content.REPAIR_FILES | getattr(content, "REPAIR_TEST_FILES", set())
+            if not header or header[1] != header[2] or header[1] not in allowed:
                 return False
             names.add(header[1])
         elif line.startswith(("new file mode", "deleted file mode", "rename ", "copy ", "GIT binary patch",
@@ -590,9 +617,16 @@ class Harness:
                     process.terminate()
                     process.wait(timeout=10)
 
-    def repair_prompt(self, folder, reason, base, retry, feedback):
+    def repair_prompt(self, folder, reason, base, retry, feedback, *, workspace=None, evidence=None):
         prompt = (ROOT / self.content.PROMPT).read_text(encoding="utf-8")
         sections = [prompt, f"Failure: {reason}\nRoom: {self.room} Objective: {self.objective}\nBase: {base}"]
+        if workspace:
+            sections.append(
+                f"Agent workspace: {workspace}\nEvidence directory: {evidence}\nPython interpreter: {self.python}\n"
+                "Inspect and edit the repository directly in the agent workspace. Run relevant pytest files "
+                "with the exact Python interpreter above. Do not stage or commit. The supervisor collects "
+                "your real Git diff and independently validates it before applying anything."
+            )
         for name in ("task-tail.log", "gui.log", "progress.jsonl"):
             if excerpt := read_tail(folder / name):
                 sections.append(f"--- {name} ---\n{excerpt}")
@@ -628,48 +662,69 @@ class Harness:
             trial = folder / f"repair-{first + retry + 1:02d}"
             trial.mkdir()
             request = trial / "repair-request.txt"
-            request.write_text(self.repair_prompt(folder, reason, base, retry, feedback), encoding="utf-8")
+            agent_root = Path(tempfile.gettempdir()) / f"march7th-codex-{self.run[:8]}-{trial.name}"
+            git("worktree", "add", "--detach", str(agent_root), base, root=self.root)
+            evidence = agent_root / ".harness" / "codex-evidence"
+            evidence.mkdir(parents=True, exist_ok=True)
+            for name in ("task-tail.log", "gui.log", "progress.jsonl", *[image.name for image in images]):
+                source = folder / name
+                if source.is_file():
+                    shutil.copyfile(source, evidence / name)
+            request.write_text(self.repair_prompt(
+                folder, reason, base, retry, feedback, workspace=agent_root, evidence=evidence), encoding="utf-8")
             patch = trial / "repair.diff"
-            command = [codex, "-a", "never", "exec", "--sandbox", "read-only", "--ignore-user-config",
-                       "--ephemeral", "-C", str(self.root), "-o", str(patch)]
+            summary = trial / "agent-summary.txt"
+            command = [codex, "-a", "never", "exec", "--sandbox", "workspace-write", "--ignore-user-config",
+                       "--ephemeral", "-C", str(agent_root), "-o", str(summary)]
             model, effort = self.codex_settings.current()
             if model:
                 command.extend(("--model", model))
             if effort:
                 command.extend(("-c", f"model_reasoning_effort={json.dumps(effort)}"))
-            if images:
-                command.extend(("--image", *map(str, images)))
+            copied_images = [evidence / image.name for image in images]
+            if copied_images:
+                command.extend(("--image", *map(str, copied_images)))
             command.extend(("--", "-"))
+            environment = codex_environment()
             self.record("REPAIRING", f"Codex에 근본 원인과 패치 요청 ({retry + 1}/{remaining})", artifact=folder.name,
-                        model=model or "CLI 기본 모델", reasoning_effort=effort or "CLI 기본 추론")
+                        model=model or "CLI 기본 모델", reasoning_effort=effort or "CLI 기본 추론",
+                        codex_pwsh=environment.get("M7_CODEX_PWSH", "Codex PATH 기본값"))
             try:
                 with request.open("rb") as input_file:
-                    code = self.run_command(command, trial / "codex.log", self.limits["codex_seconds"], stdin=input_file)
+                    code = self.run_command(command, trial / "codex.log", self.limits["codex_seconds"], stdin=input_file,
+                                            env=environment)
                 log = read_tail(trial / "codex.log", 12000).casefold()
                 if "you’ve hit your usage limit" in log or "you've hit your usage limit" in log:
                     reason = "Codex 사용량 한도에 도달했습니다. 한도가 풀리면 저장된 오류에서 재개할 수 있습니다."
                     self.record("REPAIR_DEFERRED", reason, artifact=folder.name)
                     raise Blocked(reason)
                 if code:
-                    raise RepairRetry(f"Codex CLI 종료 코드 {code}")
-                response = patch.read_text(encoding="utf-8") if patch.is_file() else ""
-                candidate = response.strip()
-                if not candidate:
-                    raise RepairRetry("Codex가 패치 파일을 반환하지 않았습니다.")
-                if candidate == "NO_PATCH" or candidate.startswith("NO_PATCH:"):
-                    detail = candidate.partition(":")[2].strip()[:500]
-                    raise RepairRetry(f"Codex가 NO_PATCH를 반환했습니다. {detail}".rstrip(),
+                    raise RepairRetry(f"Codex CLI 종료 코드 {code}: {log[-700:]}",
+                                      category=codex_failure_category(log, code))
+                staged = git("diff", "--cached", "--name-only", root=agent_root)
+                untracked = git("ls-files", "--others", "--exclude-standard", root=agent_root)
+                changed = git("diff", "HEAD", "--name-only", root=agent_root).splitlines()
+                allowed = self.content.REPAIR_FILES | getattr(self.content, "REPAIR_TEST_FILES", set())
+                if staged or untracked or not set(changed) <= allowed:
+                    raise RepairRetry("Codex가 허용 목록 밖 파일을 만들거나 수정했습니다.",
+                                      category="repair_scope_rejected")
+                candidate = subprocess.check_output(
+                    ["git", "diff", "--binary", "HEAD"], cwd=agent_root).decode("utf-8")
+                if not candidate.strip():
+                    detail = read_tail(summary, 2000).strip() or "Codex가 실제 소스 변경을 만들지 않았습니다."
+                    if detail.startswith("NO_PATCH:"):
+                        detail = detail.partition(":")[2].strip()
+                    raise RepairRetry(f"Codex가 실제 파일 변경을 만들지 않았습니다. {detail}".rstrip(),
                                       category=no_patch_category(detail))
+                patch.write_text(candidate, encoding="utf-8")
                 if not valid_patch(candidate, self.content):
                     raise RepairRetry("diff 형식 또는 허용 수정 범위 검증 실패")
-                if not response.endswith("\n"):
-                    with patch.open("ab") as stream:
-                        stream.write(b"\n")
                 self.validate_repair(folder, trial, patch, base)
                 return retry + 1
             except (RepairRetry, CommandTimeout) as error:
                 failure = str(error)
-                category = getattr(error, "category", None)
+                category = getattr(error, "category", None) or (
+                    "codex_timeout" if isinstance(error, CommandTimeout) else None)
                 self.record("REPAIR_FAILED", failure, artifact=folder.name, repair_failure=category)
                 diagnostics = [f"Previous repair failed: {failure}"]
                 if category:
@@ -679,6 +734,12 @@ class Harness:
                         diagnostics.append(f"{name}:\n{excerpt}")
                 feedback = "\n\n".join(diagnostics)
                 (trial / "feedback.txt").write_text(feedback, encoding="utf-8")
+            finally:
+                try:
+                    git("worktree", "remove", "--force", str(agent_root), root=self.root)
+                except (OSError, subprocess.SubprocessError):
+                    self.record("REPAIR_WORKTREE_CLEANUP_FAILED", "Codex 임시 작업본 정리에 실패했습니다.",
+                                artifact=folder.name, repair_workspace=str(agent_root))
         raise Blocked(f"Codex 복구 한도 도달: {failure}")
 
     def validate_repair(self, folder, trial, patch, base):

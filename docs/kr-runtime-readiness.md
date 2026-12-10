@@ -38,6 +38,18 @@ PR #6 실패 기록의 27개 중 이름이 유지된 26개가 통과했다. 나�
 
 GPT-6 Luna도 같은 작업 디렉터리에서 시작됐으며, 첫 저장소 확인 명령은 같은 Windows 실행 정책에 의해 거부됐다. KR 루프백 대시보드는 인증 `/api/status` 요청에 HTTP 200과 이관 이벤트 65개를 반환했고, 미인증 요청에는 HTTP 401을 반환했다.
 
+## Codex 복구 진단 후속 작업
+
+관리자 GUI 결과 파일의 `admin`, `ready`, `shutdown`은 모두 참이다. Codex CLI는 `C:\Users\tkarn\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe`, 버전 0.172.0이다. 기본 셸 `powershell.exe`는 Windows PowerShell 5.1이며 실행 정책은 모든 범위에서 `Undefined`다. PowerShell 7 MSI 및 Microsoft PowerShell Appx 패키지는 발견하지 못했다. `where.exe pwsh`와 `Get-Command pwsh -All`은 Codex 런타임의 `C:\Program Files\WindowsApps\OpenAI.CodexPrimaryRuntime...\dependencies\native\powershell\pwsh.exe`를 선택한다. 이 경로가 현재 CLI 프로세스의 PATH 첫 항목이다. Windows 11 Pro build 26200에서 AppLocker 및 Code Integrity 로그의 일치 항목은 없었다.
+
+Codex 명령 도구의 반환은 OS 실행 파일 예외 코드가 아니라 `CreateProcess ... Rejected("... blocked by policy")`다. 따라서 이 증거만으로 AppLocker/WDAC 차단이라고 결론내릴 수 없다. 셸 선택 경로는 이슈 #18937 및 그 후속 보고에 나온 WindowsApps PowerShell 실행 문제와 유사하다. 현재 선택된 파일은 Microsoft PowerShell의 Appx 패키지 경로가 아니라 Codex 런타임 패키지 경로이므로 완전히 같은 설치 구성을 입증하지는 못했다. 이슈 #9062의 Windows sandbox 재등록 사례도 참고했지만 사용자 세션에서 sandbox 재등록 또는 앱 재시작은 수행하지 않았다. 이슈 #30024는 다른 오류 코드(1312)를 보고하고 #30742는 MSIX PowerShell DLL 로드 오류를 다뤄 현재 오류와 동일하다고 볼 증거가 없다.
+
+기존 20번째 하네스 실패의 `NO_PATCH`는 Codex가 repository shell 명령을 호출했으나 정책 거부를 받고 반환했다. 보존된 OCR 로그는 5/13 전투에서 목표 (0, 3)이 약 12분 동안 유지되어 감시 제한에 도달한 걸 보여준다. 오류 스크린샷에는 같은 진행도와 전투 HUD가 있지만 최종 오류 화면은 담기지 않았다. 기존 프롬프트 발췌에 호출부가 있었으나 `process_battle_stage` 본문은 빠져 있었다. `repair_source`가 해당 구현을 우선 포함하도록 수정했다. 제한된 상태에서 실제 전투 로직 패치를 만들 근거는 아직 부족하므로 전투 알고리즘은 바꾸지 않았다.
+
+복구 프롬프트는 명령 실행 정책 오류를 코드 원인으로 오인하지 말고 반복 시도를 중지한 뒤 첨부 증거로 계속 분석하도록 개선했다. `NO_PATCH` 실패에는 실행 환경 차단, 소스 문맥 누락, 런타임 증거 부족, 허용 범위 문제, 일반 거절을 구조화해 기록한다. 기존 다섯 번의 수정 예산과 분기당 검증 흐름은 유지했다. `BLOCKED` 실행은 회차, 구역·목표, 소스 SHA, 작업 브랜치, 저장된 재개 단계와 증거 파일 목록을 `.harness/<run>-handoff.json`에 남기도록 했다. 실제 Dot 서비스 인계는 연결되어 있지 않다. 하네스 검사 36개가 통과했다.
+
+PowerShell 7 MSI 설치본이 없는 것은 확인했지만, Codex 런타임이 PATH 앞에 자체 WindowsApps 셸을 넣으므로 MSI 설치만으로 선택 셸이 바뀐다고 입증할 수 없다. 현재 Codex app/CLI에서는 공식 `shell` executable override를 확인하지 못했다. WindowsApps 셸 선택과 명령 실행이 해결될 때까지 실제 Codex 패치 검증 및 예약 작업 전환은 보류한다.
+
 로컬 develop 통합 후 실제 KR 디렉터리에서 차분화 재생·하네스·구역 복구·작업 UI·인지 불가 보호 검사를 묶어 510개가 통과했다. 설치 공통 OCR 언어 범위 변경의 관련 검사도 통합 후 2개 통과했다.
 
 기존 최고 권한 예약 작업 두 개는 여전히 N150을 가리킨다. 관리자 GUI 검사 결과는 관리자 권한으로 다시 확인했다. Codex 실제 패치 및 하네스 재실행이 검증될 때까지 예약 작업 경로는 전환하지 않는다.

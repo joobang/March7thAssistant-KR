@@ -187,6 +187,60 @@ def test_repair_source_prioritizes_door_implementations_with_line_numbers(tmp_pa
     assert "1961:         process_door_body()" in excerpt
 
 
+def test_repair_source_includes_battle_stage_implementation(tmp_path):
+    path = tmp_path / "divergent_universe.py"
+    lines = [f"line_{index}" for index in range(2200)]
+    lines[1750] = "    def process_battle_stage(self, *, station_override=None):"
+    lines[1760] = "        battle_stage_body()"
+    lines[1900] = "    def process_korean_battle_approach(self, window, turn):"
+    lines[1910] = "        korean_battle_body()"
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    excerpt = runner.repair_source(path, "구역 또는 전투 목표 진행 정지", 4, room=[5, 13])
+
+    assert "1751:     def process_battle_stage(self, *, station_override=None):" in excerpt
+    assert "1761:         battle_stage_body()" in excerpt
+    assert "1901:     def process_korean_battle_approach(self, window, turn):" in excerpt
+    assert "1911:         korean_battle_body()" in excerpt
+
+
+@pytest.mark.parametrize(("detail", "category"), [
+    ("本地仓库读取命令被策略拦截", "execution_environment_blocked"),
+    ("缺少 process_battle_stage 实现及调用方", "source_context_unavailable"),
+    ("缺少错误截图和最终日志", "runtime_evidence_insufficient"),
+    ("无法生成范围内的安全修复", "repair_scope_rejected"),
+    ("NO_PATCH", "model_declined_or_unspecified"),
+])
+def test_no_patch_failure_categories(detail, category):
+    assert runner.no_patch_category(detail) == category
+
+
+def test_blocked_handoff_preserves_resume_context_and_evidence(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.root = tmp_path / "checkout"
+    harness.run = "a" * 32
+    harness.attempt = 20
+    harness.room = [5, 13]
+    harness.objective = [0, 3]
+    (harness.data / f"{harness.run}-20").mkdir()
+    (harness.data / f"{harness.run}-20/task-tail.log").write_text("watchdog stopped", encoding="utf-8")
+    harness.save_recovery({"phase": "repair", "attempt": 20, "room": [5, 13], "objective": [0, 3]})
+    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: {
+        "branch": "fix/isolated-check", "rev-parse": "a1b2c3d4",
+    }[args[0]])
+
+    harness.save_blocked_handoff("Codex execution was blocked")
+
+    handoff = runner.load(harness.data / f"{harness.run}-handoff.json")
+    assert handoff["attempt"] == 20
+    assert handoff["room"] == [5, 13]
+    assert handoff["objective"] == [0, 3]
+    assert handoff["recovery"]["phase"] == "repair"
+    assert handoff["evidence"] == ["task-tail.log"]
+    assert handoff["sha"] == "a1b2c3d4"
+
+
 def test_repair_prompt_allows_read_only_repository_search():
     prompt = (runner.ROOT / "tools/test_harness/repair_prompt.txt").read_text(encoding="utf-8")
 
@@ -204,7 +258,7 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
     harness.room = harness.objective = None
     harness.check = lambda: None
     events = []
-    harness.record = lambda state, message, **_fields: events.append((state, message))
+    harness.record = lambda state, message, **fields: events.append((state, message, fields))
     monkeypatch.setattr(runner.shutil, "which", lambda _name: "codex")
     monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "commit" if args[0] == "rev-parse" else "")
     for name in runner.divergent.REPAIR_FILES:
@@ -245,8 +299,10 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
     assert all("observed error" in prompt and "source context" in prompt for prompt in prompts)
     assert "no mode evidence" in prompts[1]
     assert "OCR regression detail" in prompts[2]
-    assert [state for state, _ in events] == [
+    assert [state for state, _, _ in events] == [
         "REPAIRING", "REPAIR_FAILED", "REPAIRING", "REPAIR_FAILED", "REPAIRING"]
+    assert "NO_PATCH" in events[1][1]
+    assert events[1][2]["repair_failure"] == "runtime_evidence_insufficient"
     assert (folder / "repair-01/repair.diff").read_text(encoding="utf-8").startswith("NO_PATCH")
 
 
@@ -365,9 +421,11 @@ def test_new_failed_attempt_gets_fresh_repair_budget(tmp_path):
         harness.store.db.close()
 
 
-def test_resume_does_not_start_fresh_if_no_exploration_is_available(tmp_path):
+def test_resume_does_not_start_fresh_if_no_exploration_is_available(tmp_path, monkeypatch):
     harness = runner.Harness.__new__(runner.Harness)
     harness.data = tmp_path
+    harness.root = tmp_path
+    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "test-value")
     harness.run = "b" * 32
     harness.attempt = 1
     harness.continuing = True

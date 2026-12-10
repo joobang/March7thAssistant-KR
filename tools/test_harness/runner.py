@@ -49,6 +49,10 @@ class Blocked(Exception):
 class RepairRetry(Exception):
     """A failed candidate that can be revised without restarting the GUI."""
 
+    def __init__(self, message, *, category=None):
+        super().__init__(message)
+        self.category = category
+
 
 class CommandTimeout(Blocked):
     pass
@@ -96,7 +100,10 @@ def repair_source(path, reason, retry, room=None):
         # Door stalls need the implementations, not just the call sites. Keep
         # these excerpts ahead of generic matches so the context budget cannot
         # accidentally omit them on a late repair attempt.
-        door_methods = ("detect_random_door", "open_korean_door", "process_random_door")
+        door_methods = (
+            "detect_random_door", "open_korean_door", "process_random_door",
+            "process_battle_stage", "process_battle_stage_finish", "process_korean_battle_approach",
+        )
         for index, line in enumerate(lines):
             if any(line.startswith(f"    def {name}(") for name in door_methods):
                 selected_start = max(0, index - 20)
@@ -121,6 +128,20 @@ def repair_source(path, reason, retry, room=None):
         previous = index
     excerpts.append("[End of excerpts. Omitted lines are unchanged.]")
     return "\n".join(excerpts)
+
+
+def no_patch_category(detail):
+    text = detail.casefold()
+    if any(term in text for term in ("blocked by policy", "sandbox", "createprocess", "execution policy",
+                                     "沙箱拒绝", "策略拦截", "执行策略")):
+        return "execution_environment_blocked"
+    if any(term in text for term in ("source", "function", "caller", "implementation", "实现", "调用方")):
+        return "source_context_unavailable"
+    if any(term in text for term in ("screenshot", "log", "traceback", "evidence", "截图", "日志", "证据")):
+        return "runtime_evidence_insufficient"
+    if any(term in text for term in ("scope", "allowed", "safe patch", "范围", "安全修复")):
+        return "repair_scope_rejected"
+    return "model_declined_or_unspecified"
 
 
 def load(path, default=None):
@@ -637,7 +658,8 @@ class Harness:
                     raise RepairRetry("Codex가 패치 파일을 반환하지 않았습니다.")
                 if candidate == "NO_PATCH" or candidate.startswith("NO_PATCH:"):
                     detail = candidate.partition(":")[2].strip()[:500]
-                    raise RepairRetry(f"Codex가 NO_PATCH를 반환했습니다. {detail}".rstrip())
+                    raise RepairRetry(f"Codex가 NO_PATCH를 반환했습니다. {detail}".rstrip(),
+                                      category=no_patch_category(detail))
                 if not valid_patch(candidate, self.content):
                     raise RepairRetry("diff 형식 또는 허용 수정 범위 검증 실패")
                 if not response.endswith("\n"):
@@ -647,8 +669,11 @@ class Harness:
                 return retry + 1
             except (RepairRetry, CommandTimeout) as error:
                 failure = str(error)
-                self.record("REPAIR_FAILED", failure, artifact=folder.name)
+                category = getattr(error, "category", None)
+                self.record("REPAIR_FAILED", failure, artifact=folder.name, repair_failure=category)
                 diagnostics = [f"Previous repair failed: {failure}"]
+                if category:
+                    diagnostics.append(f"Failure category: {category}")
                 for name in ("repair.diff", "validation.log", "candidate.log"):
                     if excerpt := read_tail(trial / name, 4500):
                         diagnostics.append(f"{name}:\n{excerpt}")
@@ -737,6 +762,26 @@ class Harness:
 
     def save_recovery(self, recovery):
         put(self.recovery_path(), recovery)
+
+    def save_blocked_handoff(self, reason):
+        recovery = load(self.recovery_path(), {})
+        folder = self.data / f"{self.run}-{self.attempt}"
+        evidence = [name for name in ("task-tail.log", "gui.log", "error.png", "sample-0.png",
+                                      "sample-1.png", "progress.jsonl") if (folder / name).is_file()]
+        put(self.data / f"{self.run}-handoff.json", {
+            "state": "BLOCKED",
+            "run": self.run,
+            "attempt": self.attempt,
+            "root": str(self.root),
+            "branch": git("branch", "--show-current", root=self.root),
+            "sha": git("rev-parse", "HEAD", root=self.root),
+            "reason": reason,
+            "room": getattr(self, "room", None),
+            "objective": getattr(self, "objective", None),
+            "recovery": recovery,
+            "evidence": evidence,
+            "next_action": "Resolve the recorded blocker, inspect the listed evidence, then resume this saved run.",
+        })
 
     def previous_recovery(self, previous):
         if not self.continuing:
@@ -925,6 +970,11 @@ class Harness:
             state, reason = "BLOCKED", str(error)
         result = {"state": state, "reason": reason, "run": self.run, "attempt": self.attempt, "at": stamp()}
         put(self.data / "result.json", result)
+        if state == "BLOCKED":
+            try:
+                self.save_blocked_handoff(reason)
+            except (OSError, subprocess.SubprocessError) as error:
+                self.record("HANDOFF_SAVE_FAILED", str(error))
         self.record(state, reason, room=getattr(self, "room", None),
                     objective=getattr(self, "objective", None),
                     last_progress=getattr(self, "last_progress", None),

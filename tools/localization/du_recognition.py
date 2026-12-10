@@ -107,6 +107,7 @@ PROBES = {
     "curio_confirm": Probe(crop(1660, 948, 93, 49), (Label("confirm", "确认", "확인"),), True),
     "discard_confirm": Probe(crop(1695, 948, 69, 50), (Label("discard", "丢弃", "버리기"),), True),
     "station_confirm": Probe(crop(561, 937, 794, 60), (Label("confirm", "确定", "확인"),), True),
+    "talent_confirm": Probe(crop(551, 942, 805, 62), (Label("confirm", "确认", "확인"),), True),
     **{f"station_{i}": Probe(area, STATIONS, True) for i, area in enumerate(STATION_AREAS, 1)},
 }
 
@@ -159,6 +160,7 @@ KOREAN_AREAS.update({
     "curio_confirm": n150_area(845, 650, 150, 78),
     "discard_confirm": n150_area(845, 650, 150, 78),
     "station_confirm": n150_area(320, 648, 372, 82),
+    "talent_confirm": n150_area(551, 635, 405, 82),
     "station_1": n150_area(345, 374, 111, 181),
     "station_2": n150_area(480, 374, 128, 181),
     "station_3": n150_area(624, 374, 124, 181),
@@ -170,7 +172,7 @@ KOREAN_AREAS.update({
 # explicit verified override until a Korean success report is captured.
 VERIFIED_KOREAN = {
     "title": {"mask", "equation", "blessing", "curio", "wish", "next_station", "event", "station_card",
-              "shop", "workbench"},
+              "shop", "workbench", "talent"},
     "stage": {"plane_1", "plane_2", "plane_3", "battle", "elite", "wealth", "event", "forge", "shop",
               "boss", "reward", "rest", "abnormal", "blank"},
     "mode": {"normal", "cycle"},
@@ -186,7 +188,7 @@ VERIFIED_KOREAN = {
     **{group: {label.id for label in PROBES[group].labels} for group in (
         "lobby_start", "lobby_missions", "mission_page", "mode_page", "launch", "party", "world_entry",
         "close_popup", "wish_confirm", "card_confirm", "card_upgrade", "event_confirm", "loot", "disconnect",
-        "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm",
+        "equation_confirm", "blessing_confirm", "curio_confirm", "station_confirm", "talent_confirm",
     )},
     **{f"station_{index}": {"battle", "elite", "event", "reward", "wealth", "shop", "forge", "boss", "rest", "abnormal", "blank"}
        for index in range(1, 4)},
@@ -202,6 +204,7 @@ KOREAN_GUARDS = {
     "station_confirm": ("title", "next_station"),
     "card_confirm": ("title", "station_card"),
     "event_confirm": ("title", "event"),
+    "talent_confirm": ("title", "talent"),
 }
 
 

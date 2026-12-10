@@ -821,6 +821,11 @@ class DivergentUniverse:
                     self.process_korean_title("mask", frame)
                     time.sleep(0.35)
                     continue
+                close_popup = frame.find("close_popup", "close")
+                if close_popup and auto.click_element_with_pos(close_popup[1]):
+                    last_progress = time.monotonic()
+                    time.sleep(0.35)
+                    continue
                 if (isinstance(frame.find("mask_level_close", "close"), tuple)
                         and self.check_click_close(frame)):
                     last_progress = time.monotonic()

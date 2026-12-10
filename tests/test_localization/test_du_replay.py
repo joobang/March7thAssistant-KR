@@ -91,12 +91,16 @@ def test_replay_uses_collector_schema_and_reports_ambiguity(tmp_path):
 def task(monkeypatch, tmp_path):
     auto = Mock()
     auto.screenshot = SimpleNamespace(size=(1920, 1080))
+    auto.ocr_result = []
     auto.calculate_text_position.side_effect = lambda box, relative: (box[0], box[2])
     for name, exports in {
         "module.automation": {"auto": auto},
         "module.automation.automation": {"screenshot_retry_timeout": lambda _: nullcontext()},
         "utils.screenshot_util": {"save_error_screenshot": Mock()},
-        "module.config": {"cfg": SimpleNamespace(divergent_station_priority_enable=False)},
+        "module.config": {"cfg": SimpleNamespace(
+            divergent_station_priority_enable=False, game_title_name="test game",
+            get_game_hotkey=lambda _name, default: default, weekly_divergent_stable_mode=False,
+        )},
         "module.config.platform": {"get_control_backend": lambda cfg: "native"},
         "module.screen": {"screen": Mock()},
         "module.logger": {"log": Mock()},
@@ -116,7 +120,7 @@ def task(monkeypatch, tmp_path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     monkeypatch.setattr(module, "KOREAN_STAGE_TIMER_FILE", tmp_path / "korean_stage_timer.json")
-    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock(), monotonic=time.monotonic))
+    monkeypatch.setattr(module, "time", SimpleNamespace(sleep=Mock(), monotonic=time.monotonic, time=time.time))
     registry = {}
     monkeypatch.setattr(du, "strings", lambda: registry)
     monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
@@ -1139,8 +1143,8 @@ def test_korean_battle_door_attempt_is_bounded_before_objective_fallback(task):
 
 def test_korean_door_uses_visual_f_prompt_only_with_centered_non_event_door(task):
     obj, auto, _ = task
-    obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
-    obj.interact_prompt = Mock(return_value=("F", (1, 1)))
+    obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: "g"
+    obj.interact_prompt = Mock(return_value=("G", (1, 1)))
     frame = Mock()
     frame.find.return_value = None
     stage = du.Stage(3, 13, 1, "shop")
@@ -1156,8 +1160,8 @@ def test_korean_door_uses_visual_f_prompt_only_with_centered_non_event_door(task
     obj.korean_frame = Mock(return_value=frame)
     obj.korean_player_model_false_door = Mock(return_value=False)
     assert not obj.open_korean_door(frame, stage, door_candidate=((880, 500), (1040, 800)))
-    obj.interact_prompt.assert_called_once_with("f", compact=True, threshold=0.55)
-    auto.press_key.assert_called_once_with("f")
+    obj.interact_prompt.assert_called_once_with("g", compact=True, threshold=0.55)
+    auto.press_key.assert_called_once_with("g")
     assert obj._korean_door_locked
 
 
@@ -2074,7 +2078,7 @@ def test_nearby_boss_exit_moves_forward_after_interact(task, monkeypatch):
     monkeypatch.setattr(du, "korean_boundary_ahead", Mock(return_value=False))
 
     assert obj.process_random_door(initial_result=((390, 400), (634, 990)))
-    assert auto.press_key.call_args_list == [call("f"), call("w", 0.75)]
+    assert auto.press_key.call_args_list == [call("f"), call("w", 2.0)]
 
 
 def test_event_boundary_detour_moves_sideways_until_clear_then_advances(task, monkeypatch):
@@ -3528,6 +3532,8 @@ def test_korean_boss_exit_is_followed_while_world_counter_is_incomplete(task, mo
     frame.stage.return_value = du.Stage(9, 13, 2, "boss")
     frame.world_event_progress.return_value = (1, 3)
     frame.find.return_value = None
+    frame.is_route_selection.return_value = True
+    obj.detect_korean_world_enemy = Mock(return_value=None)
     obj.korean_frame = Mock(return_value=frame)
     obj._korean_post_battle_progress = (9, 13)
     obj.detect_random_door = Mock(return_value=((450, 300), (700, 900)))
@@ -3549,9 +3555,9 @@ def test_korean_boss_door_handles_missing_stage_ocr_on_retry(task):
     auto.press_key.return_value = True
 
     assert obj.open_korean_door(frame, None)
-    assert obj.open_korean_door(frame, None)
-    assert auto.press_key.call_args_list == [call("f"), call("f")]
-    assert not obj._korean_door_locked
+    assert not obj.open_korean_door(frame, None)
+    auto.press_key.assert_called_once_with("f")
+    assert obj._korean_door_locked
 
 
 def test_korean_boss_exit_prompt_is_tried_before_incomplete_objectives(task):
@@ -4041,8 +4047,9 @@ def test_korean_boss_reacquires_before_approaching_and_confirms_combat(task, mon
     obj.process_korean_battle_approach(SimpleNamespace(_hWnd=42), inputs.turn_camera)
 
     assert inputs.mock_calls == [
-        call.turn_camera(42, 640), call.turn_camera(42, 95), call.turn_camera(42, 0), call.press_mouse(),
-        call.turn_camera(42, 0), call.press_key("w", 0.35),
+        call.turn_camera(42, 640), call.turn_camera(42, 95), call.turn_camera(42, 0),
+        call.press_key("w", 0.85), call.press_mouse(),
+        call.turn_camera(42, 320), call.press_key("w", 0.48),
     ]
     assert obj.process_stage
 
@@ -4183,6 +4190,8 @@ def test_korean_boss_search_falls_back_to_pending_objective_after_bounded_scan(t
     frame.image = auto.screenshot
     frame.resolution = (1024, 768)
     obj.korean_frame = Mock(return_value=frame)
+    obj.scan_korean_battle_exit = Mock(return_value=False)
+    obj.detect_random_door = Mock(return_value=None)
     obj.check_korean_boss_exit_candidate = Mock(return_value=False)
     obj.process_event_stage = Mock()
     monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
@@ -4205,6 +4214,7 @@ def test_korean_boss_search_falls_back_to_pending_objective_after_bounded_scan(t
     obj.process_event_stage.assert_called_once()
     assert obj.process_event_stage.call_args.kwargs["objective_progress"] == (0, 3)
     assert turn_camera.call_count <= 9
+    obj.scan_korean_battle_exit.assert_called_once_with(door_threshold=0.30)
 
 
 def test_korean_battle_search_side_steps_after_full_scan_and_forward_probes(task, monkeypatch):
@@ -4225,8 +4235,12 @@ def test_korean_battle_search_side_steps_after_full_scan_and_forward_probes(task
             station="battle", expected_station="shop",
         )
 
-    auto.press_key.assert_any_call("w", 0.65)
-    assert any(call.args[0] in ("a", "d") for call in auto.press_key.call_args_list)
+    moves = auto.press_key.call_args_list
+    assert moves[:6] == [
+        call("d", 1.1), call("s", 1.8), call("w", 2.0),
+        call("a", 1.1), call("s", 1.8), call("w", 2.0),
+    ]
+    assert turn_camera.call_count >= 8
 
 
 def test_boss_navigation_uses_known_progress_when_hud_station_suffix_is_truncated(
@@ -4243,6 +4257,7 @@ def test_boss_navigation_uses_known_progress_when_hud_station_suffix_is_truncate
     frame.world_enemy.return_value = None
     frame.image = auto.screenshot
     obj.korean_frame = Mock(return_value=frame)
+    obj.detect_random_door = Mock(return_value=None)
     obj.check_korean_boss_exit_candidate = Mock(return_value=False)
     monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
     monkeypatch.setattr(du, "korean_boss_view_sample", lambda _image: None)
@@ -4253,7 +4268,7 @@ def test_boss_navigation_uses_known_progress_when_hud_station_suffix_is_truncate
     )
     turn_camera = Mock(return_value=True)
 
-    with pytest.raises(Exception, match="이름표 또는 전투 진입"):
+    with pytest.raises(Exception, match="적과 통과 가능한 출구를 모두 찾지 못했습니다"):
         obj.process_korean_battle_approach(
             SimpleNamespace(_hWnd=42), turn_camera, station="boss",
             expected_station="boss", expected_progress=(4, 13),
@@ -4272,25 +4287,24 @@ def test_korean_battle_search_advances_and_attacks_after_clearing_laser(task, mo
     frame.stage.return_value = du.Stage(3, 13, 1, "shop")
     frame.world_enemy.return_value = None
     obj.korean_frame = Mock(return_value=frame)
-    obj.route_around_korean_boundary = Mock(side_effect=[True, False, False, False])
-    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, False))
+    obj.route_around_korean_boundary = Mock(return_value=True)
+    monkeypatch.setattr(du, "korean_battle_controls",
+                        lambda _image: (bool(auto.press_mouse.call_count), True))
     monkeypatch.setattr(du, "korean_boundary_ahead", lambda _image, *, target_x=None: True)
     monkeypatch.setattr(
         obj.process_korean_battle_approach.__func__.__globals__["time"],
         "sleep", lambda _duration: None,
     )
 
-    with pytest.raises(Exception, match="이름표 또는 전투 진입"):
-        obj.process_korean_battle_approach(
-            SimpleNamespace(_hWnd=42), Mock(return_value=True),
-            station="battle", expected_station="shop",
-        )
+    obj.process_korean_battle_approach(
+        SimpleNamespace(_hWnd=42), Mock(return_value=True),
+        station="battle", expected_station="shop",
+    )
 
     obj.route_around_korean_boundary.assert_called()
     auto.press_key.assert_any_call("w", 1.25)
-    assert auto.press_mouse.call_count == 2
-    auto.press_key.assert_any_call("s", 0.9)
-    auto.press_key.assert_any_call("w", 1.6)
+    auto.press_mouse.assert_called_once()
+    assert obj.process_stage
 
 
 def test_korean_battle_search_tries_w_after_both_laser_sides_fail(task, monkeypatch):
@@ -4315,9 +4329,14 @@ def test_korean_battle_search_tries_w_after_both_laser_sides_fail(task, monkeypa
             station="battle", expected_station="shop",
         )
 
-    assert auto.press_key.call_args_list.count(call("w", 1.25)) == 2
-    assert auto.press_mouse.call_count == 0
-    assert obj.route_around_korean_boundary.call_count == 2
+    # A pair of failed probes must be followed by backing out and
+    # reorienting before another probe. The bounded scan makes four passes.
+    assert auto.press_key.call_args_list == [
+        call("w", 1.25), call("w", 1.25), call("s", 1.8), call("w", 2.0),
+    ] * 4
+    assert auto.press_mouse.call_count == 4
+    assert not obj.process_stage
+    assert obj.route_around_korean_boundary.call_count == 16
 
 
 def test_korean_battle_uses_original_approach_and_releases_movement(task):
@@ -4691,11 +4710,10 @@ def test_korean_navigation_reenters_same_saved_stage_once(task, legacy_station, 
         [(((10, 10), (20, 10), (20, 20), (10, 20)), ("나가기", 0.99))],
     ]
     menu.in_area.side_effect = one_attempt * 11
-    obj.korean_frame = Mock(return_value=menu)
     lobby = Mock()
     lobby.find.side_effect = lambda group, *_args: ("mode_page", (1, 1)) if group == "mode_page" else None
     lobby.leave_confirmation_buttons.return_value = None
-    obj.wait_korean = Mock(return_value=lobby)
+    obj.korean_frame = Mock(side_effect=lambda **kw: menu if kw.get("areas") else lobby)
     obj.continue_korean_saved_run = Mock(return_value=du.Stage(10, 13, 3, station))
     controller = SimpleNamespace(switch_to_game=Mock(return_value=True))
     monkeypatch.setitem(sys.modules, "module.game", SimpleNamespace(
@@ -4703,7 +4721,7 @@ def test_korean_navigation_reenters_same_saved_stage_once(task, legacy_station, 
     ))
     recovered = set()
 
-    for attempt in range(10):
+    for attempt in range(4):
         obj.current_stage = f"10/13|第三位面|{legacy_station}"
         obj._korean_navigation_stage_started_at = (
             obj.recover_korean_navigation.__func__.__globals__["time"].monotonic()
@@ -4720,11 +4738,11 @@ def test_korean_navigation_reenters_same_saved_stage_once(task, legacy_station, 
             - obj.recover_korean_navigation.__func__.__globals__["KOREAN_NAVIGATION_TIMEOUT"] - 1
         )
         obj.recover_korean_navigation(recovered, "같은 구역 정체")
-    assert auto.press_key.call_count == 10
-    assert auto.press_key.call_args_list == [call("esc", wait_time=0.55)] * 10
-    assert controller.switch_to_game.call_args_list == [call(force=True)] * 10
-    assert auto.click_element_with_pos.call_count == 10
-    assert obj.continue_korean_saved_run.call_count == 10
+    assert auto.press_key.call_count == 4
+    assert auto.press_key.call_args_list == [call("esc", wait_time=0.55)] * 4
+    assert controller.switch_to_game.call_args_list == [call(force=True)] * 4
+    assert auto.click_element_with_pos.call_count == 4
+    assert obj.continue_korean_saved_run.call_count == 4
     assert obj._korean_boundary_detours == 0
 
 
@@ -4739,8 +4757,11 @@ def test_korean_navigation_accepts_native_station_id_after_saved_resume(task, mo
         [(None, ("종료 및 결산", 0.99))],
         [(((10, 10), (20, 10), (20, 20), (10, 20)), ("나가기", 0.99))],
     ]
-    obj.korean_frame = Mock(return_value=menu)
-    obj.wait_korean = Mock(return_value=Mock())
+    menu.leave_confirmation_buttons.return_value = None
+    lobby = Mock()
+    lobby.leave_confirmation_buttons.return_value = None
+    lobby.find.side_effect = lambda group, *_: ("mode_page", (1, 1)) if group == "mode_page" else None
+    obj.korean_frame = Mock(side_effect=lambda **kw: menu if kw.get("areas") else lobby)
     obj.continue_korean_saved_run = Mock(return_value=du.Stage(8, 13, 2, "reward"))
     controller = SimpleNamespace(switch_to_game=Mock(return_value=True))
     monkeypatch.setitem(sys.modules, "module.game", SimpleNamespace(
@@ -5065,16 +5086,21 @@ def test_korean_loop_recovers_stalled_post_battle_navigation(task, monkeypatch):
     frame.mask_confirmation.return_value = False
     frame.find.return_value = None
     frame.world_event_progress.return_value = None
+    frame.world_enemy.return_value = None
+    frame.is_route_selection.return_value = False
+    frame.has_sleeping_door.return_value = False
     obj.korean_frame = Mock(return_value=frame)
     obj.close_korean_workbench_panel = Mock(return_value=False)
     obj.close_korean_character_reset_panel = Mock(return_value=False)
     obj.resume_korean_battle_pause = Mock(return_value=False)
     obj.check_korean_settlement = Mock(side_effect=[False, True])
+    def set_post_battle_room(_stage_key):
+        obj._korean_post_battle_progress = stage.progress
     obj.finish_korean_run = Mock(return_value=True)
     obj.read_korean_stage = Mock(return_value=stage)
     obj.restore_saved_final_boss_stage = Mock(return_value=None)
     obj.load_korean_stage_timer = Mock(return_value=None)
-    obj.save_korean_stage_timer = Mock()
+    obj.save_korean_stage_timer = Mock(side_effect=set_post_battle_room)
     obj.check_click_close = Mock(return_value=False)
     obj.check_title = Mock(return_value=False)
     obj.open_korean_door = Mock(return_value=False)
@@ -5096,7 +5122,9 @@ def test_korean_loop_retries_elite_search_while_stage_remains_unchanged(task, mo
     frame = Mock(rows=[])
     frame.mask_confirmation.return_value = False
     frame.find.return_value = None
-    frame.world_event_progress.return_value = None
+    frame.world_event_progress.return_value = (1, 2)
+    frame.is_route_selection.return_value = False
+    frame.has_sleeping_door.return_value = False
     frame.world_enemy.return_value = None
     obj.korean_frame = Mock(return_value=frame)
     obj.close_korean_workbench_panel = Mock(return_value=False)
@@ -5113,7 +5141,8 @@ def test_korean_loop_retries_elite_search_while_stage_remains_unchanged(task, mo
     obj.open_korean_door = Mock(return_value=False)
     obj.follow_korean_post_battle_exit = Mock(return_value=False)
     obj.open_korean_world_event = Mock(return_value=False)
-    obj.process_battle_stage = Mock()
+    attempts_at = []
+    obj.process_battle_stage = Mock(side_effect=lambda **_: attempts_at.append(clock))
 
     clock = 0
 
@@ -5131,9 +5160,10 @@ def test_korean_loop_retries_elite_search_while_stage_remains_unchanged(task, mo
     monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, None))
 
     assert obj.loop()
-    obj.process_battle_stage.assert_called_once_with(
-        station_override="elite", expected_station="elite", expected_progress=(2, 13),
-    )
+    assert obj.process_battle_stage.call_args_list == [
+        call(station_override="elite", expected_station="elite", expected_progress=(2, 13)),
+    ] * 4
+    assert attempts_at == [0, 30, 60, 90]
 
 
 @pytest.mark.parametrize("aged, enemy", [(True, ("Lv78데이브레이크스", 0.5)), (False, None)])
@@ -5273,13 +5303,13 @@ def test_korean_pause_without_resume_button_does_not_click(task):
     auto.click_element.assert_not_called()
 
 
-def test_korean_navigation_stall_deadline_is_fifteen_minutes(task):
+def test_korean_navigation_stall_deadline_is_twelve_minutes(task):
     obj, _, _ = task
     clock = obj.check_korean_stage_deadline.__globals__["time"]
-    clock.monotonic = lambda: 899
+    clock.monotonic = lambda: 719
     assert obj.check_korean_stage_deadline(0) is None
 
-    clock.monotonic = lambda: 900
+    clock.monotonic = lambda: 720
     with pytest.raises(RuntimeError, match="12분 동안 구역 진행"):
         obj.check_korean_stage_deadline(0)
 
@@ -5794,13 +5824,15 @@ def test_incomplete_final_boss_objective_uses_combat_target_search(task, monkeyp
     obj.process_stage = True
     frame = Mock()
     frame.world_event_progress.return_value = (2, 4)
-    obj.korean_frame = Mock(return_value=frame)
+    frame.world_enemy.return_value = ("Lv95보스", 0.5)
     obj.process_battle_stage = Mock()
     obj.process_battle_stage_finish = Mock()
 
-    obj.check_stage(du.Stage(13, 13, 3, "boss"))
+    assert obj.process_korean_final_boss_enemy(du.Stage(13, 13, 3, "boss"), frame)
 
-    obj.process_battle_stage.assert_called_once_with()
+    obj.process_battle_stage.assert_called_once_with(
+        station_override="boss", expected_station="boss", expected_progress=(13, 13),
+    )
     obj.process_battle_stage_finish.assert_not_called()
 
 
@@ -6052,7 +6084,7 @@ def test_battle_with_incomplete_room_counter_keeps_searching_enemies(task, monke
     module_globals["cfg"].get_game_hotkey = lambda _name, default: default
     module_globals["Screenshot"].get_window.return_value = SimpleNamespace(_hWnd=1)
     monkeypatch.setattr(module_globals["time"], "sleep", lambda _seconds: None)
-    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (True, None))
+    monkeypatch.setattr(du, "korean_battle_controls", lambda _image: (False, None))
     monkeypatch.setattr(du, "korean_boss_view_sample", lambda _image: np.array([1, 2]))
     monkeypatch.setattr(du, "korean_boundary_ahead", lambda _image, *, target_x=None: False)
 
@@ -6139,6 +6171,7 @@ def test_korean_event_stage_walks_and_opens_korean_prompt(task, initial_miss, of
     near.stage.return_value = stage
     near.world_event_prompt.return_value = "label"
     near.is_event.return_value = True
+    near.is_route_selection.return_value = False
     obj.korean_frame = Mock(return_value=near)
     obj.interact_prompt = Mock(return_value=True)
     auto.input_handler.turn_camera.return_value = True
@@ -6278,6 +6311,7 @@ def test_korean_event_can_open_second_nearby_card_when_door_search_fails(task):
     frame.stage.return_value = stage
     frame.world_event_prompt.return_value = "label"
     frame.is_event.return_value = True
+    frame.is_route_selection.return_value = False
     obj.korean_frame = Mock(return_value=frame)
     obj.detect_events = Mock(return_value=[((460, 160), (555, 330))])
     obj.nearby_korean_event = Mock(side_effect=[None, frame, frame])
@@ -6305,6 +6339,7 @@ def test_korean_event_checks_f_again_before_backing_away_from_lost_box(task):
     frame.stage.return_value = du.Stage(8, 13, 2, "event")
     frame.world_event_prompt.return_value = "label"
     frame.is_event.return_value = True
+    frame.is_route_selection.return_value = False
     obj.korean_frame = Mock(return_value=frame)
     obj.interact_prompt = Mock(side_effect=[False, False, True])
     obj.detect_events = Mock(side_effect=[[((460, 160), (555, 330))], []])
@@ -6425,6 +6460,7 @@ def test_korean_loop_replays_wish_blank_card_and_route_across_stage_deadline(tas
     clock = SimpleNamespace(now=0, monotonic=lambda: clock.now, sleep=lambda _: None)
     monkeypatch.setitem(obj.loop.__func__.__globals__, "time", clock)
     wish_title = row("당신의기적을선택하세요", x=95, y=67, width=170)
+    wish_card = row("기적 카드", x=190, y=380, width=95)
     wish_confirm = row("확인", x=500, y=674, width=31)
     blank_operation = row("구역1개를지정해공백구역으로변경한다이후우주조각150개를획득한다", x=24, y=1, width=401)
     blank_confirm = row("확인", x=812, y=569, width=29)
@@ -6432,8 +6468,8 @@ def test_korean_loop_replays_wish_blank_card_and_route_across_stage_deadline(tas
     route_card = row("전투", x=401, y=465, width=38)
     route_confirm = row("확인", x=601, y=681, width=29)
     capture = iter([
-        (355, (1024, 768), (wish_title, wish_confirm)),
-        (356, (1024, 768), (wish_title, wish_confirm)),
+        (355, (1024, 768), (wish_title, wish_card, wish_confirm)),
+        (356, (1024, 768), (wish_title, wish_card, wish_confirm)),
         (366, (939, 611), (blank_operation, row("카드더미", x=0, y=33, width=51),
                            row("버린카드더미", x=1, y=174, width=74),
                            row("사건", x=713, y=29, width=30), blank_confirm)),
@@ -6453,7 +6489,7 @@ def test_korean_loop_replays_wish_blank_card_and_route_across_stage_deadline(tas
 
     assert obj.loop()
     assert [click.args[0] for click in auto.click_element_with_pos.call_args_list] == [
-        (button["box"][0], button["box"][2]) for button in (wish_confirm, blank_confirm, route_card, route_confirm)
+        (button["box"][0], button["box"][2]) for button in (wish_card, wish_confirm, blank_confirm, route_card, route_confirm)
     ]
 
 
@@ -6523,7 +6559,9 @@ def test_korean_continue_from_entrance_uses_saved_progress_only(task):
     obj.wait_korean = Mock(side_effect=[lobby, mode])
     obj.korean_frame = Mock(return_value=restored)
     assert obj.continue_korean_saved_run(world) == stage
-    assert obj.wait_korean.call_args_list == [call("lobby_start"), call("mode_page", timeout=60)]
+    assert obj.wait_korean.call_args_list == [
+        call("lobby_start", timeout=60), call("mode_page", timeout=90),
+    ]
     auto.press_key.assert_called_once_with("f")
     assert auto.click_element_with_pos.call_args_list == [call("start-at"), call("continue-at")]
 

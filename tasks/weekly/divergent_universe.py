@@ -990,7 +990,12 @@ class DivergentUniverse:
                     initial_battle_exit_probes.add(stage.progress)
                     if self.try_korean_battle_exit(frame, stage, timeout=25):
                         continue
-                if battle_room and saved_battle_action == "combat":
+                verified_post_battle = (
+                    battle_room
+                    and stage.progress == self._korean_post_battle_progress
+                    and not visible_enemy and not sleeping_door
+                )
+                if battle_room and saved_battle_action == "combat" and not verified_post_battle:
                     now = time.monotonic()
                     stalled = self.korean_stage_stall_due(korean_stage_started_at, now, in_combat=False)
                     if now >= next_korean_battle_approach_at and (
@@ -3873,7 +3878,8 @@ class DivergentUniverse:
                 return
             if getattr(self, "_korean_boundary_route_cleared_at", 0.0) > cleared_before:
                 return
-            raise KoreanSearchExhausted("적과 통과 가능한 출구를 모두 찾지 못했습니다.")
+            if not incomplete_boss_objective:
+                raise KoreanSearchExhausted("적과 통과 가능한 출구를 모두 찾지 못했습니다.")
 
         if station == "boss" and incomplete_boss_objective:
             log.info(
@@ -4484,7 +4490,8 @@ class DivergentUniverse:
         if (stage and du.stage_route(stage.station) == "battle"
                 and stage.progress == getattr(self, "_korean_post_battle_door_rejected_progress", None)):
             return False
-        # The HUD counter alone cannot establish whether the door offers F.
+        key = cfg.get_game_hotkey("hotkey_interact", "f")
+        # The HUD counter alone cannot establish whether the door offers interaction.
         prompt = frame.find("world_door", "open") if stage else None
         candidate_near_center = False
         if door_candidate and auto.screenshot:
@@ -4505,7 +4512,7 @@ class DivergentUniverse:
         )
         if (not prompt and stage and candidate_near_center
                 and du.stage_route(stage.station) not in ("event", "forge")
-                and self.interact_prompt("f", compact=True, threshold=visual_prompt_threshold)):
+                and self.interact_prompt(key, compact=True, threshold=visual_prompt_threshold)):
             # Korean OCR often misses the small door label even when the F
             # prompt is visible. Only accept the visual prompt when a door
             # detector already confirmed a door in this same approach loop.
@@ -4515,7 +4522,6 @@ class DivergentUniverse:
         if not stage and not self.current_stage:
             # On resume, the small room header may fail OCR while the completed
             # counter and exact door prompt remain readable.
-            key = cfg.get_game_hotkey("hotkey_interact", "f")
             progress = frame.world_event_progress()
             if (frame.find("world_door", "open") and progress and progress[0] == progress[1]
                     and self.interact_prompt(key, compact=True, threshold=0.55)):
@@ -4584,7 +4590,6 @@ class DivergentUniverse:
             self._korean_events_complete = False
             log.info(f"어디로나 문 상호작용 {max_attempts}회가 실패해 잠금 처리하고 남은 목표 탐색을 계속합니다.")
             return False
-        key = cfg.get_game_hotkey("hotkey_interact", "f")
         if auto.press_key(key) is False:
             raise RuntimeError("어디로나 문의 상호작용 키를 보내지 못했습니다.")
         self._korean_door_attempts = progress, attempts + 1

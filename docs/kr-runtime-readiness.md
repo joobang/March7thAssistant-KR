@@ -84,4 +84,16 @@ CLI가 알려준 `--approve-for-me`와 `--sandbox`는 함께 지정할 수 없�
 
 20번째 실패 자료를 재확인한 결과, 기존 설명의 일부가 서로 다른 실행 증거를 혼합하고 있었다. 당시 백업한 20번째 타임라인/로그는 2026-12-10 11:10경 4/13 보스 구역에서 전투가 아닌 상태로 12분 watchdog에 걸려 탐사를 나갔다 재시도한 경로를 기록한다. `last-normal.png`와 `sample-1.png`도 4/13 보스 접근 화면이다. 별도 `error_2026-12-09_03-51-43.png`는 5/13 HUD 화면이므로 해당 20번째 실패의 캡처로 볼 수 없다. 이 스크린샷에는 계정 식별값도 표시되어 있어 실제 Codex에 전달하지 않았다. 기존 5회 실패의 `NO_PATCH` 원인은 Codex가 저장소 검색·읽기 셸 명령을 실행하지 못한 것이었다. 새 CLI 환경에서 같은 실제 `Harness.repair()` 경로로 20번째 로그, 전체 관련 소스, 호출부와 식별값을 가린 4/13 캡처를 다시 조사했다. Codex는 화면의 보스 이름표와 OCR 로그의 미인식 차이를 잠재 원인으로 지목했지만, `world_enemy()` 진입 여부 및 저장 재진입 직후 로그가 없어 원인을 확정하지 않았고 코드나 테스트를 변경하지 않았다. 재진입 이후 로그가 `['&', '1Y도H']`에서 끊겨 당시 화면 상태를 입증하지 못한다. 이는 실행 차단이 아니라 근거 부족에 따른 안전한 무패치 판정이다. `process_battle_stage` 직접 결함 또는 게임을 다시 실행하지 않는 안전한 재현은 확인되지 않았다.
 
-이번 실행은 Codex 자동수정 경로와 임시 프로젝트 재실행을 검증했지만 실제 게임 재실행은 하지 않았다. 20번째 재조사는 근거에 따른 무패치로 종료했다. 실제 운영 GUI의 KR 경로 전환 및 예약 작업 동작 검증은 별도로 남아 있다. 전체 10,376개 회귀는 기존 완료 결과를 유지하며 이번에는 관련 하네스 48개를 다시 실행했다.
+당시에는 Codex 자동수정 경로와 임시 프로젝트 재실행까지 검증했으며, 실제 운영 GUI의 KR 경로 전환과 전체 회귀 검증은 아래 최종 준비 기록에서 완료했다.
+
+## 2026-12-10 최종 준비 검증
+
+관리자 PowerShell에서 `apply-kr-task-switch.ps1` 실행이 성공했다. `March7thAssistantNoUAC`와 기존 호환 이름 `March7thN150Dashboard`의 실제 action 및 작업 디렉터리는 KR 체크아웃이며 두 작업 모두 Enabled/Ready, 최근 실행 결과 0이다. NoUAC 안전 `main.py --version` 스모크도 결과 0이었다. 작업 전 XML은 `.harness/kr-task-switch/admin-backup-20261210-183242`에 보존했다. KR GUI 관리자 스모크는 앞서 `ready`, `shutdown`, `admin` 참으로 확인했다.
+
+대시보드 8765는 예약 작업이 실행한 KR `.venv-kr` Python의 `tools.test_harness.runner`를 통해 서비스 중이다. 비인증 `/api/status`는 401, 저장된 로컬 자격으로 인증한 요청은 200이다. 인증 응답에서 기존 이관된 실행의 이벤트 49개와 `BLOCKED` 항목을 읽었다. N150 프로젝트 디렉터리, 원본 실행자료와 migration backup은 삭제하지 않았다. 예약 작업 action/cwd, 로그인 바로가기 및 실행 중인 프로젝트 프로세스를 확인했고 활성 N150 경로는 발견하지 못했다. 작업 이름에는 기존 launcher 호환성을 위해 `N150` 문자열만 남아 있으며 실행 경로는 KR이다.
+
+운영 `.harness/codex-settings.json`은 `gpt-6-luna` / `high`로, 검증된 Codex CLI는 0.175.0이다. 운영 호출은 격리 실증과 같은 `codex exec --approve-for-me --ignore-user-config --ephemeral -C <isolated-worktree>` 흐름을 쓴다. Python은 정확한 KR `.venv-kr` 경로이며 Codex가 임시 작업본의 실제 Git diff를 만들고 감독기가 검증한다. 기본 `max_repairs: 5`, 오류별 재개 카운터, `NO_PATCH` 원인 분류 및 `BLOCKED` handoff JSON은 그대로다. Dot 외부 연계는 구성하지 않았다.
+
+최신 로컬 `develop` 전체 회귀는 10,405개를 수집해 10,388개 통과, 17개 건너뜀, 실패 0이었다(56분 57초, 경고 89개). pytest 종료 시 전역 임시 폴더의 `pytest-current` 링크 삭제가 PermissionError를 남겼지만 테스트 실행은 완료됐다. 코드 테스트 대상은 통합된 develop HEAD `55617d0d`였다. 이후에는 이 기록 문서만 갱신했다. `main`은 `7a1c5bd0` 그대로이며 원격 변경은 없다.
+
+최종 운영 준비: **READY_FOR_AUTOMATION**. 차분화 우주 게임 완주나 20번째 게임 오류 재실행은 시작하지 않았다. 20번째 로그 원인 수정은 후속 안정화 작업으로 남긴다.

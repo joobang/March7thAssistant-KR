@@ -3548,10 +3548,11 @@ def test_korean_boss_exit_is_followed_while_world_counter_is_incomplete(task, mo
     obj.process_random_door.assert_called_once_with(initial_result=((450, 300), (700, 900)))
 
 
-def test_korean_boss_door_handles_missing_stage_ocr_on_retry(task):
+@pytest.mark.parametrize("saved_stage", ["9/13|第三位面|首领", "9/13|3|boss"])
+def test_korean_boss_door_handles_missing_stage_ocr_on_retry(task, saved_stage):
     obj, auto, _ = task
     obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
-    obj.current_stage = "9/13|第三位面|首领"
+    obj.current_stage = saved_stage
     frame = Mock()
     frame.find.side_effect = lambda group, *args: ("open", (1, 2)) if group == "world_door" else None
     frame.world_event_progress.return_value = (1, 3)

@@ -4533,9 +4533,11 @@ class DivergentUniverse:
                 self._korean_unknown_stage_door_attempts = attempts + 1
                 log.info(f"구역 HUD 인식 없이 완료 {progress[0]}/{progress[1]}와 출구 안내를 확인해 F 입력 ({attempts + 1}/2)")
                 return True
-        station = stage.station if stage else (
-            du.legacy_station_id(self.current_stage.rsplit("|", 1)[-1]) if self.current_stage else None
-        )
+        if stage:
+            station = stage.station
+        else:
+            saved_station = self.current_stage.rsplit("|", 1)[-1]
+            station = saved_station if saved_station in du.STATION_BY_ID else du.legacy_station_id(saved_station)
         stage_progress = stage.progress if stage else frame.truncated_boss_progress()
         in_event = du.stage_route(station) in ("event", "forge")
         event_progress = frame.world_event_progress() if in_event or station in ("reward", "boss") else None

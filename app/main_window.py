@@ -319,6 +319,10 @@ class MainWindow(FluentWindow):
         self._finishStartup()
 
     def _finishStartup(self):
+        # Managed N150 sessions wait for the harness to request the task.
+        # Interactive startup dialogs can obstruct that unattended session.
+        if os.environ.get("M7A_N150_GUI_SESSION_DIR"):
+            return
         # 记住的自动对话是后台功能，不能依赖用户打开工具箱。
         if (sys.platform == 'win32' and cfg.get_value('autoplot_remember_enable', False)
                 and cfg.get_value('autoplot_enable', False)):

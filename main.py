@@ -256,6 +256,12 @@ def parse_args():
 
 args = parse_args()
 from module.accounts.runtime import configure_worker
+if os.environ.get("M7A_N150_GUI_SESSION_DIR"):
+    if args.task != "divergent" or args.workflow_name:
+        sys.exit("하네스는 차분화 우주 단일 실행만 지원합니다.")
+    args.account = None
+    args.after_finish = "None"
+    args.non_interactive = True
 configure_worker("workflow" if args.workflow_name else args.task or "main", args.account)
 
 desktop_twin_context = None
@@ -634,6 +640,9 @@ def run_sub_task(action, task_override=None):
     success = True
     from tools.localization.runtime import game_language
     korean_du = action in {"divergent", "divergentloop", "divergenttemp"} and game_language(cfg) == "ko_KR"
+    if os.environ.get("M7A_N150_GUI_SESSION_DIR") and (action != "divergent" or not korean_du):
+        log.error("하네스는 한국어 차분화 우주 단일 실행만 지원합니다.")
+        return False
     if korean_du:
         if get_control_backend(cfg) != "local":
             log.error("한국어 차분화 우주 테스트는 Windows PC 게임 창에서 실행해 주세요.")
@@ -678,9 +687,11 @@ def run_sub_task(action, task_override=None):
             return war.start(resume=mode == "temp")
 
     def divergent(mode=None):
-        universe = DivergentUniverse()
         if korean_du:
-            return universe.run_korean(resume=mode == "temp")
+            if mode == "loop":
+                return DivergentUniverse.repeat_korean()
+            return DivergentUniverse().run_korean(resume=mode == "temp")
+        universe = DivergentUniverse()
         if mode == "loop":
             _run_loop_task_with_telemetry("divergentloop", universe.start)
         elif mode == "temp":

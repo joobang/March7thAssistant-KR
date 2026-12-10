@@ -1,0 +1,15 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8765,
+  "allow": ["127.0.0.1/32"],
+  "startup_seconds": 120,
+  "gui_ready_seconds": 300,
+  "sample_seconds": 360,
+  "progress_seconds": 900,
+  "combat_seconds": 1080,
+  "total_seconds": 14400,
+  "max_attempts": 14,
+  "max_repairs": 5,
+  "codex_seconds": 1200,
+  "validation_seconds": 1200
+}

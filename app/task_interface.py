@@ -28,7 +28,7 @@ class TaskPage(PageScrollArea):
         window, model = interface.window_, interface.model
         self.setWidgetResizable(True)
         self.enableTransparentBackground()
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.view = QWidget()
         self.view.setObjectName("view")
         self.setWidget(self.view)

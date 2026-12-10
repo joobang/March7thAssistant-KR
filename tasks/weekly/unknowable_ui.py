@@ -79,6 +79,58 @@ def parse_stage(text):
 class Label:
     text: str
     point: tuple[int, int]
+    confidence: float = 1.0
+
+
+# Korean game OCR runs through the existing Korean RapidOCR model. Normalize
+# known shared labels and candidate Unknowable labels into upstream state IDs;
+# keep unknown card names intact until Korean screen captures confirm them.
+KOREAN_GAME_LABELS = {
+    "시뮬레이션 우주": "模拟宇宙", "차분화 우주": "差分宇宙", "인지 불가 영역": "不可知域",
+    "프랙털 아카이브": "分形档案", "용중집": "庸众集", "셉터": "权杖", "기물": "奇物",
+    "부품": "组件", "인재 관리 단계": "人才管理阶段", "난제 등급": "难题等级",
+    "난제 모드": "难题模式", "추가 난제": "追加难题", "연산 성향": "演算倾向",
+    "필살기": "终结技", "지속 피해": "持续伤害", "추가 공격": "追加攻击", "격파": "击破",
+    "전투": "战斗", "정예": "精英", "사건": "事件", "보상": "奖励", "재물": "财富",
+    "모험": "冒险", "상점": "商店", "주조": "铸造", "공백": "空白", "기연": "奇遇",
+    "보스": "首领", "우두머리": "首领", "휴식": "休整", "전환": "转化",
+    "영역": "区域", "구역": "区域", "지역": "区域", "확장 장치": "扩展装置",
+    "제1차원": "第一位面", "제2차원": "第二位面", "제3차원": "第三位面", "제4차원": "第四位面",
+    "제1위면": "第一位面", "제2위면": "第二位面", "제3위면": "第三位面", "제4위면": "第四位面",
+    "셉터 선택": "选择权杖", "부품 선택": "选择组件", "기물 선택": "选择奇物",
+    "스테이션 카드": "站点卡", "확인": "确认",
+    "취소": "取消", "선택": "选择", "캐릭터 목록": "角色列表", "프리셋 파티": "预设编队",
+    "프리셋 편성": "预设编队", "진행 중": "进行中", "진행 중인 대국 계속": "继续进度",
+    "메인 화면으로 돌아가기": "返回主界面", "점수 보상": "积分奖励", "계속": "继续",
+    "다음 행선지 선택": "选择下一站", "스테이션 카드 1장을 선택하세요": "选择站点卡",
+    "모델 재정비": "重整模型", "셉터 교체": "替换权杖", "부품 합성": "组件合成",
+    "부품 덮어쓰기": "组件覆写", "셉터 개조": "权杖改装", "개조 미리보기": "改装预览",
+    "최대 레벨": "已满级", "남은 횟수": "剩余次数", "추가 라운드 카운트": "额外轮次计数",
+    "확인하고 이동": "确认前往", "메인 화면": "主界面", "전투 실패": "战斗失败",
+    "도전 실패": "挑战失败", "전체 파티 전투 불능": "全队已倒下", "종료 및 정산": "结束并结算",
+    "탐사 종료": "结束探索", "정산 확인": "确认结算", "잠시 나가기": "暂离",
+    "도전 계속": "继续挑战", "탐사 계속": "继续探索", "게임 시작": "启动",
+}
+_KOREAN_GAME_LABELS_COMPACT = tuple(sorted(
+    ((re.sub(r"\s+", "", korean), chinese) for korean, chinese in KOREAN_GAME_LABELS.items()),
+    key=lambda item: len(item[0]), reverse=True,
+))
+
+
+def _korean_game_language():
+    from module.config import cfg
+    from tools.localization.runtime import game_language
+
+    return game_language(cfg) == "ko_KR"
+
+
+def _canonical_game_text(text, korean):
+    if not korean:
+        return text
+    value = re.sub(r"\s+", "", text)
+    for localized, source in _KOREAN_GAME_LABELS_COMPACT:
+        value = value.replace(localized, source)
+    return value
 
 
 @dataclass(frozen=True)
@@ -244,7 +296,7 @@ class Frame:
             labels.extend(Label(re.sub(r"\s", "", text), (
                 area[0]+round(sum(p[0] for p in box) / len(box)),
                 area[1]+round(sum(p[1] for p in box) / len(box)),
-            )) for box, (text, confidence) in (result or []) if confidence >= 0.50)
+            ), confidence) for box, (text, confidence) in (result or []) if confidence >= 0.50)
         frame.labels = tuple(labels)
         if frame.page == "unknown":
             # 场景背景复杂时全图可能漏掉左上角小字，用同一帧局部复核区域标题。
@@ -253,7 +305,7 @@ class Frame:
             frame.labels += tuple(Label(re.sub(r"\s", "", text), (
                 area[0]+round(sum(p[0] for p in box)/len(box)),
                 area[1]+round(sum(p[1] for p in box)/len(box)),
-            )) for box, (text, confidence) in result or [] if confidence >= .5)
+            ), confidence) for box, (text, confidence) in result or [] if confidence >= .5)
             frame.__dict__.pop("stage", None)
             frame.__dict__.pop("page", None)
         if (frame.page == "home" and frame.home_mode == "庸众集"
@@ -263,7 +315,7 @@ class Frame:
             frame.labels += tuple(Label(re.sub(r"\s", "", text), (
                 area[0]+round(sum(p[0] for p in box)/len(box)),
                 area[1]+round(sum(p[1] for p in box)/len(box)),
-            )) for box, (text, confidence) in result or [] if confidence >= .5)
+            ), confidence) for box, (text, confidence) in result or [] if confidence >= .5)
             frame.__dict__.pop("collection_cards", None)
         if frame.page in ("scepter", "component", "curio") and not frame.choices(""):
             # 翻牌时全图文字可能合并卡名和说明；仅重读同一帧的卡名区域。
@@ -272,7 +324,7 @@ class Frame:
             names = tuple(Label(re.sub(r"\s", "", text), (
                 area[0]+round(sum(p[0] for p in box)/len(box)),
                 area[1]+round(sum(p[1] for p in box)/len(box)),
-            )) for box, (text, confidence) in result or [] if confidence >= .5)
+            ), confidence) for box, (text, confidence) in result or [] if confidence >= .5)
             frame.labels = tuple(label for label in frame.labels
                                  if not (275 <= label.point[0] < 1645 and 440 <= label.point[1] < 525)) + names
         if frame.page in ("bench_synthesis", "bench_rewrite") and workbench_remaining(frame) is None:
@@ -281,13 +333,13 @@ class Frame:
             frame.labels += tuple(Label(re.sub(r"\s", "", text), (
                 area[0]+round(sum(p[0] for p in box)/len(box)),
                 area[1]+round(sum(p[1] for p in box)/len(box)),
-            )) for box, (text, confidence) in result or [] if confidence >= .5)
+            ), confidence) for box, (text, confidence) in result or [] if confidence >= .5)
         if frame.page == "setup" and frame.difficulty is None and frame.has("难题等级", contains=True):
             # 标题中的孤立数字（尤其是 1）容易被文本检测漏掉，定位后直接识别这一行。
             result = ocr.recognize_multi_lines(frame.crop((620, 125, 795, 180)), recognition_only=True)
             for _, (text, confidence) in result or []:
                 if confidence >= .8 and re.fullmatch(r"难题等级[0-6]", re.sub(r"\s", "", text)):
-                    frame.labels += (Label(re.sub(r"\s", "", text), (710, 153)),)
+                    frame.labels += (Label(re.sub(r"\s", "", text), (710, 153), confidence),)
         if frame.tomb_missing_on_home:
             # 复杂背景或暗化状态下全图 OCR 可能漏掉「谁人的陵寝」，对同一帧局部复核。
             area = (1040, 460, 1360, 580)
@@ -295,7 +347,7 @@ class Frame:
             frame.labels += tuple(Label(re.sub(r"\s", "", text), (
                 area[0]+round(sum(p[0] for p in box)/len(box)),
                 area[1]+round(sum(p[1] for p in box)/len(box)),
-            )) for box, (text, confidence) in result or [] if confidence >= .5)
+            ), confidence) for box, (text, confidence) in result or [] if confidence >= .5)
             frame.__dict__.pop("page", None)
         return frame
 
@@ -313,12 +365,17 @@ class Frame:
 
     def texts(self, area=WHOLE):
         left, top, right, bottom = area
-        return tuple(label for label in self.labels
-                     if left <= label.point[0] < right and top <= label.point[1] < bottom)
+        korean = _korean_game_language()
+        return tuple(Label(_canonical_game_text(label.text, korean), label.point, label.confidence)
+                     for label in self.labels
+                     if left <= label.point[0] < right and top <= label.point[1] < bottom
+                     and (not korean or label.confidence >= .80))
 
     def find(self, *targets, area=WHOLE, contains=False):
+        aliases = {"确认", "确定"} if any(text in ("确认", "确定") for text in targets) else set()
         return next((label for label in self.texts(area)
-                     if label.text in targets or contains and any(text in label.text for text in targets)), None)
+                     if label.text in targets or label.text in aliases
+                     or contains and any(text in label.text for text in targets)), None)
 
     def has(self, *targets, **kwargs):
         return self.find(*targets, **kwargs) is not None

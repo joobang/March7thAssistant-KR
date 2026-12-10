@@ -306,8 +306,8 @@ class UnknowableDomain:
 
         if game_language(cfg) == "ko_KR":
             raise UnknowableUnavailable(
-                "인지 불가 영역 자동 진행은 아직 중국어 게임 화면만 지원합니다. "
-                "한국어 화면 인식이 추가될 때까지 게임 입력을 보내지 않았습니다."
+                "인지 불가 영역의 한국어 화면 OCR 자료가 아직 없어 실행하지 않았습니다. "
+                "차분화 우주 자동화가 안정된 뒤 화면을 수집하고 지원을 추가할 예정입니다."
             )
         if self.mode not in ui.MODES:
             raise ValueError(f"unknowable_mode 必须为 {'、'.join(ui.MODES)}")

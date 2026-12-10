@@ -312,13 +312,45 @@ def test_development_failure_keeps_match(runtime, monkeypatch):
     auto.press_key.assert_not_called()
 
 
-def test_korean_game_screen_stops_before_sending_input(runtime, monkeypatch):
+@pytest.mark.parametrize(("korean", "source"), [
+    ("사건", "事件"), ("상점", "商店"), ("모험", "冒险"),
+    ("필살기", "终结技"), ("셉터 선택", "选择权杖"),
+])
+def test_korean_game_labels_map_to_known_source_labels(monkeypatch, korean, source):
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), [ui.Label(korean, (500, 500))])
+    assert frame.find(source) is not None
+
+
+def test_korean_game_stage_uses_normalized_labels(monkeypatch):
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), [
+        ui.Label("6/6 제3차원 구역-보스", (300, 35)),
+    ])
+    assert frame.stage == ui.Stage(3, 6, "首领")
+
+
+def test_korean_game_stage_from_live_ocr_text(monkeypatch):
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), [
+        ui.Label("*3/13제1차원-사건", (300, 35), .93),
+    ])
+    label = frame.find("事件", area=(0, 15, 650, 55), contains=True)
+    assert label is not None
+    assert label.text.endswith("第一位面-事件")
+
+
+def test_korean_game_ocr_rejects_low_confidence_labels(monkeypatch):
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
+    frame = ui.Frame(Image.new("RGB", (1920, 1080)), [ui.Label("사건", (500, 500), .79)])
+    assert frame.find("事件") is None
+
+
+def test_korean_game_does_not_start_unknowable_before_screen_ocr_is_ready(runtime, monkeypatch):
     module, _, _, _, auto = runtime
-    from tools.localization import runtime as localization_runtime
-    monkeypatch.setattr(localization_runtime, "game_language", lambda config: "ko_KR")
-    task = module.UnknowableDomain()
-    with pytest.raises(module.UnknowableUnavailable, match="한국어 화면 인식"):
-        task.start()
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
+    with pytest.raises(module.UnknowableUnavailable, match="한국어 화면 OCR 자료가 아직 없어 실행하지 않았습니다"):
+        module.UnknowableDomain().start()
     auto.press_key.assert_not_called()
     auto.click_element_with_pos.assert_not_called()
 

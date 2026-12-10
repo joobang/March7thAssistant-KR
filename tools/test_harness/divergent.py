@@ -13,6 +13,14 @@ TITLE = "차분화 우주 일반 연산"
 TASK = "divergent"
 MODULE = "tasks/weekly/divergent_universe.py"
 PROMPT = "tools/test_harness/repair_prompt.txt"
+SUCCESS = "13구역 완료, 정산, 보상 수령 및 복귀 확인"
+EVIDENCE = ("settled", "reward_received", "returned")
+
+
+def valid_room(room):
+    return (isinstance(room, (list, tuple)) and len(room) == 2
+            and all(type(value) is int for value in room)
+            and 1 <= room[0] <= room[1] == 13)
 
 
 def repairable(reason):
@@ -27,9 +35,7 @@ class Progress:
     def __init__(self, now, checkpoint=None):
         self.takeover = checkpoint is not None
         self.checkpoint = tuple(checkpoint) if checkpoint else None
-        if self.checkpoint and not (len(self.checkpoint) == 2
-                                    and all(type(value) is int for value in self.checkpoint)
-                                    and 1 <= self.checkpoint[0] <= self.checkpoint[1] == 13):
+        if self.checkpoint and not valid_room(self.checkpoint):
             raise CheckpointUnavailable("저장 구역 정보가 13구역 일반 연산과 일치하지 않습니다.")
         self.checkpoint_seen = False
         self.takeover_room = None

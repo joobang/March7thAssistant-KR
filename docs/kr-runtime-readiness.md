@@ -1,0 +1,31 @@
+# KR 실행 전환 검증 기록
+
+## 차분화 회귀 분류
+
+표의 테스트 이름은 `tests/test_localization/test_du_replay.py` 기준이다. 괄호 안의 숫자는 매개변수로 실행된 사례 수다.
+
+| 테스트 | 분류 | 원인과 확인 |
+| --- | --- | --- |
+| `test_nearby_boss_exit_moves_forward_after_interact`, `test_korean_boss_reacquires_before_approaching_and_confirms_combat` | 오래된 테스트 | 기존 이동 튜닝에서 변경된 전진 길이와 공격 전 접근 순서에 맞춰 입력 순서를 검증했다. |
+| `test_korean_boss_exit_is_followed_while_world_counter_is_incomplete` | 오래된 테스트 | 미완료 HUD와 별도로 적 이름표가 없으며, 문 입력 후 행선지 화면이 열리는 상태를 명시했다. |
+| `test_korean_boss_door_handles_missing_stage_ocr_on_retry` | 오래된 테스트 | 잘린 보스 HUD에서도 첫 입력은 허용한다. 같은 전투 구역에서 두 번째 맹목 입력을 막는 기존 한도를 확인했다. |
+| `test_korean_boss_search_falls_back_to_pending_objective_after_bounded_scan` | 코드 오류 | 출구 검사 실패 시 발생하는 예외가 보스의 미완료 목표 처리까지 가로막았다. 잠긴 문 및 적 판정은 유지하고 미완료 목표 분기에 도달하도록 했다. |
+| `test_korean_battle_search_side_steps_after_full_scan_and_forward_probes`, `test_boss_navigation_uses_known_progress_when_hud_station_suffix_is_truncated` | 오래된 테스트 | 측면 이동과 후진 후 재접근 순서, 유효한 부분 HUD를 가진 보스의 탐색과 탐색 소진 사유를 검사했다. |
+| `test_korean_battle_search_advances_and_attacks_after_clearing_laser`, `test_korean_battle_search_tries_w_after_both_laser_sides_fail` | 오래된 테스트 | 성공 사례는 우회 뒤 전진과 공격, 이후 전투 화면 판정을 검사한다. 실패 사례는 전진 두 번 후 후진·재정렬하는 네 번의 유한 탐색과 미성공 상태를 검사한다. |
+| `test_korean_battle_uses_original_approach_and_releases_movement`, `test_boss_navigation_backs_out_and_retries_w_when_screen_stays_static` | 오래된 테스트 | 한국어 OCR 목록 및 설정의 반환 타입을 맞췄다. 키를 놓는 순서와 후진 뒤 재접근 검사는 유지했다. |
+| `test_korean_navigation_reenters_same_saved_stage_once` (4), `test_korean_navigation_accepts_native_station_id_after_saved_resume`, `test_korean_continue_from_entrance_uses_saved_progress_only` | 오래된 테스트 | 직접 관측하는 로비 화면을 모의하고, 현재 구역 재입장 한도 네 번과 60·90초 대기 계약을 확인했다. |
+| `test_korean_loop_recovers_stalled_post_battle_navigation` | 코드 오류 및 모의 상태 누락 | 확인된 전투 후 구역에서도 조기 전투 분기가 출구 복구를 가로막았다. 같은 구역, 적 이름표 없음, 잠자는 문 없음 조건에서 출구 복구를 우선한다. |
+| `test_korean_loop_retries_elite_search_while_stage_remains_unchanged`, `test_korean_navigation_stall_deadline_is_fifteen_minutes` | 오래된 테스트 | 벽시계를 제공하고 미완료 정예 탐색의 30초 간격과 기존 12분 정체 경계를 확인했다. 정체 시간은 제품 코드에서 변경하지 않았다. |
+| `test_incomplete_final_boss_objective_uses_combat_target_search`, `test_battle_with_incomplete_room_counter_keeps_searching_enemies` | 오래된 테스트 | 최종 보스 이름표를 현재 진입점에 전달하고, 적을 탐색해야 하는 시나리오에 진행 중 전투 화면을 표시하지 않도록 모의 상태를 수정했다. |
+| `test_korean_event_stage_walks_and_opens_korean_prompt` (3), `test_korean_event_detection_miss_does_not_complete_stage` (2), `test_korean_event_escape_stops_when_door_appears_mid_route`, `test_korean_event_search_follows_detected_door_before_turning_camera`, `test_korean_event_can_open_second_nearby_card_when_door_search_fails`, `test_korean_event_checks_f_again_before_backing_away_from_lost_box` | 오래된 테스트 | 미구성 Mock이 행선지 화면으로 평가되거나 OCR 목록으로 반복됐다. 사건 화면과 비어 있는 OCR 값을 제공하고 입력, 경로 변경 및 미완료 상태 검증을 유지했다. |
+| `test_korean_loop_replays_wish_blank_card_and_route_across_stage_deadline` | 오래된 테스트 입력 | 기적 선택은 카드 제목을 읽은 뒤 확인을 누른다. 제목이 빠진 장면에 카드 OCR 행을 넣고 선택·확인·이동 순서를 검증했다. |
+
+32개에는 이미지 파일 누락이나 실제 게임 의존 때문에 실패한 사례가 없었다. 시각 출구 확인에 설정 키와 다른 기본 키가 사용되던 별도 코드 오류도 수정하고, 사용자 지정 키로 확인 및 입력을 실행하는 테스트로 유지했다.
+
+PR #6 실패 기록의 27개 중 이름이 유지된 26개가 통과했다. 나머지 하나는 현재 전투 출구 재시도 정책을 검증하는 `test_korean_battle_door_attempt_is_bounded_before_objective_fallback`으로 추적했다. 실제 OCR 행, 진행도가 없는 경우의 입력 금지, 첫 시도와 한도 이후 입력 금지를 함께 검사한다.
+
+## 실행 연결
+
+임시 저장소에서 테스트용 오류 PNG 수집, 시도별 호출 기록, 9/13 복구 기록 저장, 기준과 후보 pytest 실행, Git 패치와 fast-forward, 재실행 상태 기록을 검증했다. Windows 관리자 GUI와 실제 재실행은 별도 확인 대상이다. 이 검사에서 게임 입력이나 운영 소스 자동 수정은 사용하지 않았다.
+
+기존 최고 권한 예약 작업 두 개는 여전히 N150을 가리킨다. 관리자 검사의 UAC 요청은 Windows에서 취소를 반환했다. KR `.harness/kr-admin-smoke.ps1`은 관리자 PowerShell에서 실행하도록 준비된 GUI 시작·종료 검사이며, 성공 기록은 같은 폴더의 `kr-admin-smoke-result.json`에 저장된다. 운영 경로 변경은 관리자 GUI와 하네스 검증 이후에 진행한다.

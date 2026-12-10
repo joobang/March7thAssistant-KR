@@ -1124,13 +1124,17 @@ def test_korean_equation_selects_card_before_confirmation_is_enabled(task, monke
 
 
 def test_korean_battle_door_attempt_is_bounded_before_objective_fallback(task):
+    from PIL import Image
+
     obj, auto, _ = task
-    obj.open_korean_door.__func__.__globals__["cfg"].get_game_hotkey = lambda name, default: default
+    auto.screenshot = Image.new("RGB", (1024, 768))
+    set_ocr(auto, row("어디로나문", x=511, y=394, width=74))
     stage = du.Stage(1, 13, 1, "battle")
     obj._korean_door_attempts = (stage.progress, 0)
-    frame = Mock()
-    frame.find.side_effect = lambda group, *args: ("open", (1, 2)) if group == "world_door" else None
+    frame = du.KoreanFrame(auto)
 
+    assert not obj.open_korean_door(frame, None)
+    auto.press_key.assert_not_called()
     assert obj.open_korean_door(frame, stage)
     auto.press_key.assert_called_once_with("f")
     assert obj._korean_door_attempts == (stage.progress, 1)

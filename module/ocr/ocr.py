@@ -1,4 +1,5 @@
 import os
+from module.diagnostics import latency
 import io
 import sys
 import time
@@ -643,6 +644,7 @@ class OCR:
 
         return prefer_engine, use_dml, resolve_mode_for_engine(prefer_engine, use_dml_flag=use_dml)
 
+    @latency.traced("ocr_init_check")
     def instance_ocr(self, log_level: str = "error", force_cpu: bool = False, force_onnx: bool = False,
                      *, runtime_params=None):
         """实例化OCR，若ocr实例未创建，则创建之"""
@@ -787,19 +789,26 @@ class OCR:
                 self.ocr_time = 0.0
                 self.ocr_count = 0
 
+    @latency.traced("ocr_result_format")
     def convert_format(self, result):
         """转换OCR结果格式，返回统一的数据格式"""
         if result is None:
             return False
         return [[item['box'], (item['txt'], item['score'])] for item in result]
 
+    @latency.inference
     def _infer(self, img, recognition_only=False):
         if not recognition_only:
-            return self.ocr(img).to_json()
+            with latency.span("runtime_call"):
+                result = self.ocr(img)
+            with latency.span("ocr_result_json"):
+                return result.to_json()
         # 已定位的单行可直接进入识别模型，避免孤立数字被检测器漏掉。
         # 不切换 RapidOCR 的 use_det 属性，以免影响随后或并发的普通 OCR。
-        pixels = self.ocr.load_img(img)
-        result = self.ocr.recognize_txt([pixels])
+        with latency.span("image_prepare"):
+            pixels = self.ocr.load_img(img)
+        with latency.span("runtime_call"):
+            result = self.ocr.recognize_txt([pixels])
         height, width = pixels.shape[:2]
         box = [[0, 0], [width, 0], [width, height], [0, height]]
         return [{"box": box, "txt": text.strip(), "score": float(score)}
@@ -815,6 +824,7 @@ class OCR:
             return "x".join(str(dim) for dim in shape)
         return type(img).__name__
 
+    @latency.traced("ocr_request_return")
     def run(self, img, max_retries=3, *, recognition_only=False):
         """执行OCR识别，支持Image对象、文件路径和np.ndarray对象"""
         self.instance_ocr()

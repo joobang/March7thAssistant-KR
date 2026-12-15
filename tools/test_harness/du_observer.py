@@ -15,6 +15,26 @@ def enabled():
     return bool(os.environ.get("M7A_N150_GUI_SESSION_DIR"))
 
 
+def verify_room_once():
+    return verify_saved() and os.environ.get("M7A_N150_VERIFY_ROOM_ONCE") == "1"
+
+
+def observe_verification_room(stage, image, *, initial=False):
+    if not verify_room_once():
+        return False
+    progress = stage.progress if stage else None
+    if initial:
+        if progress != (2, 13) or stage.station != "event":
+            raise RuntimeError("The live 2/13 event HUD could not be confirmed.")
+        emit("verification_start", room=progress, image=image)
+    elif progress == (3, 13):
+        emit("verification_transition", previous=[2, 13], room=progress, image=image)
+        return True
+    elif progress and progress != (2, 13):
+        raise RuntimeError("Unexpected live room during checkpoint verification.")
+    return False
+
+
 def verify_saved():
     return os.environ.get("M7A_N150_VERIFY_SAVED") == "1"
 
@@ -47,9 +67,12 @@ def emit(event, *, image=None, **fields):
 
 
 def observe(frame, stage, image):
-    objective = frame.world_event_progress() if stage else None
+    if stage and stage.station == "reward":
+        equations = frame.equation_activation_progress(reward_room=True)
+    else:
+        equations = frame.equation_activation_progress() if stage else None
     emit("room", image=image, room=stage.progress if stage else None,
-         station=stage.station if stage else None, objective=objective)
+         station=stage.station if stage else None, equations=equations)
 
 
 def heartbeat():

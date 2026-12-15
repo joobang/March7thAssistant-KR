@@ -5,6 +5,8 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 import re
 
+import numpy as np
+
 from .runtime import game_language, normalize, strings
 
 
@@ -124,13 +126,20 @@ def n150_area(x, y, width, height):
 
 KOREAN_STAGE_AREA = n150_area(0, 0, 360, 65)
 KOREAN_WORLD_EVENT_LABEL = n150_area(642, 398, 222, 54)
-KOREAN_WORLD_DOOR_LABEL = n150_area(330, 105, 390, 360)
+KOREAN_WORLD_DOOR_LABEL = n150_area(330, 210, 390, 500)
 KOREAN_UNKNOWN_EVENT_MARKER = n150_area(300, 0, 724, 420)
-# The Korean HUD shows objective progress (for example 0/1) near the bottom
+# The Korean HUD shows objective progress (for example 0/3) in the bottom row
 # of the upper-left panel. Keep the crop on that row so the door guard can read
 # the current objective instead of sampling the world below the panel.
-KOREAN_WORLD_EVENT_PROGRESS = n150_area(20, 158, 125, 42)
-KOREAN_WORLD_ENEMY_AREA = n150_area(175, 4, 690, 500)
+KOREAN_WORLD_EVENT_PROGRESS = n150_area(20, 250, 125, 42)
+# Reward rooms show a page counter below the left reward list in the same OCR
+# strip as objective progress. Exclude only this footer when the caller has
+# verified that the current room is a reward room.
+KOREAN_REWARD_PAGE_INDICATOR = n150_area(55, 255, 52, 35)
+# Bosses can move to the far left of the viewport after a boundary detour.
+# Keep the right edge clear of the party HUD, but include that left-side
+# nameplate area; world_enemy() separately filters the persistent objective HUD.
+KOREAN_WORLD_ENEMY_AREA = n150_area(0, 4, 865, 500)
 KOREAN_WORLD_INTERACTABLE_AREA = n150_area(0, 185, 1024, 465)
 KOREAN_WEEKLY_SCORE_AREA = n150_area(70, 673, 190, 60)
 KOREAN_EVENT_PANEL = n150_area(620, 58, 404, 696)
@@ -143,7 +152,9 @@ PROBES.update({
     "lobby_missions": Probe(n150_area(825, 403, 190, 100), (Label("open", "", "안정적 배열"),)),
     "mission_page": Probe(n150_area(25, 32, 160, 49), (Label("open", "", "안정적 배열", ("안정적 배멸",)),)),
     "mode_page": Probe(n150_area(15, 43, 165, 42), (Label("open", "", "모드 선택"),)),
-    "launch": Probe(n150_area(785, 644, 225, 88), (Label("start", "", "차분화 우주 가동"),)),
+    "launch": Probe(n150_area(785, 644, 225, 88), (
+        Label("start", "", "차분화 우주 가동", ("스타 랭크 모드 진입",)),
+    )),
     "party": Probe(n150_area(534, 575, 270, 92), (Label("ready", "", "캐릭터 다운로드"),)),
     "world_entry": Probe(n150_area(590, 365, 310, 90), (Label("open", "", "차분화 우주"),)),
     "mask_deck": Probe(n150_area(510, 545, 250, 220), (Label("deck", "", "초기 덱 보기"),)),
@@ -175,7 +186,10 @@ PROBES.update({
     )),
     "score_reward_popup": Probe(n150_area(32, 259, 113, 36), (Label("heading", "", "점수 보상"),)),
     "score_reward_rules": Probe(n150_area(818, 258, 99, 40), (Label("rules", "", "규칙 설명"),)),
-    "wish_confirm": Probe(n150_area(453, 651, 118, 77), (Label("confirm", "", "확인"),)),
+    # On the 1024x768 Korean viewport the confirmation button is on the
+    # right, around x=506..723. Keep the probe over that button; the previous
+    # narrow crop ended before OCR's usual label position.
+    "wish_confirm": Probe(n150_area(500, 650, 230, 90), (Label("confirm", "", "확인"),)),
     "card_confirm": Probe(n150_area(795, 635, 170, 113), (Label("confirm", "", "확인"),)),
     "shop_card_upgrade": Probe(n150_area(18, 82, 385, 63), (
         Label("upgrade", "", "[상점] 구역 1개를 지정해 레벨+2", ("상점 구역 1개를 지정해 레벨+2",)),
@@ -194,7 +208,7 @@ PROBES.update({
     )),
     # On the letterboxed 4:3 viewport, the exit sits near screen center and
     # above the stairs. The old right/lower crop sampled the workbench instead.
-    "world_door": Probe(n150_area(330, 105, 390, 360), (Label("open", "", "어디로나 문"),)),
+    "world_door": Probe(n150_area(330, 210, 390, 500), (Label("open", "", "어디로나 문"),)),
     "report_heading": Probe(n150_area(133, 233, 228, 60), (Label("report", "", "적합 레벨", ("적합 레벨>",)),)),
     "report_content": Probe(n150_area(345, 235, 311, 65), (Label("report", "", "차분화 우주 구축 내용"),)),
     "du_header": Probe(n150_area(35, 33, 116, 33), (Label("header", "", "차분화 우주"),)),
@@ -231,8 +245,10 @@ KOREAN_AREAS.update({
     "blessing_confirm": n150_area(832, 648, 148, 77),
     "curio_confirm": n150_area(845, 650, 150, 78),
     "discard_confirm": n150_area(845, 650, 150, 78),
-    "talent_confirm": n150_area(551, 635, 405, 82),
-    "station_confirm": n150_area(290, 604, 480, 146),
+    "talent_confirm": n150_area(385, 665, 250, 60),
+    # The Korean route screen places its confirmation control in the lower
+    # center-right of the bottom bar.
+    "station_confirm": n150_area(490, 635, 250, 113),
     "station_1": n150_area(345, 374, 111, 181),
     "station_2": n150_area(480, 374, 128, 181),
     "station_3": n150_area(624, 374, 124, 181),
@@ -393,7 +409,43 @@ def korean_viewport(screenshot):
     return 0, 0, 1, 1
 
 
-def korean_sleeping_door_visual_marker(screenshot):
+def korean_launch_button_center(screenshot):
+    """Locate the teal launch pill when its small Korean label is missed by OCR."""
+    if screenshot is None or not hasattr(screenshot, "convert"):
+        return None
+    import cv2
+    import numpy as np
+
+    viewport = korean_viewport(screenshot)
+    x, y, width, height = area_in_viewport(PROBES["launch"].area, viewport)
+    image_width, image_height = screenshot.size
+    x0, y0 = round(x * image_width), round(y * image_height)
+    x1, y1 = round((x + width) * image_width), round((y + height) * image_height)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    rgb = np.asarray(screenshot.crop((x0, y0, x1, y1)).convert("RGB"))
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    # The launch control has a turquoise outline and play icon. Restrict the
+    # search to its known button probe and require one long, thin component;
+    # nearby HUD accents and round character portraits cannot satisfy this.
+    mask = cv2.inRange(hsv, np.array((75, 60, 80)), np.array((110, 255, 255)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 3), np.uint8))
+    count, _, stats, centers = cv2.connectedComponentsWithStats(mask, 8)
+    candidates = []
+    for index in range(1, count):
+        bx, by, bw, bh, area = map(int, stats[index])
+        if (bw >= 0.65 * (x1 - x0) and 0.08 * (y1 - y0) <= bh <= 0.40 * (y1 - y0)
+                and bw / max(1, bh) >= 6 and area >= 100
+                and 0.25 * (y1 - y0) <= centers[index][1] <= 0.85 * (y1 - y0)):
+            candidates.append((area, int(round(x0 + centers[index][0])),
+                               int(round(y0 + centers[index][1]))))
+    if len(candidates) != 1:
+        return None
+    _, center_x, center_y = candidates[0]
+    return center_x, center_y
+
+
+def korean_sleeping_door_visual_marker(screenshot, door_candidate=None):
     """Detect the paired golden Z marks above a sleeping door when OCR drops them."""
     if screenshot is None or not hasattr(screenshot, "convert"):
         return False
@@ -411,40 +463,127 @@ def korean_sleeping_door_visual_marker(screenshot):
         return False
     hsv = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_RGB2HSV)
     gold = cv2.inRange(hsv, np.array((12, 110, 125)), np.array((48, 255, 255)))
-    _, components, stats, _ = cv2.connectedComponentsWithStats(gold)
-    view_pixels = view_width * width * view_height * height
-    candidates = []
-    for component, (x, y, box_width, box_height, area) in enumerate(stats[1:], 1):
-        center_x = (x + box_width / 2) / (view_width * width)
-        center_y = (y + box_height / 2) / (view_height * height)
-        area_ratio = area / max(1, view_pixels)
-        if (area >= 180 and area_ratio <= 0.02
-                and 0.18 <= center_x <= 0.58
-                and 0.015 <= center_y <= 0.34
-                and box_width >= 0.018 * view_width * width
-                and box_height >= 0.018 * view_height * height
-                and box_width <= 0.20 * view_width * width
-                and box_height <= 0.18 * view_height * height):
+    view_width_px, view_height_px = view_width * width, view_height * height
+    view_pixels = view_width_px * view_height_px
+    edge_door_bounds = None
+    if door_candidate:
+        try:
+            (door_left, door_top), (door_right, _door_bottom) = door_candidate
+            left_edge = door_left <= 0.02 * width and 0 < door_right <= 0.22 * width
+            right_edge = door_right >= 0.98 * width and door_left >= 0.78 * width
+            if (left_edge or right_edge) and 0.25 * height <= door_top <= 0.90 * height:
+                edge_door_bounds = door_left, door_top, door_right
+        except (TypeError, ValueError):
+            edge_door_bounds = None
+
+    # A large closing kernel joins the two Zs when the camera approaches the
+    # door. Keep the existing close-up detector, and also inspect a small-kernel
+    # mask so the two marks remain independently measurable after a camera turn.
+    for close_size in (9, 3):
+        marker_mask = cv2.morphologyEx(
+            gold, cv2.MORPH_CLOSE, np.ones((close_size, close_size), np.uint8),
+        )
+        _, components, stats, _ = cv2.connectedComponentsWithStats(marker_mask)
+        candidates = []
+        for component, (x, y, box_width, box_height, area) in enumerate(stats[1:], 1):
+            center_x = (x + box_width / 2) / view_width_px
+            center_y = (y + box_height / 2) / view_height_px
+            area_ratio = area / max(1, view_pixels)
+            if edge_door_bounds:
+                door_left, door_top, door_right = edge_door_bounds
+                glyph_center_x = x0 + x + box_width / 2
+                glyph_bottom = y0 + y + box_height
+                aligned_above_door = (
+                    door_left - 0.06 * width <= glyph_center_x <= door_right + 0.06 * width
+                    and 0.04 * height <= door_top - glyph_bottom <= 0.40 * height
+                )
+                compact_z = (
+                    area >= 250 and 0.55 <= box_width / max(1, box_height) <= 1.8
+                    and 0.035 * width <= box_width <= 0.12 * width
+                    and 0.035 * height <= box_height <= 0.12 * height
+                )
+                if compact_z and aligned_above_door:
+                    return True
+            height_is_bounded = (
+                box_height <= 0.18 * view_height_px
+                or (y <= 2 and box_height <= 0.20 * view_height_px)
+            )
+            if (area < 180 or area_ratio > 0.02
+                    or not 0.18 <= center_x <= 0.58
+                    or not 0.015 <= center_y <= 0.34
+                    or box_width < 0.018 * view_width_px
+                    or box_height < 0.018 * view_height_px
+                    or box_width > 0.20 * view_width_px
+                    or not height_is_bounded):
+                continue
+
             glyph = components[y:y + box_height, x:x + box_width] == component
-            top, _, _, bottom = np.array_split(glyph, 4)
-            # Building trim and awning stripes often show up as narrow gold bars.
-            if (box_height <= 2.2 * box_width
-                    and np.count_nonzero(top.any(axis=0)) >= 0.55 * box_width
-                    and np.count_nonzero(bottom.any(axis=0)) >= 0.55 * box_width):
-                candidates.append((center_x, center_y, box_width, box_height))
+            top_quarter, _, _, bottom_quarter = np.array_split(glyph, 4)
+            diagonal_rows = 0
+            for row in np.linspace(0.20, 0.80, 9):
+                row_index = min(box_height - 1, max(0, round(row * (box_height - 1))))
+                diagonal_x = round((1 - row) * (box_width - 1))
+                radius = max(1, round(0.16 * box_width))
+                if glyph[row_index, max(0, diagonal_x - radius):
+                          min(box_width, diagonal_x + radius + 1)].any():
+                    diagonal_rows += 1
+            diagonal_z = diagonal_rows >= 6
+            full_glyph = (
+                box_height <= 2.2 * box_width
+                and 0.80 <= box_width / max(1, box_height) <= 1.8
+                and diagonal_z
+                and np.count_nonzero(top_quarter.any(axis=0)) >= 0.55 * box_width
+                and np.count_nonzero(bottom_quarter.any(axis=0)) >= 0.55 * box_width
+            )
+            clipped_upper_glyph = (
+                y <= 0.03 * view_height_px and 0.18 <= center_x <= 0.42
+                and 0.035 * view_width_px <= box_width <= 0.20 * view_width_px
+                and 0.035 * view_height_px <= box_height <= 0.20 * view_height_px
+                # A horizontal gold awning clipped by the top edge can satisfy
+                # the size and diagonal-row checks. Sleeping-door Z marks stay
+                # compact, even when their upper edge is outside the viewport.
+                and 0.70 <= box_width / max(1, box_height) <= 1.8
+            )
+            compact_lower_glyph = (
+                0.23 <= center_x <= 0.55 and 0.16 <= center_y <= 0.36
+                and 0.02 * view_width_px <= box_width <= 0.08 * view_width_px
+                and 0.025 * view_height_px <= box_height <= 0.08 * view_height_px
+                # Narrow vertical gold signs can sit below round wall art and
+                # mimic the marker's two-piece layout. The actual lower Z stays
+                # roughly square in saved Korean DU views.
+                and 0.80 <= box_width / max(1, box_height) <= 1.8
+                and diagonal_z
+            )
+            # After the character backs away, the upper Z is fully visible and
+            # no longer touches the viewport edge. Its large bounded shape plus
+            # a lower compact Z confirms the same sleeping-door marker.
+            unclipped_upper_glyph = (
+                0.18 <= center_x <= 0.58 and 0.04 <= center_y <= 0.25
+                and box_width >= 0.03 * view_width_px
+                and box_height >= 0.035 * view_height_px
+                and diagonal_z
+            )
+            if full_glyph or clipped_upper_glyph or compact_lower_glyph or unclipped_upper_glyph:
+                candidates.append((center_x, center_y, box_width, box_height,
+                                   clipped_upper_glyph, compact_lower_glyph,
+                                   unclipped_upper_glyph))
 
-    # A nameplate key glyph is a single small Z. The sleeping-door art has
-    # multiple large gold Z strokes descending diagonally over the door.
-    return any(
-        0.025 <= lower_y - upper_y <= 0.19
-        and -0.04 <= lower_x - upper_x <= 0.20
-        and (upper_width >= 0.055 * view_width * width or upper_height >= 0.045 * view_height * height)
-        and (lower_width >= 0.025 * view_width * width or lower_height >= 0.035 * view_height * height)
-        for index, (upper_x, upper_y, upper_width, upper_height) in enumerate(candidates)
-        for lower_x, lower_y, lower_width, lower_height in candidates
-        if lower_y > upper_y
-    )
-
+        if any(
+            0.025 <= lower_y - upper_y <= (0.30 if upper_clipped else 0.19)
+            and -0.005 <= lower_x - upper_x <= 0.20
+            and (upper_width >= 0.035 * view_width_px
+                 or upper_height >= 0.03 * view_height_px)
+            and ((lower_width >= 0.025 * view_width_px
+                  or lower_height >= 0.035 * view_height_px)
+                 or (upper_clipped and lower_compact))
+            for (upper_x, upper_y, upper_width, upper_height,
+                 upper_clipped, _, upper_unclipped) in candidates
+            for (lower_x, lower_y, lower_width, lower_height,
+                 _, lower_compact, _) in candidates
+            if lower_y > upper_y and (upper_clipped or upper_unclipped)
+        ):
+            return True
+    return False
 
 def korean_question_marker(screenshot, viewport=None):
     """Locate a large, bright yellow circular question marker in a Korean DU room."""
@@ -459,19 +598,53 @@ def korean_question_marker(screenshot, viewport=None):
     x0, y0 = round(left * image_width), round(top * image_height)
     x1, y1 = round((left + width) * image_width), round((top + height) * image_height)
     frame = np.asarray(screenshot.crop((x0, y0, x1, y1)).convert("RGB"))
-    red, green, blue = frame[:, :, 0], frame[:, :, 1], frame[:, :, 2]
-    yellow = ((red > 200) & (green > 150) & (blue < 180)).astype("uint8")
-    _, _, components, _ = cv2.connectedComponentsWithStats(yellow)
+    hsv = cv2.cvtColor(frame, cv2.COLOR_RGB2HSV)
+    hue, saturation, value = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    # Saturated orange wall art (such as the cat mural) can form a large,
+    # nearly round component. Keep the lower bound in the yellow range so it
+    # cannot be mistaken for the world-event marker.
+    yellow = ((hue >= 20) & (hue <= 40) & (saturation >= 100) & (value >= 150)).astype("uint8")
+    _, labels, components, _ = cv2.connectedComponentsWithStats(yellow)
     view_width, view_height = x1 - x0, y1 - y0
     candidates = []
-    for bx, by, bw, bh, area in components[1:]:
+    for component_id, (bx, by, bw, bh, area) in enumerate(components[1:], start=1):
         ratio = bw / max(1, bh)
+        # The fixed top-right HUD has bright yellow circular icons. They can
+        # form orb-sized components, so ignore a candidate centered in that
+        # overlay region before treating it as a world-space event marker.
+        center_x, center_y = bx + bw / 2, by + bh / 2
+        if center_x >= 0.72 * view_width and center_y <= 0.18 * view_height:
+            continue
         # The orb may be far away, partly hidden by a prop, or clipped by the
         # camera. Its yellow face remains a compact near-round component.
         if (0.045 * view_width <= bw <= 0.60 * view_width
                 and 0.065 * view_height <= bh <= 0.90 * view_height
-                and 0.55 <= ratio <= 1.55
-                and area >= 0.0015 * view_width * view_height):
+                # Small components touching a viewport edge are often scenery
+                # fragments. Keep large, orb-sized clipped markers supported.
+                and (
+                    not (bx <= 1 or by <= 1 or bx + bw >= view_width - 1
+                         or by + bh >= view_height - 1)
+                    or (bw >= 0.18 * view_width and bh >= 0.20 * view_height
+                        and area >= 0.04 * view_width * view_height)
+                )
+                # Decorative gold door trim and signs can be large and bright,
+                # but their connected components are usually elongated. A
+                # complete world marker is approximately round; edge-clipped
+                # markers use the separate branch below.
+                and 0.70 <= ratio <= 1.55
+                and area >= 0.0015 * view_width * view_height
+                # Decorative arches can enclose a face and form an orb-sized
+                # component; require enough yellow fill to reject those murals.
+                and area / max(1, bw * bh) >= 0.29):
+            component = (labels[by:by + bh, bx:bx + bw] == component_id).astype("uint8")
+            contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            perimeter = sum(cv2.arcLength(contour, True) for contour in contours)
+            circularity = 4 * np.pi * area / max(1, perimeter * perimeter)
+            # Bright poster illustrations can satisfy the color, size, and box
+            # fill checks while being a tall irregular patch. The world marker
+            # is a compact orb, so require a modest roundness floor.
+            if circularity < 0.25:
+                continue
             candidates.append((int(area), ((x0 + int(bx), y0 + int(by)),
                                            (x0 + int(bx + bw), y0 + int(by + bh)))))
         # The orb can be so close that the camera clips most of its left or
@@ -587,9 +760,16 @@ def korean_boss_target_marker(screenshot, viewport=None):
                 # character around mid-screen; the prior top-only band missed it.
                 and 0.20 * height_px <= center_y <= 0.85 * height_px
                 ):
-            candidates.append((area, center_x / width_px))
+            candidates.append((area, center_x / width_px, center_y / height_px))
     if not candidates:
         return None
+    # Red lettering on a billboard can split into multiple skull-sized
+    # components. A direction marker is a single icon; reject a tight,
+    # horizontally aligned cluster rather than steering toward wall art.
+    for index, (_, center_x, center_y) in enumerate(candidates):
+        for _, other_x, other_y in candidates[index + 1:]:
+            if abs(center_x - other_x) <= 0.055 and abs(center_y - other_y) <= 0.06:
+                return None
     return max(candidates)[1]
 
 
@@ -611,6 +791,46 @@ def _battle_template(path):
     return ImageUtils.read_image("./assets/images/" + path, cv2.IMREAD_GRAYSCALE)
 
 
+def _classify_korean_auto_button(colors, score, *, contrast=False):
+    import cv2
+
+    hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
+    value = hsv[:, :, 2]
+    if contrast:
+        raised = cv2.subtract(value, cv2.GaussianBlur(value, (7, 7), 0))
+        bright = (raised >= max(12, np.percentile(raised, 85))) & (value >= 100)
+    else:
+        bright = value >= 155
+        if np.count_nonzero(bright) < value.size * 0.12 and score >= 0.75:
+            bright = value >= max(75, np.percentile(value, 85))
+    if np.count_nonzero(bright) < value.size * 0.12:
+        return None
+    hues = hsv[bright]
+    gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
+    if gold >= 0.32:
+        return True
+    if contrast:
+        # On a blue background the icon strokes are visible even when raw
+        # template correlation is low. Require both a strong shaped match
+        # and a predominantly neutral, non-gold stroke before toggling.
+        if gold < 0.10 and np.mean(hues[:, 1] < 55) >= 0.90:
+            return False
+    else:
+        neutral = np.mean(hues[:, 1] < 45)
+        blue = np.mean((hues[:, 0] >= 95) & (hues[:, 0] <= 115) & (hues[:, 1] >= 65))
+        cool = np.mean((hues[:, 0] >= 90) & (hues[:, 0] <= 135) & (hues[:, 1] >= 25))
+        # DU's auto toggle can render with a blue patterned background that
+        # dilutes the neutral icon strokes. Keep the shaped match and absence
+        # of gold as guards while allowing the low-saturation blue strokes
+        # seen in the actual Korean battle HUD to identify off.
+        if (neutral >= 0.80
+                or (score >= 0.70 and gold < 0.10 and neutral >= 0.30)
+                or (score >= 0.75 and gold < 0.10 and blue >= 0.78)
+                or (score >= 0.68 and gold < 0.10 and cool >= 0.85)):
+            return False
+    return None
+
+
 def korean_reward_card_sample(image):
     from PIL import Image
     import numpy as np
@@ -622,6 +842,34 @@ def korean_reward_card_sample(image):
     x, y, w, h = area_in_viewport(n150_area(190, 247, 636, 138), viewport)
     cards = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
     return np.asarray(cards.convert("L").resize((64, 24)), dtype=np.int16)
+
+
+def korean_reward_cards_visible(image):
+    """Confirm the blue card panels are present before using a fixed card target."""
+    from PIL import Image
+    import cv2
+    import numpy as np
+
+    if not isinstance(image, Image.Image):
+        return False
+    viewport = korean_viewport(image)
+    width, height = image.size
+    panels = (
+        n150_area(150, 245, 215, 110),
+        n150_area(404, 245, 216, 110),
+        n150_area(659, 245, 215, 110),
+    )
+    visible = 0
+    for panel in panels:
+        x, y, w, h = area_in_viewport(panel, viewport)
+        crop = image.crop((round(x * width), round(y * height),
+                           round((x + w) * width), round((y + h) * height)))
+        hsv = cv2.cvtColor(np.asarray(crop.convert("RGB")), cv2.COLOR_RGB2HSV)
+        blue = ((hsv[:, :, 0] >= 90) & (hsv[:, :, 0] <= 165)
+                & (hsv[:, :, 1] >= 35) & (hsv[:, :, 2] >= 45))
+        if float(blue.mean()) >= 0.25:
+            visible += 1
+    return visible >= 2
 
 
 def korean_boss_view_sample(image):
@@ -660,15 +908,19 @@ def korean_boundary_ahead(image, *, target_x=None):
     crop = image.crop((int(x * width), int(y * height), int((x + w) * width), int((y + h) * height)))
     red, green, blue = np.asarray(crop.convert("RGB"), dtype=np.int16).transpose(2, 0, 1)
     warning = (red >= 180) & (red - green >= 140) & (red - blue >= 100)
-    # A laser is a thin horizontal row. Broad bands of saturated color
-    # (store windows, walls and door sprites) should not trigger a detour.
-    rows = warning.mean(axis=1) >= 0.20
+    # Warning stripes can be pale or partly occluded, so the centered lane may
+    # contain less than one fifth red pixels per row. Require a short, sustained
+    # horizontal run and measure density inside that run, excluding scenery
+    # above and below it.
+    rows = warning.mean(axis=1) >= 0.10
     edges = np.flatnonzero(np.diff(np.r_[False, rows, False]))
     max_height = max(3, round(crop.height * 0.08))
     for start, end in zip(edges[::2], edges[1::2]):
-        if end - start <= max_height:
-            band = warning[max(0, start - max_height):min(crop.height, end + max_height)]
-            if float(band.mean()) < 0.16:
+        if 3 <= end - start <= max_height:
+            band = warning[start:end]
+            covered_columns = np.count_nonzero(np.any(band, axis=0))
+            if (float(band.mean()) >= 0.10
+                    and covered_columns >= round(crop.width * 0.25)):
                 return True
     return False
 
@@ -728,33 +980,7 @@ def korean_battle_controls(image):
         gx, gy = location
         gh, gw = shape
         colors = strip[top + gy:top + gy + gh, left + gx:left + gx + gw]
-        hsv = cv2.cvtColor(colors, cv2.COLOR_RGB2HSV)
-        value = hsv[:, :, 2]
-        if contrast:
-            raised = highlights(value)
-            bright = (raised >= max(12, np.percentile(raised, 85))) & (value >= 100)
-        else:
-            bright = value >= 155
-            if np.count_nonzero(bright) < gh * gw * 0.12 and score >= 0.75:
-                bright = value >= max(75, np.percentile(value, 85))
-        if np.count_nonzero(bright) < gh * gw * 0.12:
-            return None
-        hues = hsv[bright]
-        gold = np.mean((hues[:, 0] >= 12) & (hues[:, 0] <= 43) & (hues[:, 1] > 65))
-        if gold >= 0.32:
-            return True
-        if contrast:
-            # On a blue background the icon strokes are visible even when raw
-            # template correlation is low. Require both a strong shaped match
-            # and a predominantly neutral, non-gold stroke before toggling.
-            if gold < 0.10 and np.mean(hues[:, 1] < 55) >= 0.90:
-                return False
-        else:
-            neutral = np.mean(hues[:, 1] < 45)
-            blue = np.mean((hues[:, 0] >= 95) & (hues[:, 0] <= 115) & (hues[:, 1] >= 65))
-            if neutral >= 0.80 or (score >= 0.75 and gold < 0.10 and blue >= 0.78):
-                return False
-        return None
+        return _classify_korean_auto_button(colors, score, contrast=contrast)
 
     score, point, shape, _ = match(glyph, region, scales)
     if score >= 0.68:
@@ -826,7 +1052,29 @@ class KoreanFrame:
             hit = hits[0]
             if only is None or hit["id"] == only:
                 return hit["id"], self.auto.calculate_text_position(rows[hit["row"]][0], relative=False)
+        if status == "missing" and group == "launch" and only in (None, "start"):
+            center = korean_launch_button_center(self.image)
+            if center:
+                return "start", center
         return None
+
+    def is_equation_archive(self):
+        """Recognize the full-screen equation archive, not equation selection."""
+        def contains(area, expected):
+            return any(
+                expected in compact(text) and confidence >= MIN_CONFIDENCE
+                for _, (text, confidence) in self.in_area(area)
+            )
+
+        # The archive has a distinctive layout: its header, both equation
+        # counters, and the two column headings. Reward selection lacks it.
+        return (
+            contains(n150_area(35, 25, 180, 45), "차분화우주")
+            and contains(n150_area(65, 78, 125, 34), "전개완료")
+            and contains(n150_area(165, 78, 110, 34), "미전개")
+            and contains(n150_area(70, 115, 245, 35), "전개한방정식")
+            and contains(n150_area(775, 115, 235, 35), "미전개방정식")
+        )
 
     def is_route_selection(self):
         label = next(label for label in PROBES["title"].labels if label.id == "next_station")
@@ -888,13 +1136,16 @@ class KoreanFrame:
         if found:
             return "문구", found[1]
 
+        if not hasattr(self.image, "crop"):
+            return None
+
         # A selected card enables a single yellow confirmation button.
         # Its position comes from the connected component in this frame.
         import cv2
         import numpy as np
 
         width, height = self.resolution
-        x, y, w, h = area_in_viewport((0.45, 0.80, 0.33, 0.19), self.viewport)
+        x, y, w, h = area_in_viewport((0.47, 0.80, 0.27, 0.19), self.viewport)
         left, top = int(x * width), int(y * height)
         image = self.image.crop((left, top, int((x + w) * width), int((y + h) * height)))
         hsv = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2HSV)
@@ -963,7 +1214,8 @@ class KoreanFrame:
             token = compact(text)
             if (score >= MIN_CONFIDENCE and "공백" in token
                     and "구역으로변경한다" in token
-                    and ("우주조각150개" in token or "축복2개를획득한다" in token)):
+                    and ("우주조각150개" in token or "우주조각275개" in token
+                         or "축복2개를획득한다" in token)):
                 return "공백"
             if (score >= MIN_CONFIDENCE and "구역" in token and "지정" in token
                     and ("비콘" in token or "비곤" in token) and "부여" in token):
@@ -1001,8 +1253,34 @@ class KoreanFrame:
 
     def has_selected_station_card(self):
         names = {compact(name) for label in STATIONS for name in (label.candidate, *label.variants)}
-        return any(compact(text) in names and score >= MIN_CONFIDENCE
-                   for _, (text, score) in self.in_area(n150_area(725, 20, 255, 140)))
+        if any(compact(text) in names and score >= MIN_CONFIDENCE
+               for _, (text, score) in self.in_area(n150_area(725, 20, 255, 140))):
+            return True
+        if not hasattr(self.image, "convert"):
+            return False
+        # Korean DU can omit the low-contrast station name in the detail panel.
+        # The active card has a bright cyan outline; confirm that frame visually
+        # before allowing the already-selected card to be submitted.
+        pixels = np.asarray(self.image.convert("RGB"))
+        image_height, image_width = pixels.shape[:2]
+        # The selectable station cards begin around y=212 in the Korean DU
+        # viewport. The old y=150 crop sampled the gap above the cyan outline,
+        # so an already-selected card was rejected on letterboxed captures.
+        for card_area in (n150_area(22, 205, 140, 120), n150_area(150, 205, 130, 120)):
+            left, top, width, height = area_in_viewport(card_area, self.viewport)
+            x = max(0, round(left * image_width))
+            y = max(0, round(top * image_height))
+            right = min(image_width, round((left + width) * image_width))
+            bottom = min(image_height, round((top + height) * image_height))
+            border = pixels[y:min(bottom, y + max(6, round((bottom - y) * 0.10))), x:right]
+            if border.size == 0:
+                continue
+            red, green, blue = border[..., 0], border[..., 1], border[..., 2]
+            cyan = ((green > 180) & (blue > 130)
+                    & (green > red * 1.3) & (blue > red * 1.15))
+            if int(cyan.sum()) >= 40:
+                return True
+        return False
 
     def selected_shop_card(self):
         return any(compact(text) == "상점" and confidence >= MIN_CONFIDENCE
@@ -1050,8 +1328,12 @@ class KoreanFrame:
                 label = re.sub(r"(?<=[가-힣])[:·`]+(?=[가-힣])", "", label)
                 if label in {"T등대", "1등대", "1듬대", "듬대"}:
                     label = "등대"
-                if label in {"창조물작업대", "부활장치", "어디로나문"}:
-                    # These labels belong to objects with an interaction prompt.
+                if label in {
+                    "창조물작업대", "부활장치", "어디로나문",
+                    "당신의기적을선택하세요", "경이로운기적을선택하세요",
+                }:
+                    # These labels belong to objects with an interaction prompt
+                    # or to a selection overlay, not a world enemy nameplate.
                     continue
                 rows.append((label, min(xs), max(xs), sum(ys) / len(ys)))
 
@@ -1106,6 +1388,12 @@ class KoreanFrame:
             elif re.fullmatch(re.escape(key.lower()) + r"[→➜▷▸▶:>]*사건", token):
                 labels.append("key")
         return labels[0] if len(labels) == 1 else None
+
+    def world_investigation_prompt(self):
+        return any(
+            compact(text).strip("•·:|!lI") == "조사" and confidence >= 0.8
+            for _, (text, confidence) in self.in_area(KOREAN_WORLD_EVENT_LABEL)
+        )
 
     def leave_confirmation_buttons(self):
         text = "".join(compact(label) for _, (label, confidence) in self.rows
@@ -1186,14 +1474,29 @@ class KoreanFrame:
     def unknown_forge_marker(self):
         return self.unknown_event_marker()
 
-    def world_event_progress(self):
-        for _, (text, confidence) in self.in_area(KOREAN_WORLD_EVENT_PROGRESS):
+    def equation_activation_progress(self, *, reward_room=False):
+        """Read the activated-equation count shown in the Korean DU HUD."""
+        page_area = (area_in_viewport(KOREAN_REWARD_PAGE_INDICATOR, self.viewport)
+                     if reward_room else None)
+        for box, (text, confidence) in self.in_area(KOREAN_WORLD_EVENT_PROGRESS):
+            if reward_room:
+                image_width, image_height = self.resolution
+                center_x = sum(point[0] for point in box) / len(box) / image_width
+                center_y = sum(point[1] for point in box) / len(box) / image_height
+                page_left, page_top, page_width, page_height = page_area
+                if (page_left <= center_x <= page_left + page_width
+                        and page_top <= center_y <= page_top + page_height):
+                    continue
             if confidence < 0.35:
                 continue
             match = re.search(r"([0-5])\s*[/／|]\s*([1-5])", compact(text))
             if match and int(match.group(1)) <= int(match.group(2)):
                 return int(match.group(1)), int(match.group(2))
         return None
+
+    def world_event_progress(self, *, reward_room=False):
+        """Deprecated compatibility alias; the HUD value counts equations."""
+        return self.equation_activation_progress(reward_room=reward_room)
 
     def event_progress_text(self):
         rows = self.in_area(KOREAN_EVENT_PANEL)
@@ -1224,6 +1527,16 @@ class KoreanFrame:
             return self.auto.calculate_text_position(rows[hits[0]["row"]][0], relative=False)
         return None
 
+    def deferred_purchase_event_choice(self):
+        """Return the explicitly no-purchase event option, if uniquely visible."""
+        if not self.has_event_options_header:
+            return None
+        choices = [
+            position for _, description, position in self.event_choices
+            if "늦게구매하여할인혜택을누린다" in description.split("|", 1)[0]
+        ]
+        return choices[0] if len(choices) == 1 else None
+
     @cached_property
     def event_choices(self):
         if not self.has_event_options_header:
@@ -1234,7 +1547,9 @@ class KoreanFrame:
                 in self.in_area(n150_area(570, 58, 454, 696)) if score >= MIN_CONFIDENCE]
         rows.sort(key=lambda row: row[0][0][1])
         width, height = self.resolution
+        viewport_height = height * self.viewport[3]
         choices = []
+        unmarked_choices = []
         for index, (heading, title) in enumerate(rows[:-1]):
             marked = title.startswith(("+", "✦", "✧", "★", "☆", "※", "*"))
             if (len(title) < 7 and not marked) or title.startswith(("[", "【")):
@@ -1244,11 +1559,13 @@ class KoreanFrame:
             for box, text in rows[index + 1:]:
                 bx, by = box[0]
                 marked_short_title = text.startswith(("+", "✦", "✧", "★", "☆", "※", "*")) and len(text) < 7
-                if by - y > height * 0.10 or marked_short_title:
+                if by - y > viewport_height * 0.10 or marked_short_title:
                     break
                 if abs(bx - x) <= width * 0.045:
                     description.append((by, text))
-            if not description or not height * 0.012 <= description[0][0] - y <= height * 0.055:
+            if (not description
+                    or not viewport_height * 0.012 <= description[0][0] - y
+                    <= viewport_height * 0.055):
                 continue
             effect = "".join(text for _, text in description)
             reward = re.search(r"[\[【]([가-힣]{2,3})[\]】]?구역", effect)
@@ -1260,7 +1577,27 @@ class KoreanFrame:
             }
             if marked or station:
                 position = self.auto.calculate_text_position(heading, relative=False)
-                choices.append((station, title + "|" + effect, position))
+                choice = (station, title + "|" + effect, position)
+                choices.append(choice)
+                unmarked_choices.append((x, y, choice))
+            elif title and description:
+                # Some event cards use a star-shaped icon that OCR omits. Only
+                # treat an unmarked heading as a choice when the options panel
+                # contains another similarly aligned, separately grouped card.
+                position = self.auto.calculate_text_position(heading, relative=False)
+                unmarked_choices.append((x, y, (station, title + "|" + effect, position)))
+        if not choices:
+            paired = [
+                choice for x, y, choice in unmarked_choices
+                if any(
+                    abs(x - other_x) <= width * 0.045
+                    and abs(y - other_y) >= viewport_height * 0.10
+                    for other_x, other_y, _ in unmarked_choices
+                    if (x, y) != (other_x, other_y)
+                )
+            ]
+            if len(paired) >= 2:
+                choices = paired
         if len(choices) == 1 and choices[0][0] is None:
             _, description, _ = choices[0]
             explicit_reward = re.search(r"(?:축복|방정식|기물|우주조각).{0,16}(?:획득|얻는다)", description)
@@ -1273,7 +1610,20 @@ class KoreanFrame:
         if self.event_choices or self.event_leave_choice:
             return True
         header = self.find("du_header")
-        if header and self.find("title", "event"):
+        event_title = self.find("title", "event")
+        if header and event_title:
+            return True
+        # The Korean event scene can render its heading as two OCR rows
+        # ("차분화 우주" then "사건"). The full-screen artwork choice has no
+        # event button yet, so requiring event_control here leaves the task
+        # navigating the world while the event screen is open.
+        if header and any(
+                compact(text) in {"사건", "B사건", "2사건"}
+                and score >= MIN_CONFIDENCE
+                for _, (text, score) in self.in_area(KOREAN_AREAS["title"])):
+            return True
+        if any(compact(text) == "차분화우주사건" and score >= MIN_CONFIDENCE
+               for _, (text, score) in self.in_area(KOREAN_AREAS["title"])):
             return True
         narrators = [box[0] for box, (text, score) in self.in_area(n150_area(620, 58, 225, 502))
                      if compact(text) in {"시뮬레이션우주", "시물레이션우주"} and score >= MIN_CONFIDENCE]
@@ -1305,7 +1655,10 @@ class KoreanFrame:
         panel = self.image.crop((left, top, int((x + w) * width), int((y + h) * height)))
         pixels = cv2.cvtColor(np.asarray(panel.convert("RGB")), cv2.COLOR_RGB2BGR)
         templates = Path("assets/images/screen/divergent_universe")
-        for icon in ("event_next", "event_choose", "event_leave"):
+        # A dialogue can keep its next-page chevron visible above the event
+        # options. Prefer actionable choices so that the chevron does not
+        # shadow the visible leave/choose controls and stall the event loop.
+        for icon in ("event_choose", "event_leave", "event_next"):
             template = ImageUtils.read_image(templates / f"{icon}.png")
             if template is None or any(size > room for size, room in zip(template.shape, pixels.shape)):
                 continue
@@ -1319,6 +1672,31 @@ class KoreanFrame:
 
     def is_report(self):
         return bool(self.find("report_heading") and self.find("report_content"))
+
+    def has_reported_rewards(self):
+        """Require multiple explicit, positive reward amounts on the success report."""
+        if not self.is_report():
+            return False
+        labels = ("획득한기물", "획득한축복", "획득개방재료", "획득적합값")
+        rows = [
+            compact(text) for _, (text, confidence) in self.rows
+            if confidence >= MIN_CONFIDENCE
+        ]
+        confirmed = 0
+        for index, token in enumerate(rows):
+            label = next((item for item in labels if item in token), None)
+            if not label:
+                continue
+            suffix = token.split(label, 1)[1]
+            amounts = [suffix, *rows[index + 1:index + 3]]
+            for amount in amounts:
+                if amount != suffix and any(other in amount for other in labels):
+                    break
+                match = re.search(r"\d+", amount)
+                if match and int(match.group()) > 0:
+                    confirmed += 1
+                    break
+        return confirmed >= 2
 
     def difficulty(self, wanted):
         levels = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5}
@@ -1398,10 +1776,13 @@ class KoreanFrame:
             for _, (label, confidence) in self.in_area(KOREAN_STAGE_AREA)
         )
 
-    def stage(self, *, expected_progress=None):
+    def stage(self, *, expected_progress=None, retry_enlarged=True):
         status, hits = korean_stage(self.in_area(KOREAN_STAGE_AREA), self.registry, expected_progress=expected_progress)
         if status == "matched":
             return hits[0][2]
+
+        if not retry_enlarged:
+            return None
 
         # The task captures the centered game viewport as 4:3 even when the
         # actual client window is portrait. Full-frame OCR can still miss this

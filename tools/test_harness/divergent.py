@@ -48,6 +48,7 @@ class Progress:
         self.last = self.sample = now
         self.first_combat = None
         self.room = self.objective = None
+        self.equations = None
         self.fresh = self.launched = self.settled = self.reward = self.returned = False
         self.visited = set()
         self.goals = {}
@@ -56,6 +57,11 @@ class Progress:
     def update(self, event, now):
         name = event["event"]
         self.sample = now
+        equations = event.get("equations")
+        if (isinstance(equations, (list, tuple)) and len(equations) == 2
+                and all(isinstance(value, int) and value >= 0 for value in equations)
+                and equations[0] <= equations[1]):
+            self.equations = list(equations)
         if name == "fresh_ready":
             self.fresh = True
         elif name == "navigation_recovered":
@@ -72,6 +78,9 @@ class Progress:
             self.phase = name
             room, goal = event.get("room"), event.get("objective")
             if not self.settled and room and 1 <= room[0] <= room[1]:
+                if self.takeover and not self.checkpoint_seen and (
+                        not valid_room(room) or room[0] < self.checkpoint[0]):
+                    raise CheckpointUnavailable("관측한 HUD가 저장된 탐사 진도와 일치하지 않습니다.")
                 if self.takeover and not self.checkpoint_seen and room[1] == self.total:
                     self.checkpoint_seen = True
                     self.takeover_room = tuple(room)

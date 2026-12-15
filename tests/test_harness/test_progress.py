@@ -1,4 +1,5 @@
 import base64
+import json
 from functools import partial
 from ipaddress import ip_network
 from pathlib import Path
@@ -10,14 +11,35 @@ from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from unittest.mock import Mock
 
 import pytest
 
 from tools.test_harness import du_observer, runner
-from tools.test_harness.runner import Progress, Store, valid_patch
+from tools.test_harness.runner import Progress, Store, repair_scope_report, valid_patch
 
 
 LIMITS = {"sample_seconds": 300, "combat_seconds": 900, "progress_seconds": 120}
+
+
+def test_du_observer_labels_hud_count_as_equations_not_objective(tmp_path, monkeypatch):
+    monkeypatch.setenv("M7A_N150_GUI_SESSION_DIR", str(tmp_path))
+    monkeypatch.setattr(du_observer, "_state", None)
+    monkeypatch.setattr(du_observer, "_last_sample", 0)
+    monkeypatch.setattr(du_observer.time, "time", lambda: 1000)
+    frame = SimpleNamespace(equation_activation_progress=lambda **_kwargs: (1, 3))
+    stage = SimpleNamespace(station="reward", progress=(8, 13))
+
+    du_observer.observe(frame, stage, None)
+
+    row = json.loads((tmp_path / "progress.jsonl").read_text(encoding="utf-8"))
+    assert row["equations"] == [1, 3]
+    assert "objective" not in row
+
+    progress = Progress(0)
+    progress.update({"event": "room", "room": [8, 13], "equations": [1, 3]}, 1)
+    assert progress.equations == [1, 3]
+    assert progress.objective is None
 
 
 def test_completed_runs_count_successful_explorations_once(tmp_path):
@@ -104,6 +126,25 @@ def test_navigation_recovery_observation_is_nonfatal_and_records_stage(tmp_path,
     du_observer.navigation_recovered("3/13|第一位面|奖励")
 
 
+def test_reward_room_observer_excludes_sidebar_page_counter(tmp_path, monkeypatch):
+    monkeypatch.setenv("M7A_N150_GUI_SESSION_DIR", str(tmp_path))
+    monkeypatch.setattr(du_observer, "_state", None)
+    monkeypatch.setattr(du_observer, "_last_sample", 0)
+    monkeypatch.setattr(du_observer.time, "monotonic", lambda: 100)
+    calls = []
+    frame = SimpleNamespace(
+        equation_activation_progress=lambda **kwargs: calls.append(kwargs) or (1, 3)
+    )
+    stage = SimpleNamespace(progress=[8, 13], station="reward")
+
+    du_observer.observe(frame, stage, None)
+
+    row = (tmp_path / "progress.jsonl").read_text(encoding="utf-8")
+    assert calls == [{"reward_room": True}]
+    assert '"equations": [1, 3]' in row
+    assert '"objective"' not in row
+
+
 def test_extended_combat_and_actual_objective_advancement():
     progress = Progress(0)
     launch(progress)
@@ -141,7 +182,48 @@ def test_repair_scope_guards_evidence_and_result_processing():
     test_patch = ("diff --git a/tests/test_tasks/test_divergent_stage_recovery.py "
                   "b/tests/test_tasks/test_divergent_stage_recovery.py\n+def test_regression(): pass")
     assert valid_patch(test_patch)
+    protected_test_reference = ("diff --git a/tests/test_tasks/test_divergent_stage_recovery.py "
+                                "b/tests/test_tasks/test_divergent_stage_recovery.py\n"
+                                "+monkeypatch.setattr(module, 'du_observer', fake)")
+    assert valid_patch(protected_test_reference)
     assert not valid_patch(test_patch.replace("test_divergent_stage_recovery.py", "test_unrelated.py"))
+    assert runner.repair_files_for() == runner.divergent.REPAIR_FILES | runner.divergent.REPAIR_TEST_FILES
+
+
+@pytest.mark.parametrize(("baseline", "candidate", "regression"), [
+    ({("replay", "old"): "passed"},
+     {("replay", "old"): "passed", ("replay", "new"): "passed"}, False),
+    ({("replay", "old"): "passed"},
+     {("replay", "old"): "passed", ("replay", "new"): "failed"}, True),
+    ({("replay", "old"): "passed", ("replay", "removed"): "passed"},
+     {("replay", "old"): "passed"}, True),
+    ({("replay", "old"): "passed"},
+     {("replay", "old"): "failed"}, True),
+    ({("replay", "old"): "failed"},
+     {("replay", "old"): "passed"}, False),
+])
+def test_replay_comparison_allows_new_passing_tests_but_rejects_regressions(
+        baseline, candidate, regression):
+    assert runner.replay_has_regression(baseline, candidate) is regression
+
+
+def test_repair_scope_report_accepts_repair_05_paths_and_names_unexpected_paths():
+    repair_05_paths = {
+        "tools/localization/du_recognition.py",
+        "tests/test_localization/test_du_replay.py",
+    }
+
+    report = repair_scope_report(repair_05_paths)
+
+    assert report["accepted"] is True
+    assert report["unexpected_paths"] == []
+    assert report["changed_paths"] == sorted(repair_05_paths)
+    assert "tools/localization/du_recognition.py" in report["allowed_paths"]
+    assert "tests/test_localization/test_du_replay.py" in report["allowed_paths"]
+
+    rejected = repair_scope_report(repair_05_paths | {"tools/test_harness/runner.py"})
+    assert rejected["accepted"] is False
+    assert rejected["unexpected_paths"] == ["tools/test_harness/runner.py"]
 
 
 def test_codex_environment_prefers_normal_msi_shell_path(tmp_path):
@@ -251,6 +333,7 @@ def test_blocked_handoff_preserves_resume_context_and_evidence(tmp_path, monkeyp
     harness.attempt = 20
     harness.room = [5, 13]
     harness.objective = [0, 3]
+    harness.equations = [1, 3]
     (harness.data / f"{harness.run}-20").mkdir()
     (harness.data / f"{harness.run}-20/task-tail.log").write_text("watchdog stopped", encoding="utf-8")
     harness.save_recovery({"phase": "repair", "attempt": 20, "room": [5, 13], "objective": [0, 3]})
@@ -264,6 +347,7 @@ def test_blocked_handoff_preserves_resume_context_and_evidence(tmp_path, monkeyp
     assert handoff["attempt"] == 20
     assert handoff["room"] == [5, 13]
     assert handoff["objective"] == [0, 3]
+    assert handoff["equations"] == [1, 3]
     assert handoff["recovery"]["phase"] == "repair"
     assert handoff["evidence"] == ["task-tail.log"]
     assert handoff["sha"] == "a1b2c3d4"
@@ -277,6 +361,362 @@ def test_repair_prompt_supports_autonomous_repository_investigation():
     assert "Read the full relevant failure logs" in prompt
     assert "modify only" in prompt
     assert "Do not stage or commit" in prompt
+    assert "activated equations out of the total equations" in prompt
+    assert "never event/combat objectives" in prompt
+    assert "sleeping door means the room has not been handled" in prompt
+
+
+def test_repair_prompt_labels_equations_separately_from_objective(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.content = runner.divergent
+    harness.root = runner.ROOT
+    harness.room = [2, 13]
+    harness.objective = None
+    harness.equations = [0, 3]
+
+    prompt = harness.repair_prompt(tmp_path, "event stalled", "a" * 40, 0, "")
+
+    assert "Actual objective signal: None" in prompt
+    assert "Activated equations (count/total, not an objective): [0, 3]" in prompt
+
+
+def test_navigation_diagnostic_frames_are_bounded_and_reject_paths_outside_screenshot_root(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    folder = tmp_path / ".harness" / ("a" * 32 + "-1")
+    folder.mkdir(parents=True)
+    screenshots = tmp_path / "userdata/logs/screenshots"
+    screenshots.mkdir(parents=True)
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"not a screenshot")
+    rows = []
+    for index in range(20):
+        frame_id = f"du-{index:05d}-{index + 1000}"
+        image = screenshots / f"{frame_id}.png"
+        image.write_bytes(f"frame-{index}".encode())
+        payload = {"event": "wall_escape_input", "frame_id": frame_id, "key": "s",
+                   "screenshot": str(image), "time_ns": index + 1}
+        rows.append("DU_NAV_DIAG " + json.dumps(payload))
+        rows.append("DU_NAV_DIAG " + json.dumps({"event": "wall_escape_input_result",
+                                                  "frame_id": frame_id, "dispatched": True,
+                                                  "time_ns": index + 2}))
+    marker_image = screenshots / "du-90001-10.png"
+    marker_image.write_bytes(b"marker-frame")
+    rows.append("DU_NAV_DIAG " + json.dumps({
+        "event": "event_marker_detected", "frame_id": "du-90001-10",
+        "time_ns": 10, "screenshot": str(marker_image),
+        "candidate": [[710, 777], [1150, 1190]],
+        "candidate_image": [[610, 577], [1050, 990]],
+        "candidate_screen": [[710, 777], [1150, 1190]],
+        "coordinate_space": "candidate=screen; candidate_image=screenshot_pixels",
+        "screenshot_pos": [100, 200, 1050, 1680], "screenshot_scale_factor": 1,
+        "screenshot_size": [1050, 1680], "marker_source": "color_question_marker",
+        "interaction_prompt": "F",
+    }))
+    rows.append("DU_NAV_DIAG " + json.dumps({"event": "event_interaction_result",
+                                             "frame_id": "du-90000-9", "screenshot": str(outside)}))
+    (folder / "task-tail.log").write_text("\n".join(rows), encoding="utf-8")
+
+    copied = harness.collect_navigation_diagnostic_frames(folder, limit=6)
+
+    assert len(copied) == 6
+    assert all(path.parent == folder and path.is_file() for path in copied)
+    manifest = runner.load(folder / "diagnostic-frames.json")
+    assert len(manifest) == 6
+    assert all(item["screenshot"].startswith("diag-du-") for item in manifest)
+    assert all(item["frame_id"] != "du-90000-9" for item in manifest)
+    input_frames = [item for item in manifest if item["event"] == "wall_escape_input"]
+    assert all(item["input_dispatched"] is True for item in input_frames)
+    assert all(item["input_result_time_ns"] == item["time_ns"] + 1 for item in input_frames)
+    marker = next(item for item in manifest if item["event"] == "event_marker_detected")
+    assert marker["candidate_image"] == [[610, 577], [1050, 990]]
+    assert marker["candidate_screen"] == marker["candidate"]
+    assert marker["screenshot_pos"] == [100, 200, 1050, 1680]
+    assert marker["coordinate_space"].startswith("candidate=screen")
+
+
+def test_navigation_diagnostics_read_full_run_log_and_keep_event_timeline(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    harness.room = [8, 13]
+    folder = tmp_path / ".harness" / ("c" * 32 + "-28")
+    folder.mkdir(parents=True)
+    screenshots = tmp_path / "userdata/logs/screenshots"
+    screenshots.mkdir(parents=True)
+    run_logs = tmp_path / "userdata/logs/runs"
+    run_logs.mkdir(parents=True)
+    full_rows = []
+
+    def add(event, frame_id, timestamp, **details):
+        image = screenshots / f"{frame_id}.png"
+        image.write_bytes(frame_id.encode())
+        stage = details.pop("stage", "8/13|第二位面|事件")
+        full_rows.append("DU_NAV_DIAG " + json.dumps({
+            "event": event, "frame_id": frame_id, "time_ns": timestamp,
+            "stage": stage, "screenshot": str(image), **details,
+        }))
+
+    add("event_marker_detected", "du-00001-1001", 1, interaction_prompt=None,
+        marker_source="ocr_unknown_event")
+    add("event_interaction_result", "du-00002-1002", 2, stage=None, event_screen=True)
+    add("event_interaction_input", "du-00003-1003", 3, key="f", prompt="label")
+    add("event_interaction_input_result", "du-00003-1003", 4, key="f",
+        input_frame_id="du-00003-1003", dispatched=True)
+    add("event_marker_detected", "du-00051-1051", 5, interaction_prompt=None,
+        marker_source="color_question_marker", candidate=[[349, 117], [403, 189]])
+    add("event_interaction_result", "du-00060-1060", 6, stage=None, event_screen=False)
+    add("event_marker_detected", "du-00061-1061", 7, interaction_prompt=None,
+        marker_source="color_question_marker", candidate=[[617, 71], [688, 165]])
+    for index in range(20):
+        add("door_candidate", f"du-{200 + index:05d}-{1200 + index}", 100 + index,
+            candidate=None, sleeping_door_visual=False)
+    full_log = run_logs / "run.log"
+    full_log.write_text("\n".join(full_rows), encoding="utf-8")
+    harness.run_log_path = full_log
+    (folder / "task-tail.log").write_text("\n".join(full_rows[-20:]), encoding="utf-8")
+
+    copied = harness.collect_navigation_diagnostic_frames(folder, limit=8)
+
+    manifest = runner.load(folder / "diagnostic-frames.json")
+    selected = {item["frame_id"] for item in manifest}
+    assert len(copied) == 8
+    assert {"du-00001-1001", "du-00002-1002", "du-00003-1003",
+            "du-00051-1051", "du-00060-1060", "du-00061-1061"} <= selected
+    assert all(item["stage"] is None or item["stage"].startswith("8/13") for item in manifest)
+    assert sum(item["event"] == "event_interaction_result" for item in manifest) == 2
+    assert next(item for item in manifest if item["event"] == "event_interaction_result"
+                and item["event_screen"] is False)
+    input_row = next(item for item in manifest if item["event"] == "event_interaction_input")
+    assert input_row["input_dispatched"] is True
+
+
+def test_navigation_diagnostics_keep_linked_event_approach_frames(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    harness.room = [10, 13]
+    folder = tmp_path / ".harness" / ("d" * 32 + "-12")
+    folder.mkdir(parents=True)
+    screenshots = tmp_path / "userdata/logs/screenshots"
+    screenshots.mkdir(parents=True)
+    rows = []
+    for index, (event, frame_id, details) in enumerate([
+        ("event_approach_input", "du-00001-1001", {"key": "w", "target": {"source": "ocr"}}),
+        ("event_approach_input_result", "du-00001-1001", {"dispatched": True}),
+        ("event_approach_observation", "du-00002-1002", {"input_frame_id": "du-00001-1001"}),
+        ("event_prompt_decision", "du-00003-1003", {"key_visible": False, "elapsed_ms": 100}),
+    ]):
+        image = screenshots / f"{frame_id}.png"
+        image.write_bytes(b"frame")
+        rows.append("DU_NAV_DIAG " + json.dumps({"event": event, "frame_id": frame_id,
+                    "time_ns": index + 1, "stage": "10/13|第三位面|事件",
+                    "screenshot": str(image), **details}))
+    (folder / "task-tail.log").write_text("\n".join(rows), encoding="utf-8")
+    harness.collect_navigation_diagnostic_frames(folder)
+    manifest = runner.load(folder / "diagnostic-frames.json")
+    by_event = {row["event"]: row for row in manifest}
+    assert by_event["event_approach_input"]["input_dispatched"] is True
+    assert by_event["event_approach_observation"]["input_frame_id"] == "du-00001-1001"
+    assert by_event["event_prompt_decision"]["key_visible"] is False
+    assert by_event["event_prompt_decision"]["elapsed_ms"] == 100
+
+
+def test_navigation_diagnostics_prioritize_the_failed_room_and_keep_prompt_input_frames(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = tmp_path
+    harness.room = [6, 13]
+    folder = tmp_path / ".harness" / ("b" * 32 + "-23")
+    folder.mkdir(parents=True)
+    screenshots = tmp_path / "userdata/logs/screenshots"
+    screenshots.mkdir(parents=True)
+    rows = []
+
+    def add(event, frame_id, timestamp, stage, **details):
+        image = screenshots / f"{frame_id}.png"
+        image.write_bytes(frame_id.encode())
+        rows.append("DU_NAV_DIAG " + json.dumps({
+            "event": event, "frame_id": frame_id, "time_ns": timestamp,
+            "stage": stage, "screenshot": str(image), **details,
+        }))
+
+    for index in range(18):
+        add("battle_perception", f"du-{index:05d}-{index + 1000}", index + 1,
+            "5/13|第一位面|战斗", enemy=None)
+    add("battle_perception", "du-90001-2001", 2001, "6/13|第二位面|战斗", enemy=None)
+    add("f_prompt", "du-90002-2002", 2002, "6/13|第二位面|战斗", visible=True)
+    add("door_interaction_input", "du-90003-2003", 2003, "6/13|第二位面|战斗",
+        key="f", purpose="door_prompt")
+    add("door_interaction_result", "du-90003-2003", 2004, "6/13|第二位面|战斗",
+        input_frame_id="du-90003-2003", key="f", dispatched=True)
+    add("door_interaction_observation", "du-90004-2005", 2005,
+        "6/13|第二位面|战斗", input_frame_id="du-90003-2003", stage_after="6/13")
+    (folder / "task-tail.log").write_text("\n".join(rows), encoding="utf-8")
+
+    copied = harness.collect_navigation_diagnostic_frames(folder, limit=5)
+
+    manifest = runner.load(folder / "diagnostic-frames.json")
+    assert len(copied) == 5
+    assert all(item["stage"].startswith("6/13") for item in manifest)
+    assert {item["event"] for item in manifest} >= {
+        "f_prompt", "door_interaction_input", "door_interaction_result",
+        "door_interaction_observation",
+    }
+    prompt = next(item for item in manifest if item["event"] == "f_prompt")
+    assert prompt["visible"] is True
+    input_row = next(item for item in manifest if item["event"] == "door_interaction_input")
+    assert input_row["purpose"] == "door_prompt"
+    assert input_row["input_dispatched"] is True
+    assert input_row["input_result_time_ns"] == 2004
+    observation = next(item for item in manifest if item["event"] == "door_interaction_observation")
+    assert observation["input_frame_id"] == "du-90003-2003"
+
+
+@pytest.mark.parametrize(("current_create_time", "should_block"), [(200.0, False), (100.0, True)])
+def test_close_gui_distinguishes_reused_pid_and_finalizes_session_status(
+        tmp_path, current_create_time, should_block):
+    class FakeProcess:
+        def create_time(self):
+            return current_create_time
+
+    class FakePsutil:
+        class NoSuchProcess(Exception):
+            pass
+
+        class Error(Exception):
+            pass
+
+        @staticmethod
+        def pid_exists(_pid):
+            return True
+
+        @staticmethod
+        def Process(_pid):
+            return FakeProcess()
+
+    harness = object.__new__(runner.Harness)
+    harness.gui = SimpleNamespace(wait=Mock())
+    harness.gui_pid = 37252
+    harness.gui_pid_create_time = 100.0
+    harness.psutil = FakePsutil
+    harness.limits = {}
+    folder = tmp_path / "attempt"
+    folder.mkdir()
+    runner.put(folder / "status.json", {"state": "closing", "pid": 37252})
+
+    if should_block:
+        with pytest.raises(runner.Blocked, match="GUI 프로세스가 아직 실행 중"):
+            harness.close_gui(folder)
+        assert runner.load(folder / "status.json")["state"] == "closing"
+    else:
+        harness.close_gui(folder)
+        status = runner.load(folder / "status.json")
+        assert status["state"] == "closed"
+        assert status["closed_at"]
+
+
+def test_verify_once_records_terminal_state_when_setup_raises(tmp_path):
+    harness = object.__new__(runner.Harness)
+    harness.data = tmp_path / ".harness"
+    harness.data.mkdir()
+    harness.store = Mock()
+    harness.game_lease = lambda: (_ for _ in ()).throw(RuntimeError("lease setup failed"))
+
+    harness.verify_saved_checkpoint("a" * 32, 7, "b" * 40)
+
+    harness.store.add.assert_called_once()
+    args, kwargs = harness.store.add.call_args
+    assert args[2] == "VERIFICATION_BLOCKED"
+    assert args[3] == "lease setup failed"
+    assert kwargs["terminal"] is True
+
+
+def test_dashboard_reports_verification_terminal_state_and_collapsible_evidence(tmp_path):
+    store = Store(tmp_path)
+    run = "a" * 32
+    artifact = f"{run}-1"
+    (tmp_path / artifact).mkdir()
+    (tmp_path / artifact / "task-tail.log").write_text("diagnostic", encoding="utf-8")
+    store.add(run, 1, "RUNNING", "실제 GUI 탐사 진행", room=[2, 13], equations=[0, 3], artifact=artifact)
+    store.add(run, 1, "VERIFICATION_BLOCKED", "저장 탐사 1회 검증 중단", terminal=True, artifact=artifact)
+    settings = SimpleNamespace(current=lambda: ("", ""))
+    harness = SimpleNamespace(store=store, data=tmp_path, codex_settings=settings,
+                              validation_progress=lambda _event: "")
+    credentials = {"username": "test", "token": "test", "csrf": "nonce"}
+    dashboard = object.__new__(runner.Dashboard)
+    dashboard.harness, dashboard.credentials, dashboard.path = harness, credentials, "/"
+    dashboard.allowed = lambda: True
+    captured = {}
+    dashboard.respond = lambda body, _mime: captured.update(page=body.decode())
+
+    try:
+        dashboard.do_GET()
+        page = captured["page"]
+        assert "VERIFICATION_BLOCKED" in page
+        assert 'value="start-once">단독 검증 1회</button>' in page
+        assert 'value="resume-once">저장 재개 검증 1회</button>' in page
+        assert 'value="takeover-current">현재 탐사 인수</button>' in page
+        assert '<summary>증거 보기</summary>' in page
+        assert "overflow-x:auto" in page
+        assert "@media(max-width:600px)" in page
+        assert 'data-label="시각"' in page
+        assert 'data-label="내역"' in page
+        assert "grid-template-columns:3.8rem minmax(0,1fr)" in page
+        assert "RUNNING · 누적 완주" not in page
+    finally:
+        store.db.close()
+
+
+def test_takeover_current_creates_new_campaign_with_live_room_checkpoint(tmp_path, monkeypatch):
+    previous = {"state": "BLOCKED", "run": "b" * 32, "attempt": 1}
+    (tmp_path / "result.json").write_text(json.dumps(previous), encoding="utf-8")
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.control = runner.Lock()
+    harness.thread = None
+    harness.continuing = False
+    harness.command = None
+
+    class DeferredThread:
+        def __init__(self, target, daemon):
+            self.target, self.daemon, self.started = target, daemon, False
+
+        def is_alive(self):
+            return False
+
+        def start(self):
+            self.started = True
+
+    monkeypatch.setattr(runner, "Thread", DeferredThread)
+    harness.request("takeover-current")
+
+    recovery = json.loads((tmp_path / f"{harness.run}-recovery.json").read_text(encoding="utf-8"))
+    assert harness.run != previous["run"]
+    assert harness.attempt == 0
+    assert harness.continuing
+    assert recovery == {"phase": "verify", "attempt": 0, "room": [1, 13]}
+    assert harness.thread.started
+
+
+def test_resume_once_keeps_run_and_attempt_and_rejects_missing_save(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.control = runner.Lock()
+    harness.thread = None
+    with pytest.raises(runner.Blocked):
+        harness.request("resume-once")
+
+    class DeferredThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(runner, "Thread", DeferredThread)
+    runner.put(tmp_path / "result.json", {"state": "BLOCKED", "run": "b" * 32, "attempt": 12})
+    harness.request("resume-once")
+    assert (harness.run, harness.attempt) == ("b" * 32, 12)
+    assert harness.continuing and harness.single_attempt and harness.resume_once
+    assert harness.current_result_path() == tmp_path / "result.json"
 
 
 def make_git_checkout(path):
@@ -313,6 +753,8 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
     folder.mkdir(parents=True)
     (folder / "task-tail.log").write_text("observed error", encoding="utf-8")
     (folder / "error.png").touch()
+    (folder / "sample-1.png").touch()
+    (folder / "sample-0.png").touch()
     prompts = []
     calls = 0
 
@@ -330,7 +772,12 @@ def test_repair_retries_no_patch_and_failed_validation_with_evidence(tmp_path, m
         assert "--approve-for-me" in command
         assert "--sandbox" not in command and "-a" not in command
         assert "PATH" in env
-        assert command[-4:] == ["--image", str(agent_root / ".harness/codex-evidence/error.png"), "--", "-"]
+        evidence_images = [
+            agent_root / ".harness/codex-evidence" / name
+            for name in ("error.png", "sample-1.png", "sample-0.png")
+        ]
+        assert command[command.index("--image") + 1:command.index("--")] == list(map(str, evidence_images))
+        assert all(path.is_file() for path in evidence_images)
         summary = Path(command[command.index("-o") + 1])
         if calls == 1:
             summary.write_text("NO_PATCH: no mode evidence", encoding="utf-8")
@@ -393,7 +840,15 @@ def test_repair_blocks_after_remaining_budget_without_validating_missing_patch(t
     assert not list(Path(tempfile.gettempdir()).glob("march7th-codex-ssssssss-*"))
 
 
-@pytest.mark.parametrize("current", [1, 5, 11, 12, 13])
+@pytest.mark.parametrize("room", [[1, 13], [11, 17]])
+def test_takeover_rejects_incompatible_first_hud(room):
+    progress = Progress(0, checkpoint=[11, 13])
+    with pytest.raises(runner.CheckpointUnavailable):
+        observe(progress, 1, "room", room=room)
+    assert not progress.checkpoint_verified()
+
+
+@pytest.mark.parametrize("current", [11, 12, 13])
 def test_takeover_starts_at_live_room_and_requires_completion(current):
     progress = Progress(0, checkpoint=[11, 13])
     observe(progress, 1, "room", room=None)
@@ -457,6 +912,89 @@ def test_resume_repairs_from_existing_evidence_before_starting_saved_gui(tmp_pat
         harness.store.db.close()
 
 
+def test_single_attempt_failure_is_terminal_without_repair_or_retry(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = harness.root = tmp_path
+    harness.run = "e" * 32
+    harness.attempt = 0
+    harness.continuing = False
+    harness.single_attempt = True
+    harness.command = None
+    harness.limits = {"total_seconds": 30, "max_attempts": 8, "max_repairs": 5,
+                      "same_failure_limit": 3}
+    harness.store = Store(tmp_path)
+    runner.put(tmp_path / "result.json", {"state": "SUCCESS", "run": "f" * 32, "attempt": 15})
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError,
+                                                  "process_iter": staticmethod(lambda *_: ())})
+    attempts = []
+
+    def fail_once(folder, checkpoint):
+        attempts.append((folder.name, checkpoint))
+        raise runner.Failure("복구 가능한 GUI 오류")
+
+    harness.run_attempt = fail_once
+    harness.repair = lambda *_args: pytest.fail("single attempt must not invoke repair")
+    harness.save_blocked_handoff = lambda _reason: None
+    try:
+        harness.campaign()
+        result = runner.load(tmp_path / f"{harness.run}-result.json")
+        assert attempts == [(f"{harness.run}-1", None)]
+        assert result["state"] == "BLOCKED"
+        assert result["attempt"] == 1
+        assert "자동 수정이나 재시도 없이" in result["reason"]
+        assert runner.load(tmp_path / "result.json")["run"] == "f" * 32
+        assert runner.load(harness.recovery_path(), {}) == {}
+        assert harness.store.latest(1)[0]["state"] == "BLOCKED"
+    finally:
+        harness.store.db.close()
+
+
+def test_hud_failure_after_continue_preserves_takeover(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.branch = "test"
+    harness.work_branch = lambda _: None
+
+    def failed(_folder, _status, progress):
+        assert progress.checkpoint == (2, 13)
+        raise runner.Failure("진도 계속하기 후 저장된 구역을 확인하지 못했습니다.")
+
+    harness.observe_attempt = failed
+    with pytest.raises(runner.CheckpointUnavailable):
+        harness.monitor(tmp_path, {"session": "test"}, [2, 13])
+
+
+def test_resume_once_failure_preserves_latest_checkpoint_without_repair(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = harness.root = tmp_path
+    harness.run = "e" * 32
+    harness.attempt = 12
+    harness.continuing = harness.single_attempt = harness.resume_once = True
+    harness.command = None
+    harness.content = runner.divergent
+    harness.limits = {"total_seconds": 30, "max_attempts": 8, "max_repairs": 5}
+    harness.store = Store(tmp_path)
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError})
+    harness.save_recovery({"phase": "verify", "attempt": 12, "room": [10, 13], "objective": None})
+    harness.save_blocked_handoff = lambda _reason: None
+    harness.repair = lambda *_args: pytest.fail("diagnostic resume must not repair")
+    attempts = []
+
+    def fail(folder, checkpoint):
+        attempts.append((folder.name, checkpoint))
+        harness.room, harness.objective = [11, 13], None
+        raise runner.Failure("구역 또는 전투 목표 진행 정지")
+
+    harness.run_attempt = fail
+    try:
+        harness.campaign()
+        assert attempts == [(f"{harness.run}-13", [10, 13])]
+        assert runner.load(tmp_path / "result.json")["state"] == "BLOCKED"
+        assert runner.load(harness.recovery_path())["room"] == [11, 13]
+        assert runner.load(harness.recovery_path())["phase"] == "verify"
+    finally:
+        harness.store.db.close()
+
+
 def test_new_failed_attempt_gets_fresh_repair_budget(tmp_path):
     harness = runner.Harness.__new__(runner.Harness)
     harness.data = harness.root = tmp_path
@@ -490,6 +1028,31 @@ def test_new_failed_attempt_gets_fresh_repair_budget(tmp_path):
         harness.store.db.close()
 
 
+def test_newer_room_evidence_supersedes_stale_repair_checkpoint(tmp_path):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = tmp_path
+    harness.run = "e" * 32
+    harness.attempt = 11
+    harness.continuing = True
+    harness.content = runner.divergent
+    harness.equations = None
+    folder = tmp_path / f"{harness.run}-11"
+    folder.mkdir()
+    (folder / "progress.jsonl").write_text(
+        json.dumps({"event": "room", "room": [11, 13], "station": "event",
+                    "objective": None, "equations": [2, 4]}) + "\n",
+        encoding="utf-8",
+    )
+    harness.save_recovery({"phase": "repair", "attempt": 11, "reason": "stalled at 10/13",
+                           "room": [10, 13], "objective": None, "equations": [2, 4]})
+
+    recovery = harness.previous_recovery([])
+
+    assert recovery == {"phase": "verify", "attempt": 11, "room": [11, 13],
+                        "objective": None, "equations": [2, 4]}
+    assert runner.load(harness.recovery_path()) == recovery
+
+
 def test_resume_does_not_start_fresh_if_no_exploration_is_available(tmp_path, monkeypatch):
     harness = runner.Harness.__new__(runner.Harness)
     harness.data = tmp_path
@@ -502,7 +1065,8 @@ def test_resume_does_not_start_fresh_if_no_exploration_is_available(tmp_path, mo
     harness.limits = {"total_seconds": 30, "max_attempts": 4, "max_repairs": 2}
     harness.store = Store(tmp_path)
     harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError, "process_iter": staticmethod(lambda *_: ())})
-    harness.save_recovery({"phase": "verify", "room": [11, 13]})
+    harness.save_recovery({"phase": "verify", "attempt": 1, "room": [11, 13],
+                           "objective": [0, 3]})
     modes = []
 
     def run_attempt(_folder, checkpoint):
@@ -515,6 +1079,34 @@ def test_resume_does_not_start_fresh_if_no_exploration_is_available(tmp_path, mo
         harness.campaign()
         assert modes == [[11, 13]]
         assert harness.store.completed_runs() == 0
+        assert runner.load(tmp_path / "result.json")["state"] == "BLOCKED"
+        assert runner.load(harness.recovery_path()) == {
+            "phase": "verify", "attempt": 2, "room": [11, 13], "objective": [0, 3],
+        }
+    finally:
+        harness.store.db.close()
+
+
+@pytest.mark.parametrize("room", [None, []])
+def test_resume_without_confirmed_room_blocks_before_gui(tmp_path, monkeypatch, room):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.data = harness.root = tmp_path
+    monkeypatch.setattr(runner, "git", lambda *args, **_kwargs: "test-value")
+    harness.run = "f" * 32
+    harness.attempt = 1
+    harness.continuing = True
+    harness.command = None
+    harness.limits = {"total_seconds": 30, "max_attempts": 4, "max_repairs": 2}
+    harness.store = Store(tmp_path)
+    harness.psutil = type("ProcessErrors", (), {"Error": RuntimeError, "process_iter": staticmethod(lambda *_: ())})
+    harness.save_recovery({"phase": "verify", "attempt": 1, "room": room, "objective": None})
+    checkpoints = []
+    harness.run_attempt = lambda _folder, checkpoint: checkpoints.append(checkpoint)
+
+    try:
+        harness.campaign()
+
+        assert checkpoints == []
         assert runner.load(tmp_path / "result.json")["state"] == "BLOCKED"
     finally:
         harness.store.db.close()
@@ -641,6 +1233,31 @@ def test_timeout_closing_gui_preserves_original_error_for_resume(tmp_path, monke
     assert recovery["phase"] == "repair" and recovery["room"] == [1, 13]
     assert recovery["reason"] == "battle progress stalled"
     assert events[-1][2]["original_error"] == "battle progress stalled"
+
+
+def test_stopping_before_first_resume_sample_preserves_saved_checkpoint(tmp_path, monkeypatch):
+    harness = runner.Harness.__new__(runner.Harness)
+    harness.root = harness.data = tmp_path
+    harness.run = "e" * 32
+    harness.attempt = 29
+    harness.python = tmp_path / "python.exe"
+    harness.python.touch()
+    harness.branch = "fix/du"
+    harness.record = lambda *_args, **_kwargs: None
+    harness.work_branch = lambda _expected: harness.branch
+    harness.launch = lambda *_args, **_kwargs: {}
+    harness.monitor = lambda *_args: (_ for _ in ()).throw(InterruptedError("stop"))
+    harness.close_gui = lambda _folder: None
+    runner.put(harness.recovery_path(), {"phase": "verify", "attempt": 28,
+                                        "room": [4, 13], "objective": [0, 3]})
+    monkeypatch.setattr(runner, "version", lambda *_args: {"sha": "tested"})
+
+    with pytest.raises(InterruptedError, match="stop"):
+        harness.run_attempt(tmp_path / "attempt-29", [4, 13])
+
+    assert runner.load(harness.recovery_path()) == {
+        "phase": "verify", "attempt": 29, "room": [4, 13], "objective": [0, 3],
+    }
 
 
 @pytest.mark.parametrize("branch,dirty,expected,allowed", [

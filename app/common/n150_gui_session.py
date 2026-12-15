@@ -68,6 +68,7 @@ def install(window):
         now = time.monotonic()
         if closing:
             if not window.runController.isTaskRunning():
+                publish("closed")
                 timer.stop()
                 window.quitApp()
             return

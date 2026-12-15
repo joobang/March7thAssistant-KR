@@ -6,6 +6,29 @@ import pytest
 from tools.test_harness import retention, runner
 
 
+def test_run_record_snapshot_permission_error_is_nonfatal(tmp_path, monkeypatch):
+    folder = tmp_path / "attempt"
+    folder.mkdir()
+    run = {"status": "stopped", "exit_code": 6}
+
+    def denied(_path, _value):
+        raise PermissionError("transient Windows file lock")
+
+    monkeypatch.setattr(runner, "put", denied)
+    error = runner.snapshot_run_record(folder, run)
+    assert isinstance(error, PermissionError)
+    assert not (folder / "run-record.json").exists()
+
+
+def test_run_record_snapshot_skips_unchanged_record(tmp_path, monkeypatch):
+    folder = tmp_path / "attempt"
+    folder.mkdir()
+    run = {"status": "running", "pid": 10}
+    (folder / "run-record.json").write_text(json.dumps(run), encoding="utf-8")
+    monkeypatch.setattr(runner, "put", lambda *_: pytest.fail("unchanged record should not be replaced"))
+    assert runner.snapshot_run_record(folder, run) is None
+
+
 @pytest.mark.parametrize("stop_at", [None, "transition"])
 def test_resumed_observer_keeps_gui_until_all_evidence(tmp_path, monkeypatch, stop_at):
     harness = runner.Harness.__new__(runner.Harness)

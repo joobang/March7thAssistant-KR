@@ -900,6 +900,13 @@ class BackgroundInput(InputBase):
             return True
         return self._perform_foreground_mouse(1, lambda: self.api.mouse_move_relative(dx, dy), relative=True)
 
+    def turn_camera(self, hwnd, horizontal_delta, *, vertical_delta=0):
+        """在后台输入模式下，按游戏窗口身份校验后安全地相对移动鼠标。"""
+        window = self.api.resolve(self.title, self.process_name)
+        if window.hwnd != hwnd:
+            return False
+        return self.mouse_move_relative(horizontal_delta, vertical_delta)
+
     def _perform_foreground_mouse(self, count, action, *, relative=False):
         """滚轮和视角共用临时前台、用户切窗检测和恢复流程。"""
         self._pause.checkpoint()

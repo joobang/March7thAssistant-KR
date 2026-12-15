@@ -63,6 +63,16 @@ def test_re_enter_uses_the_same_custom_key_for_matching_and_input(task):
     assert [call.args[0] for call in auto.press_key.call_args_list] == ["esc", "space"]
 
 
+def test_route_loading_uses_targeted_ocr_only_for_a_recent_confirmed_route(task):
+    obj, _, module = task
+    areas = module.KOREAN_ROUTE_LOADING_OCR_AREAS
+
+    assert obj.korean_route_loading_ocr_areas(("event", 1), 100, 144) == areas
+    assert obj.korean_route_loading_ocr_areas(("event", 1), 100, 145) == ()
+    assert obj.korean_route_loading_ocr_areas(("event", 0), 100, 101) == ()
+    assert obj.korean_route_loading_ocr_areas(None, 100, 101) == ()
+
+
 @pytest.mark.parametrize("texts,changed", [
     (["（3/13）第一位面-异常"] * 3, True),
     (["( 3 / 13 ) 第一位面-异常"] * 3, True),
@@ -190,6 +200,23 @@ def test_reward_title_does_not_mark_stage_finished(task):
     assert obj.stage_finish is False
 
 
+def test_wish_selection_uses_korean_confirm_text(task, monkeypatch):
+    obj, auto, module = task
+    monkeypatch.setenv("M7A_GAME_LANGUAGE", "ko_KR")
+
+    obj.process_wish()
+
+    confirm = next(call for call in auto.click_element.call_args_list
+                   if call.args and call.args[0] == "확인")
+    assert confirm.args[1] == "text"
+    assert confirm.kwargs == {
+        "max_retries": 10,
+        "crop": module.du.PROBES["wish_confirm"].area,
+        "include": True,
+    }
+    assert not any(call.args and call.args[0] == "确认" for call in auto.click_element.call_args_list)
+
+
 def test_completed_stage_with_unchanged_label_still_reenters(task):
     obj, auto, _ = task
     obj.stage_finish = True
@@ -235,3 +262,75 @@ def test_event_recovery_stops_old_event_loop_when_stage_changed(task):
     obj.detect_events.assert_called_once()
     obj.process_re_enter.assert_called_once()
     obj.process_leave.assert_not_called()
+
+def test_saved_reentry_retries_previously_ignored_investigation_prompt(task, monkeypatch):
+    obj, _, module = task
+    stage = "5/13|第二位面|事件"
+    obj.current_stage = stage
+    obj._korean_navigation_stage_started_at = 1
+    obj._korean_ignored_investigation_stages = {stage}
+    obj._korean_ignored_investigation_prompt = True
+    obj.korean_frame = Mock(return_value=Mock())
+    obj.reload_korean_stage = Mock(return_value=True)
+    obj.load_korean_retry_attempt = Mock(return_value=0)
+    obj.save_korean_stage_timer = Mock()
+    obj.save_korean_retry_attempt = Mock()
+    monkeypatch.setattr(module.du, "korean_battle_controls", lambda _image: (False, False))
+    monkeypatch.setattr(module.time, "monotonic", lambda: 1000)
+    monkeypatch.setattr(module, "du_observer", SimpleNamespace(
+        navigation_recovered=Mock(), verify_room_once=Mock(return_value=False),
+    ))
+
+    obj.recover_korean_navigation(set(), "사건 목표 정체")
+
+    assert stage not in obj._korean_ignored_investigation_stages
+    assert not obj._korean_ignored_investigation_prompt
+    obj.reload_korean_stage.assert_called_once_with()
+
+
+def test_sleeping_event_route_uses_saved_retry_after_repeating_spawn(task):
+    obj, _, _ = task
+
+    first_attempt = obj.korean_event_escape_routes_for_stage(
+        "event", sleeping_door=True, retry=0,
+    )
+    first_saved_retry = obj.korean_event_escape_routes_for_stage(
+        "event", sleeping_door=True, retry=1,
+    )
+    repeated_saved_retry = obj.korean_event_escape_routes_for_stage(
+        "event", sleeping_door=True, retry=2,
+    )
+    ordinary_event_first_retry = obj.korean_event_escape_routes_for_stage(
+        "event", sleeping_door=False, retry=3,
+    )
+
+    assert first_attempt == obj.korean_event_escape_routes(defer_forward=False)
+    assert first_saved_retry == first_attempt
+    assert repeated_saved_retry == obj.korean_event_escape_routes(defer_forward=True, retry=2)
+    assert repeated_saved_retry != first_attempt
+    assert ordinary_event_first_retry == obj.korean_event_escape_routes(defer_forward=True, retry=3)
+    assert ordinary_event_first_retry != first_attempt
+
+
+def test_process_random_door_blocks_edge_clipped_sleeping_door_before_interaction(task, monkeypatch):
+    from PIL import Image
+
+    obj, auto, module = task
+    image_path = (Path(__file__).resolve().parents[1] / "test_localization" / "fixtures"
+                  / "du_sleeping_door_right_edge_marker.png")
+    auto.screenshot = Image.new("RGB", (1024, 768), (32, 32, 32))
+    with Image.open(image_path) as crop:
+        auto.screenshot.paste(crop, (930, 45))
+    frame = Mock()
+    frame.has_sleeping_door.return_value = False
+    frame.stage.return_value = module.du.Stage(2, 13, 1, "event")
+    obj.korean_frame = Mock(return_value=frame)
+    obj.open_korean_door = Mock(return_value=False)
+    monkeypatch.setattr(module.du, "game_language", lambda _cfg: "ko_KR")
+
+    assert not obj.process_random_door(initial_result=((931, 331), (1053, 903)))
+
+    obj.open_korean_door.assert_called_once_with(
+        frame, frame.stage(), sleeping_marker_override=True,
+    )
+    auto.press_key.assert_not_called()

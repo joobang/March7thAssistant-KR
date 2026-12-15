@@ -735,6 +735,19 @@ def test_recreated_target_drops_previous_mouse_position(backend):
     assert [event for event in b.api.events if event[0]=='scroll'][-1][-1] == (1060,740)
 
 
+def test_turn_camera_uses_background_relative_mouse_and_restores_focus(backend):
+    b = backend
+    assert b.input.turn_camera(b.api.game.hwnd, 1280, vertical_delta=-240)
+    assert ('relative', 1280, -240, b.api.game.hwnd) in b.api.events
+    assert b.api.foreground() == b.api.original.hwnd
+
+
+def test_turn_camera_rejects_unrelated_window_handle(backend):
+    b = backend
+    assert b.input.turn_camera(b.api.other.hwnd, 1280) is False
+    assert not any(event[0] == 'relative' for event in b.api.events)
+
+
 def test_cancel_and_user_focus_change_never_restores_old_window(backend):
     b=backend
     def stop():

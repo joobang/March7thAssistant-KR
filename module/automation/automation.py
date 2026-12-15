@@ -1,5 +1,6 @@
 import sys
 import time
+from module.diagnostics import latency
 import math
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -113,7 +114,7 @@ class Automation(metaclass=SingletonMeta):
                 method = _reject_touch_input(name)
             else:
                 method = pause_guard(getattr(self.input_handler, name))
-            setattr(self, name, method)
+            setattr(self, name, latency.input_method(name, method))
         self.connection = backend, profile
 
     def close_input(self):
@@ -228,6 +229,7 @@ class Automation(metaclass=SingletonMeta):
         )
 
     @pause_guard
+    @latency.capture
     def take_screenshot(self, crop=(0, 0, 1, 1), use_background_screenshot=None, prefer_frame_screenshot=True):
         """
         捕获游戏窗口的截图。
@@ -524,22 +526,25 @@ class Automation(metaclass=SingletonMeta):
         self.logger.debug(f"目标文字：{', '.join(targets)} 未找到匹配文字")
         return None, None
 
+    @latency.image_request
     def perform_ocr(self, *, raise_on_error=False, regions=None):
         """刷新 OCR 结果。调用方需要重试时，可以接收识别异常。"""
         try:
-            image = np.array(self.screenshot)
+            with latency.span("image_prepare"):
+                image = np.array(self.screenshot)
             if regions:
-                tiles = [(image[top:bottom, left:right], left, top) for left, top, right, bottom in regions]
-                height = sum(tile.shape[0] + 12 for tile, _, _ in tiles)
-                width = max(tile.shape[1] for tile, _, _ in tiles)
-                packed = np.zeros((height, width, 3), dtype=image.dtype)
-                positions = []
-                y = 0
-                for tile, left, top in tiles:
-                    h, w = tile.shape[:2]
-                    packed[y:y + h, :w] = tile[:, :, :3]
-                    positions.append((y, y + h, w, left, top - y))
-                    y += h + 12
+                with latency.span("image_pack"):
+                    tiles = [(image[top:bottom, left:right], left, top) for left, top, right, bottom in regions]
+                    height = sum(tile.shape[0] + 12 for tile, _, _ in tiles)
+                    width = max(tile.shape[1] for tile, _, _ in tiles)
+                    packed = np.zeros((height, width, 3), dtype=image.dtype)
+                    positions = []
+                    y = 0
+                    for tile, left, top in tiles:
+                        h, w = tile.shape[:2]
+                        packed[y:y + h, :w] = tile[:, :, :3]
+                        positions.append((y, y + h, w, left, top - y))
+                        y += h + 12
                 self.ocr_result = []
                 for box, result in ocr.recognize_multi_lines(packed) or ():
                     for start, end, w, dx, dy in positions:

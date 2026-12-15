@@ -3,6 +3,7 @@
 import argparse
 import base64
 from collections import Counter
+from contextlib import contextmanager
 import ctypes
 from datetime import datetime
 from functools import partial
@@ -27,7 +28,8 @@ import time
 import uuid
 from xml.etree import ElementTree
 
-from tools.test_harness import divergent, retention
+from tools.test_harness import direct_status, divergent, retention
+from module.diagnostics import latency
 from tools.test_harness.divergent import CheckpointUnavailable, Progress
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -183,6 +185,18 @@ def put(path, value):
     scratch.replace(path)
 
 
+def snapshot_run_record(folder, run):
+    """Copy the GUI record for evidence without making observation depend on it."""
+    path = folder / "run-record.json"
+    if load(path, {}) == run:
+        return None
+    try:
+        put(path, run)
+    except OSError as error:
+        return error
+    return None
+
+
 def git(*args, root=ROOT):
     return subprocess.check_output(["git", *args], cwd=root).decode("utf-8").strip()
 
@@ -246,20 +260,40 @@ class Store:
             ).fetchone()[0]
 
 
+def repair_files_for(content=divergent):
+    return content.REPAIR_FILES | getattr(content, "REPAIR_TEST_FILES", set())
+
+
+def repair_scope_report(files, content=divergent):
+    actual = sorted(set(files))
+    allowed = sorted(repair_files_for(content))
+    unexpected = sorted(set(actual) - set(allowed))
+    return {
+        "changed_paths": actual,
+        "allowed_paths": allowed,
+        "unexpected_paths": unexpected,
+        "accepted": bool(actual) and not unexpected,
+    }
+
+
 def valid_patch(patch, content=divergent):
     names = set()
+    current_path = None
     for line in patch.splitlines():
         if line.startswith("diff --git "):
             header = re.fullmatch(r"diff --git a/(\S+) b/(\S+)", line)
-            allowed = content.REPAIR_FILES | getattr(content, "REPAIR_TEST_FILES", set())
-            if not header or header[1] != header[2] or header[1] not in allowed:
+            if not header or header[1] != header[2] or header[1] not in repair_files_for(content):
                 return False
-            names.add(header[1])
+            current_path = header[1]
+            names.add(current_path)
         elif line.startswith(("new file mode", "deleted file mode", "rename ", "copy ", "GIT binary patch",
                               "old mode", "new mode")):
             return False
         elif line[:1] in {"+", "-"} and not line.startswith(("+++", "---")):
-            if any(mark in line for mark in content.PROTECTED):
+            # Protected identifiers guard production behavior, not test code
+            # that must name the protected dependency in its test double.
+            if current_path not in content.REPAIR_TEST_FILES and any(
+                    mark in line for mark in content.PROTECTED):
                 return False
     return bool(names)
 
@@ -275,6 +309,17 @@ def replay_report(report):
     if not entries:
         raise Blocked("OCR 재생 테스트 결과가 비어 있습니다.")
     return entries
+
+
+def replay_has_regression(baseline, candidate):
+    """Reject missing or worsened tests, while allowing new passing cases."""
+    if not baseline.keys() <= candidate.keys():
+        return True
+    if any(candidate[key] not in (outcome, "passed")
+           for key, outcome in baseline.items()):
+        return True
+    return any(outcome != "passed"
+               for key, outcome in candidate.items() if key not in baseline)
 
 
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -351,22 +396,101 @@ class Harness:
         self.control = Lock()
         self.thread = None
         self.command = None
+        self.single_attempt = False
+        self.resume_once = False
 
     def record(self, state, message, **fields):
         self.store.add(self.run, self.attempt, state, message, **fields)
 
+    def current_result_path(self):
+        isolated = getattr(self, "single_attempt", False) and not getattr(self, "resume_once", False)
+        name = f"{self.run}-result.json" if isolated else "result.json"
+        return self.data / name
+
+    def verify_once(self, run, attempt, sha):
+        if not re.fullmatch(r"[0-9a-f]{32}", run) or not re.fullmatch(r"[0-9a-f]{40}", sha) or attempt < 1:
+            raise ValueError("Invalid verification target")
+        with self.control:
+            if self.thread and self.thread.is_alive():
+                raise Blocked("Harness worker is active")
+            self.thread = Thread(target=self.verify_saved_checkpoint, args=(run, attempt, sha), daemon=True)
+            self.thread.start()
+
+    def verify_saved_checkpoint(self, run, attempt, sha):
+        attempt_folder = self.data / f"{run}-{attempt}"
+        folder = attempt_folder / "verify-once"
+        try:
+            with self.game_lease():
+                self.branch = self.work_branch()
+                self.run, self.attempt = run, attempt
+                result = load(self.data / "result.json", {})
+                recovery = load(self.recovery_path(), {})
+                source = load(self.data / f"{run}-source.json", {})
+                timer = load(self.root / "userdata/logs/korean_stage_timer.json", {})
+                if (result.get("state") != "BLOCKED" or result.get("run") != run
+                        or result.get("attempt") != attempt or recovery.get("attempt") != attempt
+                        or recovery.get("room") != [2, 13] or timer.get("stage") != "2/13|1|event"
+                        or timer.get("retry_attempt") != 4 or not attempt_folder.is_dir()
+                        or source != {"branch": self.branch, "root": str(self.root), "content": self.content.TASK}
+                        or git("rev-parse", "HEAD", root=self.root) != sha or self.existing_gui()):
+                    raise Blocked("Verification target or live worker state has changed")
+                folder.mkdir()
+                self.verification_folder = folder
+                self.command = self.gui = self.gui_pid = self.last_progress = None
+                self.deadline = time.monotonic() + min(300, self.limits["total_seconds"])
+                try:
+                    status = self.launch(folder, verify_saved=True)
+                    deployed = version(self.root, self.python)
+                    if deployed["sha"] != sha:
+                        raise Blocked("Verification SHA changed")
+                    put(folder / "deployment.json", deployed)
+                    self.monitor(folder, status, [2, 13])
+                except Exception as error:
+                    self.collect_error_image(folder)
+                    put(folder / "verification.json", {"state": "BLOCKED", "reason": str(error)})
+                else:
+                    put(folder / "verification.json", {"state": "VERIFIED", "room": [3, 13]})
+                finally:
+                    try:
+                        self.close_gui(folder)
+                    finally:
+                        self.verification_folder = None
+                outcome = load(folder / "verification.json", {})
+                verified = outcome.get("state") == "VERIFIED"
+                self.record("VERIFICATION_VERIFIED" if verified else "VERIFICATION_BLOCKED",
+                            "저장 탐사 1회 검증 완료" if verified else
+                            f"저장 탐사 1회 검증 중단: {outcome.get('reason', '원인 기록 없음')}",
+                            artifact=folder.name, terminal=True, verification=outcome.get("state"), sha=sha)
+        except Exception as error:
+            # Every verification worker exit must be terminal in dashboard history.
+            # Failures before the inner launch block used to leave RUNNING on top.
+            outcome_file = folder / "verification.json"
+            if folder.is_dir() and not outcome_file.exists():
+                put(outcome_file, {"state": "BLOCKED", "reason": str(error)})
+            self.verification_folder = None
+            self.store.add(run, attempt, "VERIFICATION_BLOCKED", str(error), terminal=True,
+                           artifact=f"{folder.name if folder.is_dir() else attempt_folder.name}",
+                           verification="BLOCKED", sha=sha)
+
     def request(self, action):
         with self.control:
             active = self.thread and self.thread.is_alive()
-            if action in {"start", "resume"} and not active:
+            if action in {"start", "start-once", "resume", "resume-once", "takeover-current"} and not active:
                 previous = load(self.data / "result.json", {})
-                continuing = action == "resume" and previous.get("state") in {
+                if action == "resume-once" and previous.get("state") not in {"PAUSED", "BLOCKED", "STOPPED"}:
+                    raise Blocked("재개할 저장 탐사가 없습니다.")
+                takeover = action == "takeover-current"
+                continuing = takeover or (action in {"resume", "resume-once"} and previous.get("state") in {
                     "RUNNING", "PAUSED", "BLOCKED", "STOPPED",
-                }
-                self.run = previous["run"] if continuing else uuid.uuid4().hex
-                self.attempt = previous["attempt"] if continuing else 0
+                })
+                self.run = (previous["run"] if continuing and not takeover else uuid.uuid4().hex)
+                self.attempt = previous["attempt"] if continuing and not takeover else 0
                 self.continuing = continuing
+                self.single_attempt = action in {"start-once", "resume-once"}
+                self.resume_once = action == "resume-once"
                 self.command = None
+                if takeover:
+                    self.save_recovery({"phase": "verify", "attempt": 0, "room": [1, 13]})
                 self.thread = Thread(target=self.run_on_work_branch, daemon=True)
                 self.thread.start()
             elif active and action in {"pause", "stop"}:
@@ -382,18 +506,23 @@ class Harness:
             raise Blocked("작업 트리에 커밋되지 않은 변경이 있습니다.")
         return branch
 
+    @contextmanager
+    def game_lease(self):
+        with (self.common_dir / "harness-game.lock").open("a+b") as lease:
+            if sys.platform == "win32":
+                import msvcrt
+
+                lease.seek(0)
+                try:
+                    msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError as error:
+                    raise Blocked("다른 KR 작업 브랜치에서 게임 하네스를 실행 중입니다.") from error
+            yield
+
     def run_on_work_branch(self):
         try:
             self.branch = self.work_branch()
-            with (self.common_dir / "harness-game.lock").open("a+b") as lease:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    lease.seek(0)
-                    try:
-                        msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
-                    except OSError as error:
-                        raise Blocked("다른 KR 작업 브랜치에서 게임 하네스를 실행 중입니다.") from error
+            with self.game_lease():
                 manifest = self.data / f"{self.run}-source.json"
                 source = {"branch": self.branch, "root": str(self.root), "content": self.content.TASK}
                 saved = load(manifest)
@@ -410,6 +539,10 @@ class Harness:
             self.record("BLOCKED", str(error))
 
     def check(self):
+        if (getattr(self, "diagnostic_deadline", None) is not None
+                and time.monotonic() >= self.diagnostic_deadline and not self.command):
+            self.command = "stop"
+            self.record("DIAGNOSTIC_LIMIT", "15분 진단 한도에 도달해 정상 중지합니다.")
         if self.command:
             raise InterruptedError(self.command)
         if time.monotonic() >= self.deadline:
@@ -421,6 +554,29 @@ class Harness:
             if any(arg.lower() == str(self.root / "app.py").lower() for arg in command):
                 return process.pid
         return None
+
+    def verify_gui_process(self, status):
+        """Verify the spawned GUI from its OS command line and self-reported cwd.
+
+        Querying another process's current directory can be denied by Windows
+        even when its command line is readable. The GUI session status is
+        published by the GUI process itself from os.getcwd(), so use that
+        value after validating the actual process command line.
+        """
+        process = self.psutil.Process(self.gui_pid)
+        self.gui_pid_create_time = process.create_time()
+        command = process.cmdline()
+        expected = [str(self.python), str(self.root / "app.py")]
+        if len(command) < 2 or any(
+                Path(command[index]).resolve() != Path(expected[index]).resolve()
+                for index in range(2)):
+            raise Blocked("실제 GUI 프로세스의 실행 경로가 일치하지 않습니다.")
+        if Path(status["cwd"]).resolve() != self.root:
+            raise Blocked("GUI 프로세스가 보고한 작업 디렉터리가 다릅니다.")
+        status["command_line"] = command
+        status["process_cwd"] = status["cwd"]
+        status["process_cwd_source"] = "gui_status_os_getcwd"
+        return status
 
     def launch(self, folder, *, verify_saved=False):
         if not self.python.is_file() or not (self.root / "app.py").is_file():
@@ -439,7 +595,10 @@ class Harness:
         try:
             env = {**os.environ, "M7A_N150_GUI_SESSION_DIR": str(folder), "PYTHONUTF8": "1"}
             env.pop("PYTHONPATH", None)
+            env["M7A_N150_VERIFY_ROOM_ONCE"] = "1" if getattr(self, "verification_folder", None) == folder else "0"
             env["M7A_N150_VERIFY_SAVED"] = "1" if verify_saved else "0"
+            env["M7A_N150_FRESH_ONCE"] = "1" if (getattr(self, "single_attempt", False)
+                                                and not getattr(self, "resume_once", False)) else "0"
             self.gui = subprocess.Popen([str(self.python), str(self.root / "app.py"), "--no-silent"],
                                         cwd=self.root, stdout=outfile, stderr=subprocess.STDOUT, env=env)
         finally:
@@ -457,12 +616,7 @@ class Harness:
                     if Path(status[key]).resolve() != path.resolve():
                         raise Blocked(f"실제 GUI 로드 경로가 일치하지 않습니다 ({key}).")
                 self.gui_pid = status["pid"]
-                process = self.psutil.Process(self.gui_pid)
-                status["command_line"] = process.cmdline()
-                status["process_cwd"] = process.cwd()
-                if Path(status["process_cwd"]).resolve() != self.root:
-                    raise Blocked("GUI 프로세스의 실제 작업 경로가 다릅니다.")
-                return status
+                return self.verify_gui_process(status)
             if (code := self.gui.poll()) is not None:
                 raise Blocked(f"삼칠이 GUI가 시작 확인 전에 종료됐습니다 (종료 코드 {code}). gui.log를 확인하세요.")
             time.sleep(0.5)
@@ -477,7 +631,24 @@ class Harness:
         except subprocess.TimeoutExpired as error:
             raise Blocked("삼칠이 GUI의 정상 종료가 확인되지 않았습니다.") from error
         if self.gui_pid and self.psutil.pid_exists(self.gui_pid):
-            raise Blocked("이전 실제 GUI 프로세스가 아직 실행 중입니다.")
+            try:
+                process = self.psutil.Process(self.gui_pid)
+                current_create_time = process.create_time()
+            except self.psutil.NoSuchProcess:
+                current_create_time = None
+            except self.psutil.Error as error:
+                raise Blocked("실제 GUI 프로세스 종료 여부를 확인할 수 없습니다.") from error
+            expected_create_time = getattr(self, "gui_pid_create_time", None)
+            if (current_create_time is not None
+                    and (expected_create_time is None
+                         or abs(current_create_time - expected_create_time) < 0.01)):
+                raise Blocked("이전 실제 GUI 프로세스가 아직 실행 중입니다.")
+        status_path = folder / "status.json"
+        status = load(status_path, {})
+        if status.get("state") == "closing":
+            status["state"] = "closed"
+            status["closed_at"] = stamp()
+            put(status_path, status)
 
     def monitor(self, folder, status, checkpoint=None):
         self.work_branch(self.branch)
@@ -486,8 +657,7 @@ class Harness:
         try:
             self.observe_attempt(folder, status, progress)
         except Failure as error:
-            if (progress.takeover and not progress.checkpoint_seen
-                    and "이어갈 탐사 진도가 표시되지 않았습니다" in str(error)):
+            if progress.takeover and not progress.checkpoint_verified():
                 raise CheckpointUnavailable(str(error)) from error
             raise
 
@@ -497,7 +667,8 @@ class Harness:
         run_log = None
         last_view = None
         verified = False
-        self.room = self.objective = None
+        snapshot_warnings = set()
+        self.room = self.objective = self.equations = None
         while True:
             now = time.monotonic()
             current = load(folder / "status.json", {})
@@ -508,9 +679,19 @@ class Harness:
             run = None
             if RUN_ID.fullmatch(current.get("run_id", "")):
                 run_log = self.root / "userdata/logs/runs" / (current["run_id"] + ".log")
+                self.run_log_path = run_log
                 run = load(run_log.with_suffix(".json"), {})
                 if run:
-                    put(folder / "run-record.json", run)
+                    error = snapshot_run_record(folder, run)
+                    if error:
+                        warning = str(error)
+                        if warning not in snapshot_warnings:
+                            self.record(
+                                "ARTIFACT_WRITE_WARNING",
+                                "GUI 원본 실행 기록은 유지하고 하네스 복사본 저장을 건너뜁니다.",
+                                artifact=folder.name, error=warning,
+                            )
+                            snapshot_warnings.add(warning)
             if run and history.exists():
                 with history.open("rb") as source:
                     source.seek(offset)
@@ -531,7 +712,7 @@ class Harness:
                                 shutil.copyfile(folder / event["frame"], folder / "last-normal.png")
                             except OSError:
                                 pass
-            self.room, self.objective = progress.room, progress.objective
+            self.room, self.objective, self.equations = progress.room, progress.objective, progress.equations
             self.check()
             if progress.checkpoint_verified() and not verified:
                 verified = True
@@ -539,12 +720,13 @@ class Harness:
                 message = (f"현재 {live_room[0]}/{live_room[1]} 구역에서 중간 인수"
                            if live_room else "현재 성공 정산 화면에서 중간 인수")
                 self.record("CHECKPOINT_VERIFIED", message, room=live_room, artifact=folder.name)
-            view = progress.phase, progress.room, progress.objective, progress.last
+            view = progress.phase, progress.room, progress.objective, progress.equations, progress.last
             if view != last_view:
                 self.record("RUNNING", "실제 GUI 탐사 진행", room=self.room, objective=self.objective,
-                            phase=progress.phase, last_progress=stamp() if last_view is None or view[3] != last_view[3]
+                            equations=self.equations,
+                            phase=progress.phase, last_progress=stamp() if last_view is None or view[4] != last_view[4]
                             else self.last_progress, artifact=folder.name)
-                if last_view is None or view[3] != last_view[3]:
+                if last_view is None or view[4] != last_view[4]:
                     self.last_progress = stamp()
                 last_view = view
             tail = ""
@@ -553,6 +735,12 @@ class Harness:
                     stream.seek(max(0, run_log.stat().st_size - 65536))
                     tail = stream.read().decode("utf-8", "replace")
                 (folder / "task-tail.log").write_text(tail, encoding="utf-8")
+            if getattr(self, "verification_folder", None) == folder and run and run.get("status") != "running":
+                if ((folder / "verification_start.png").is_file()
+                        and (folder / "verification_transition.png").is_file()
+                        and "Checkpoint verification observed the room transition 2/13 -> 3/13." in tail):
+                    return
+                raise Failure(run.get("error") or "Checkpoint verification ended before the confirmed transition.")
             if run and run.get("status") == "success":
                 if not progress.done():
                     raise Failure("13구역 완주 및 보상 수령 증거 불충분")
@@ -619,7 +807,10 @@ class Harness:
 
     def repair_prompt(self, folder, reason, base, retry, feedback, *, workspace=None, evidence=None):
         prompt = (ROOT / self.content.PROMPT).read_text(encoding="utf-8")
-        sections = [prompt, f"Failure: {reason}\nRoom: {self.room} Objective: {self.objective}\nBase: {base}"]
+        sections = [prompt, (f"Failure: {reason}\nRoom: {getattr(self, 'room', None)}\n"
+                             f"Actual objective signal: {getattr(self, 'objective', None)}\n"
+                             f"Activated equations (count/total, not an objective): {getattr(self, 'equations', None)}\n"
+                             f"Base: {base}")]
         if workspace:
             sections.append(
                 f"Agent workspace: {workspace}\nEvidence directory: {evidence}\nPython interpreter: {self.python}\n"
@@ -627,7 +818,7 @@ class Harness:
                 "with the exact Python interpreter above. Do not stage or commit. The supervisor collects "
                 "your real Git diff and independently validates it before applying anything."
             )
-        for name in ("task-tail.log", "gui.log", "progress.jsonl"):
+        for name in ("task-tail.log", "gui.log", "progress.jsonl", "diagnostic-frames.json"):
             if excerpt := read_tail(folder / name):
                 sections.append(f"--- {name} ---\n{excerpt}")
         for name in sorted(self.content.REPAIR_FILES):
@@ -635,6 +826,187 @@ class Harness:
         if feedback:
             sections.append(f"--- Previous candidate and validation feedback ---\n{feedback}")
         return "\n\n".join(sections)
+
+    def collect_navigation_diagnostic_frames(self, folder, *, limit=12):
+        """Copy a bounded, path-checked set of navigation frames beside the attempt logs."""
+        log_path = folder / "task-tail.log"
+        run_log = getattr(self, "run_log_path", None)
+        if run_log is not None:
+            run_root = (self.root / "userdata/logs/runs").resolve()
+            try:
+                candidate = Path(run_log).resolve(strict=True)
+                candidate.relative_to(run_root)
+            except (OSError, ValueError, TypeError):
+                pass
+            else:
+                log_path = candidate
+        screenshots = (self.root / "userdata/logs/screenshots").resolve()
+        if not log_path.is_file() or not screenshots.is_dir():
+            return []
+        parsed = []
+        input_results = {}
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            marker = "DU_NAV_DIAG "
+            if marker not in line:
+                continue
+            try:
+                row = json.loads(line.split(marker, 1)[1])
+            except (json.JSONDecodeError, IndexError):
+                continue
+            event = row.get("event")
+            frame_id = row.get("frame_id")
+            if event in {"wall_escape_input_result", "door_interaction_result",
+                         "event_interaction_input_result", "event_approach_input_result"} and isinstance(frame_id, str):
+                input_results[frame_id] = {"dispatched": row.get("dispatched"),
+                                           "time_ns": row.get("time_ns")}
+                if event in {"wall_escape_input_result", "event_approach_input_result"}:
+                    continue
+            if event not in {"event_marker_detected", "event_interaction_result", "wall_escape_input",
+                             "wall_escape_input_result", "wall_escape_observation", "door_candidate",
+                             "door_candidate_rejected", "battle_perception", "f_prompt",
+                             "door_prompt_decision", "door_interaction_input",
+                             "door_interaction_result", "door_interaction_observation",
+                             "event_interaction_input", "event_interaction_input_result",
+                             "event_approach_input", "event_approach_observation",
+                             "event_prompt_decision", "event_prompt_ocr",
+                             "camera_input", "movement_input"}:
+                continue
+            raw = row.get("screenshot")
+            if not isinstance(raw, str):
+                continue
+            try:
+                image = Path(raw).resolve(strict=True)
+                image.relative_to(screenshots)
+            except (OSError, ValueError):
+                continue
+            if image.suffix.casefold() != ".png" or not image.is_file():
+                continue
+            frame_id = row.get("frame_id")
+            if not isinstance(frame_id, str) or not re.fullmatch(r"du-[0-9]{5}-[0-9]+", frame_id):
+                continue
+            timestamp = row.get("time_ns")
+            if not isinstance(timestamp, int):
+                timestamp = 0
+            parsed.append({"event": event, "frame_id": frame_id, "screenshot": image,
+                           "time_ns": timestamp, "candidate": row.get("candidate"),
+                           "candidate_image": row.get("candidate_image"),
+                           "candidate_screen": row.get("candidate_screen"),
+                           "coordinate_space": row.get("coordinate_space"),
+                           "screenshot_pos": row.get("screenshot_pos"),
+                           "screenshot_scale_factor": row.get("screenshot_scale_factor"),
+                           "screenshot_size": row.get("screenshot_size"),
+                           "marker_source": row.get("marker_source"),
+                           "interaction_prompt": row.get("interaction_prompt"),
+                           "key": row.get("key"), "input_frame_id": row.get("input_frame_id"),
+                           "dispatched": row.get("dispatched"),
+                           "sleeping_door_visual": row.get("sleeping_door_visual"),
+                           "visible": row.get("visible"), "result": row.get("result"),
+                           "progress": row.get("progress"), "purpose": row.get("purpose"),
+                           "press_args": row.get("press_args"), "stage_after": row.get("stage_after"),
+                           "enemy": row.get("enemy"), "objective": row.get("objective"),
+                           "stage_detected": row.get("stage_detected"),
+                           "station": row.get("station"),
+                           "candidate_near_center": row.get("candidate_near_center"),
+                           "visual_prompt_used": row.get("visual_prompt_used"),
+                           "event_screen": row.get("event_screen"),
+                           "close_popup": row.get("close_popup"),
+                           "investigation_prompt": row.get("investigation_prompt"),
+                           "target": row.get("target"), "threshold": row.get("threshold"),
+                           "key_visible": row.get("key_visible"), "world_prompt": row.get("world_prompt"),
+                           "elapsed_ms": row.get("elapsed_ms"), "duration": row.get("duration"),
+                           "stage": row.get("stage")})
+        for row in parsed:
+            result = input_results.get(row["frame_id"])
+            if result is not None:
+                row["input_dispatched"] = result["dispatched"]
+                row["input_result_time_ns"] = result["time_ns"]
+        if not parsed:
+            return []
+        chosen = []
+        def add(row):
+            if row not in chosen and len(chosen) < limit:
+                chosen.append(row)
+        failed_room = getattr(self, "room", None)
+        if isinstance(failed_room, (list, tuple)) and len(failed_room) >= 2:
+            failed_progress = f"{failed_room[0]}/{failed_room[1]}"
+            failed_rows = [row for row in parsed
+                           if isinstance(row.get("stage"), str)
+                           and row["stage"].startswith(failed_progress)]
+        else:
+            failed_rows = parsed
+        # Preserve the semantic event timeline before filling the bounded bundle
+        # with recent repeated navigation samples. A long run can otherwise leave
+        # only its final log tail, losing the first interaction and bad marker.
+        failed_marker_times = [row["time_ns"] for row in failed_rows
+                               if row["event"] == "event_marker_detected"]
+        failed_row_ids = {id(row) for row in failed_rows}
+        interaction_rows = [row for row in parsed if row["event"] == "event_interaction_result"
+                            and (id(row) in failed_row_ids or not failed_marker_times
+                                 or min(abs(row["time_ns"] - value)
+                                        for value in failed_marker_times) <= 300_000_000_000)]
+        for row in interaction_rows[:1] + interaction_rows[-1:]:
+            add(row)
+        event_input_rows = [row for row in failed_rows
+                            if row["event"] in {"event_interaction_input", "event_interaction_input_result"}]
+        for row in event_input_rows[:1] + event_input_rows[-1:]:
+            add(row)
+        for event in ("event_approach_input", "event_approach_observation",
+                      "event_prompt_decision", "event_prompt_ocr"):
+            trace_rows = [row for row in failed_rows if row["event"] == event]
+            for row in trace_rows[:1] + trace_rows[-1:]:
+                add(row)
+        marker_rows = [row for row in failed_rows if row["event"] == "event_marker_detected"]
+        for row in marker_rows:
+            if row["interaction_prompt"]:
+                add(row)
+        if marker_rows:
+            add(marker_rows[0])
+            add(marker_rows[-1])
+            if interaction_rows:
+                last_interaction = interaction_rows[-1]["time_ns"]
+                preceding_marker = next((row for row in reversed(marker_rows)
+                                         if row["time_ns"] < last_interaction), None)
+                following_marker = next((row for row in marker_rows if row["time_ns"] > last_interaction), None)
+                if preceding_marker:
+                    add(preceding_marker)
+                if following_marker:
+                    add(following_marker)
+        for row in sorted(failed_rows, key=lambda item: (item["time_ns"], item["frame_id"]))[-limit:]:
+            add(row)
+        for row in parsed:
+            if row["event"] == "wall_escape_observation" and row["candidate"] is not None:
+                add(row)
+        for row in parsed:
+            if row["event"] == "door_candidate" and row["sleeping_door_visual"]:
+                add(row)
+        inputs = {}
+        for row in parsed:
+            if row["event"] == "wall_escape_input":
+                inputs.setdefault(row["key"], []).append(row)
+        for key_rows in inputs.values():
+            add(key_rows[0])
+            add(key_rows[-1])
+        for row in parsed:
+            add(row)
+        chosen.sort(key=lambda row: (row.get("time_ns") or 0, row["frame_id"]))
+        manifest = []
+        files = []
+        for row in chosen:
+            target = folder / f"diag-{row['frame_id']}.png"
+            try:
+                shutil.copyfile(row["screenshot"], target)
+            except OSError:
+                continue
+            files.append(target)
+            manifest.append({key: value for key, value in row.items() if key != "screenshot"} |
+                            {"screenshot": target.name})
+        if manifest:
+            put(folder / "diagnostic-frames.json", manifest)
+        return files
 
     def repair(self, folder, reason, remaining):
         if hasattr(self, "branch"):
@@ -645,8 +1017,9 @@ class Harness:
         base = git("rev-parse", "HEAD", root=self.root)
         if git("status", "--porcelain", "--untracked-files=no", root=self.root):
             raise Blocked("검증 기준에 미커밋 소스가 있어 자동 패치를 중지합니다.")
+        diagnostic_images = self.collect_navigation_diagnostic_frames(folder)
         images = [folder / name for name in ("error.png", "sample-1.png", "sample-0.png", "fresh_ready.png", "launch.png")
-                  if (folder / name).is_file()][:2]
+                  if (folder / name).is_file()] + diagnostic_images
         previous = sorted(folder.glob("repair-[0-9][0-9]"))
         first = max((int(trial.name.rsplit("-", 1)[-1]) for trial in previous), default=0)
         feedback = ""
@@ -666,7 +1039,8 @@ class Harness:
             git("worktree", "add", "--detach", str(agent_root), base, root=self.root)
             evidence = agent_root / ".harness" / "codex-evidence"
             evidence.mkdir(parents=True, exist_ok=True)
-            for name in ("task-tail.log", "gui.log", "progress.jsonl", *[image.name for image in images]):
+            for name in ("task-tail.log", "gui.log", "progress.jsonl", "diagnostic-frames.json",
+                         *[image.name for image in images]):
                 source = folder / name
                 if source.is_file():
                     shutil.copyfile(source, evidence / name)
@@ -704,7 +1078,7 @@ class Harness:
                 staged = git("diff", "--cached", "--name-only", root=agent_root)
                 untracked = git("ls-files", "--others", "--exclude-standard", root=agent_root)
                 changed = git("diff", "HEAD", "--name-only", root=agent_root).splitlines()
-                allowed = self.content.REPAIR_FILES | getattr(self.content, "REPAIR_TEST_FILES", set())
+                allowed = repair_files_for(self.content)
                 if staged or untracked or not set(changed) <= allowed:
                     raise RepairRetry("Codex가 허용 목록 밖 파일을 만들거나 수정했습니다.",
                                       category="repair_scope_rejected")
@@ -766,9 +1140,36 @@ class Harness:
             raise Blocked("OCR 재생 기준 검사가 실행되지 않았습니다.")
         old = replay_report(baseline)
         self.git_apply(patch, validator)
-        files = git("diff", "--name-only", root=validator).splitlines()
-        if not files or not set(files) <= self.content.REPAIR_FILES:
-            raise RepairRetry("패치의 실제 변경 파일이 허용 범위를 벗어났습니다.")
+        worktree_files = git("diff", "--name-only", root=validator).splitlines()
+        staged_files = git("diff", "--cached", "--name-only", root=validator).splitlines()
+        untracked_files = git("ls-files", "--others", "--exclude-standard", root=validator).splitlines()
+        files = sorted(set(worktree_files) | set(staged_files) | set(untracked_files))
+        scope = repair_scope_report(files, self.content)
+        content_path = Path(self.content.__file__).resolve()
+        validator_runner = validator / "tools" / "test_harness" / "runner.py"
+        validator_content = validator / "tools" / "test_harness" / Path(content_path).name
+        scope.update({
+            "base_sha": base,
+            "validation_head": git("rev-parse", "HEAD", root=validator),
+            "validator_root": str(validator.resolve()),
+            "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "validator_runner_sha256": hashlib.sha256(validator_runner.read_bytes()).hexdigest(),
+            "content_module": str(content_path),
+            "content_sha256": hashlib.sha256(content_path.read_bytes()).hexdigest(),
+            "validator_content_sha256": hashlib.sha256(validator_content.read_bytes()).hexdigest(),
+            "patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
+            "worktree_paths": sorted(set(worktree_files)),
+            "staged_paths": sorted(set(staged_files)),
+            "untracked_paths": sorted(set(untracked_files)),
+            "git_status": git("status", "--porcelain", "--untracked-files=all", root=validator).splitlines(),
+        })
+        put(trial / "scope-validation.json", scope)
+        if not scope["accepted"]:
+            raise RepairRetry(
+                "패치의 실제 변경 파일이 허용 범위를 벗어났습니다. "
+                f"actual={scope['changed_paths']}; unexpected={scope['unexpected_paths']}; "
+                f"allowed={scope['allowed_paths']}; runner={scope['runner_sha256']}"
+            )
         try:
             git("diff", "--check", root=validator)
         except subprocess.CalledProcessError as error:
@@ -785,8 +1186,7 @@ class Harness:
             new = replay_report(candidate)
         except (Blocked, ElementTree.ParseError, OSError) as error:
             raise RepairRetry(f"후보 OCR 결과를 검증할 수 없습니다: {error}") from error
-        if new.keys() != old.keys() or any(
-                new[key] != outcome and new[key] != "passed" for key, outcome in old.items()):
+        if replay_has_regression(old, new):
             raise RepairRetry("후보 패치에 새 OCR 재생 회귀가 있습니다.")
         if git("rev-parse", "HEAD", root=self.root) != base or git("status", "--porcelain",
                 "--untracked-files=no", root=self.root):
@@ -822,13 +1222,18 @@ class Harness:
         return self.data / f"{self.run}-recovery.json"
 
     def save_recovery(self, recovery):
+        if recovery and getattr(self, "equations", None) is not None:
+            recovery = {**recovery, "equations": self.equations}
         put(self.recovery_path(), recovery)
 
     def save_blocked_handoff(self, reason):
         recovery = load(self.recovery_path(), {})
         folder = self.data / f"{self.run}-{self.attempt}"
+        self.collect_navigation_diagnostic_frames(folder)
         evidence = [name for name in ("task-tail.log", "gui.log", "error.png", "sample-0.png",
-                                      "sample-1.png", "progress.jsonl") if (folder / name).is_file()]
+                                      "sample-1.png", "progress.jsonl", "diagnostic-frames.json")
+                   if (folder / name).is_file()]
+        evidence.extend(path.name for path in sorted(folder.glob("diag-du-*.png")))
         put(self.data / f"{self.run}-handoff.json", {
             "state": "BLOCKED",
             "run": self.run,
@@ -839,6 +1244,8 @@ class Harness:
             "reason": reason,
             "room": getattr(self, "room", None),
             "objective": getattr(self, "objective", None),
+            "equations": getattr(self, "equations", None),
+            "stage_retry_attempt": load(self.root / "userdata/logs/korean_stage_timer.json", {}).get("retry_attempt"),
             "recovery": recovery,
             "evidence": evidence,
             "next_action": "Resolve the recorded blocker, inspect the listed evidence, then resume this saved run.",
@@ -848,8 +1255,6 @@ class Harness:
         if not self.continuing:
             return {}
         persisted = load(self.recovery_path(), {})
-        if persisted and persisted.get("phase") != "verify":
-            return persisted
         # An earlier monitor may have rejected a forward room before writing it
         # to dashboard history. Recover the newest room directly from attempt evidence.
         observed_room = None
@@ -870,10 +1275,18 @@ class Harness:
                     break
             if observed_room:
                 break
-        if observed_room and (not persisted or
-                              observed_room["room"][0] >= (persisted.get("room") or [0])[0]):
+        observed_progress = observed_room["room"][0] if observed_room else 0
+        persisted_progress = (persisted.get("room") or [0])[0]
+        observed_is_newer = bool(observed_room and (
+            not persisted
+            or observed_progress > persisted_progress
+            or (persisted.get("phase") == "verify" and observed_progress >= persisted_progress)
+        ))
+        if observed_is_newer:
             recovery = {"phase": "verify", "attempt": self.attempt,
                         "room": observed_room["room"], "objective": observed_room.get("objective")}
+            if "equations" in observed_room:
+                recovery["equations"] = observed_room["equations"]
             self.save_recovery(recovery)
             return recovery
         if persisted:
@@ -905,6 +1318,7 @@ class Harness:
         if not folder.is_dir():
             raise Blocked("중단된 시도의 오류 증거 폴더를 찾을 수 없습니다.")
         self.room, self.objective = recovery["room"], recovery["objective"]
+        self.equations = recovery.get("equations")
         deployed = load(folder / "deployment.json", {}).get("sha")
         current = git("rev-parse", "HEAD", root=self.root) if deployed else None
         dirty = git("status", "--porcelain", "--untracked-files=no", root=self.root) if deployed else None
@@ -925,10 +1339,10 @@ class Harness:
     def run_attempt(self, folder, checkpoint):
         self.gui = self.gui_pid = None
         self.cleanup_safe = False
-        self.room = self.objective = None
+        self.room = self.objective = self.equations = None
         folder.mkdir()
-        put(self.data / "result.json", {"run": self.run, "attempt": self.attempt,
-                                        "state": "RUNNING", "at": stamp()})
+        put(self.current_result_path(), {"run": self.run, "attempt": self.attempt,
+                                         "state": "RUNNING", "at": stamp()})
         if checkpoint is not None:
             self.record("VERIFYING", "현재 게임 화면에서 중간 인수", artifact=folder.name)
         else:
@@ -948,7 +1362,7 @@ class Harness:
                 raise Blocked("탐사 중 실제 소스 버전이 변경되었습니다.")
         except Failure as error:
             failure = str(error)
-            if self.content.repairable(failure):
+            if self.content.repairable(failure) and not getattr(self, "single_attempt", False):
                 self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
                                     "room": self.room, "objective": self.objective})
             try:
@@ -958,8 +1372,11 @@ class Harness:
             raise
         except InterruptedError:
             if self.room or checkpoint is not None:
+                saved = load(self.recovery_path(), {})
                 self.save_recovery({"phase": "verify", "attempt": self.attempt,
-                                    "room": self.room, "objective": self.objective})
+                                    "room": self.room or checkpoint,
+                                    "objective": (self.objective if self.objective is not None
+                                                  else saved.get("objective"))})
             raise
         finally:
             try:
@@ -972,29 +1389,42 @@ class Harness:
                     raise Blocked(f"{failure} · {error}") from error
                 raise
 
+    def diagnostic_limit(self):
+        if (getattr(self, "single_attempt", False) and not getattr(self, "resume_once", False)
+                and (self.root / ".harness" / "latency-request.json").is_file()
+                and latency.request_matches(self.root, git("rev-parse", "HEAD", root=self.root))):
+            return min(self.deadline, time.monotonic() + 15 * 60)
+        return None
+
     def campaign(self):
         self.deadline = time.monotonic() + self.limits["total_seconds"]
+        self.diagnostic_deadline = self.diagnostic_limit()
         state, reason = "BLOCKED", "최대 시도 횟수에 도달했습니다."
         previous = self.store.history(self.run)
         errors, _ = retention.retry_totals(previous)
         self.cleanup_safe = True
-        self.room = self.objective = self.last_progress = None
+        self.room = self.objective = self.equations = self.last_progress = None
         try:
             self.previous_recovery(previous)
-            max_attempts = self.attempt + self.limits["max_attempts"]
+            single_attempt = getattr(self, "single_attempt", False)
+            max_attempts = self.attempt + (1 if single_attempt else self.limits["max_attempts"])
             # The extra iteration can repair the last failure before applying
             # the GUI launch limit. A manual resume can then take over again.
             while self.attempt <= max_attempts:
                 self.check()
                 recovery = load(self.recovery_path(), {})
+                if self.continuing and not self.content.valid_room(recovery.get("room")):
+                    raise Blocked("저장 인수에 필요한 구역을 확인하지 못했습니다.")
                 if recovery.get("phase") == "repair":
                     artifact = f"{self.run}-{recovery['attempt']}"
                     used = retention.repair_calls(self.store.history(self.run), artifact)
-                    remaining = max(0, self.limits["max_repairs"] - used)
+                    remaining = 0 if single_attempt else max(0, self.limits["max_repairs"] - used)
                     self.recover_failed_attempt(recovery, remaining)
                     recovery = load(self.recovery_path(), {})
                 takeover = self.continuing or recovery.get("phase") == "verify"
-                checkpoint = (recovery.get("room") or ()) if takeover else None
+                checkpoint = (recovery.get("room") or None) if takeover else None
+                if self.continuing and not self.content.valid_room(checkpoint):
+                    raise Blocked("복구 후 저장 인수 구역을 확인하지 못했습니다.")
                 if self.attempt >= max_attempts:
                     break
                 self.attempt += 1
@@ -1004,7 +1434,9 @@ class Harness:
                 except CheckpointUnavailable as error:
                     self.record("CHECKPOINT_UNAVAILABLE", f"{error} 새 탐사를 시작하지 않고 저장 위치 확인을 중단합니다.", artifact=folder.name)
                     self.save_recovery({"phase": "verify", "attempt": self.attempt,
-                                        "room": self.room, "objective": self.objective})
+                                        "room": self.room or recovery.get("room") or checkpoint,
+                                        "objective": (self.objective if self.objective is not None
+                                                      else recovery.get("objective"))})
                     raise Blocked(f"저장된 탐사 위치를 확인하지 못해 안전하게 중지했습니다: {error}") from error
                 except Failure as error:
                     failure = str(error)
@@ -1021,6 +1453,11 @@ class Harness:
                     self.save_recovery({"phase": "verify", "attempt": self.attempt,
                                         "room": self.room, "objective": self.objective})
                     raise Blocked(failure)
+                if single_attempt:
+                    if self.continuing:
+                        self.save_recovery({"phase": "verify", "attempt": self.attempt,
+                                            "room": self.room, "objective": self.objective})
+                    raise Blocked(f"단독 검증 1회가 실패했습니다. 자동 수정이나 재시도 없이 중지합니다: {failure}")
                 self.save_recovery({"phase": "repair", "attempt": self.attempt, "reason": failure,
                                     "room": self.room, "objective": self.objective})
         except InterruptedError:
@@ -1030,7 +1467,7 @@ class Harness:
                 ElementTree.ParseError, self.psutil.Error) as error:
             state, reason = "BLOCKED", str(error)
         result = {"state": state, "reason": reason, "run": self.run, "attempt": self.attempt, "at": stamp()}
-        put(self.data / "result.json", result)
+        put(self.current_result_path(), result)
         if state == "BLOCKED":
             try:
                 self.save_blocked_handoff(reason)
@@ -1040,7 +1477,7 @@ class Harness:
                     objective=getattr(self, "objective", None),
                     last_progress=getattr(self, "last_progress", None),
                     cleanup_safe=self.cleanup_safe)
-        if self.cleanup_safe and state in {"SUCCESS", "BLOCKED"}:
+        if self.cleanup_safe and state in {"SUCCESS", "BLOCKED"} and not getattr(self, "single_attempt", False):
             try:
                 if not self.existing_gui():
                     retention.clean(self.store, result)
@@ -1148,9 +1585,10 @@ updateEffort();
             self.respond(self.codex_settings_page(saved=self.path.endswith("?saved=1")), "text/html; charset=utf-8")
             return
         events = self.harness.store.latest(250)
-        artifact = re.fullmatch(r"/files/([a-f0-9]{32}-\d+)/(sample-[01]\.png|error\.png|"
+        artifact = re.fullmatch(r"/files/([a-f0-9]{32}-\d+)/(sample-[01]\.png|diag-du-[0-9]{5}-[0-9]+\.png|"
                                 r"last-normal\.png|launch\.png|settled\.png|reward_received\.png|returned\.png|"
-                                r"task-tail\.log|gui\.log|validation\.log|deployment\.json|repair\.diff)", self.path)
+                                r"task-tail\.log|gui\.log|validation\.log|deployment\.json|repair\.diff|"
+                                r"diagnostic-frames\.json)", self.path)
         if artifact:
             path = self.harness.data / artifact[1] / artifact[2]
             try:
@@ -1158,28 +1596,48 @@ updateEffort();
             except OSError:
                 pass
             else:
-                self.respond(body, "image/png" if path.suffix == ".png" else "text/plain; charset=utf-8")
+                mime = "image/png" if path.suffix == ".png" else (
+                    "application/json; charset=utf-8" if path.suffix == ".json" else "text/plain; charset=utf-8")
+                self.respond(body, mime)
                 return
         elif self.path == "/api/status":
             self.respond(json.dumps(events, ensure_ascii=False).encode(), "application/json; charset=utf-8")
             return
+        elif self.path == "/api/direct-run":
+            status = direct_status.direct_run_status(
+                getattr(self.harness, "root", ROOT),
+                stale_after=getattr(self.harness, "limits", {}).get("progress_seconds", 900),
+            )
+            self.respond(json.dumps(status, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+            return
         elif self.path == "/":
+            external = direct_status.direct_run_status(
+                getattr(self.harness, "root", ROOT),
+                stale_after=getattr(self.harness, "limits", {}).get("progress_seconds", 900),
+            )
             rows = []
             for event in events:
                 directory = event.get("artifact")
                 links = " ".join(f'<a href="/files/{directory}/{file.name}">{label}</a>'
                                  for pattern, label in (("last-normal.png", "마지막 정상 화면"), ("sample-*.png", "화면"), ("error.png", "오류 화면"), ("settled.png", "정산"),
                                  ("reward_received.png", "보상"), ("gui.log", "GUI 로그"),
-                                 ("task-tail.log", "작업 로그"), ("repair.diff", "수정"), ("deployment.json", "실행본"))
+                                 ("task-tail.log", "작업 로그"), ("repair.diff", "수정"),
+                                 ("deployment.json", "실행본"), ("diag-du-*.png", "진단 프레임"),
+                                 ("diagnostic-frames.json", "프레임 기록"))
                                  for file in (self.harness.data / directory).glob(pattern)) if directory else ""
-                detail = " · ".join(str(event[key]) for key in ("room", "objective", "last_progress", "sha",
+                detail = " · ".join(str(event[key]) for key in ("room", "objective", "equations", "last_progress", "sha",
                                   "runtime", "files", "repeat", "model", "reasoning_effort", "original_error") if event.get(key) is not None)
                 message = re.sub(r"(\d+)회차 GUI 실행 준비$", r"\1번째 시도 준비", event["message"])
-                rows.append(f"<tr><td>{html.escape(event['at'][11:19])}</td><td>{event['attempt']}</td>"
-                            f"<td>{html.escape(event['state'])}</td><td>{html.escape(message)} "
-                            f"{html.escape(detail)} {links}</td></tr>")
+                rows.append(f"<tr><td data-label=\"시각\">{html.escape(event['at'][11:19])}</td>"
+                            f"<td data-label=\"시도\">{event['attempt']}</td>"
+                            f"<td data-label=\"상태\">{html.escape(event['state'])}</td>"
+                            f"<td data-label=\"내역\"><details><summary>{html.escape(message)}</summary>"
+                            f"<p>{html.escape(detail)}</p><details><summary>증거 보기</summary>{links}</details>"
+                            f"</details></td></tr>")
             actions = "".join(f'<button name="action" value="{action}">{label}</button>'
-                              for action, label in (("start", "시작"), ("pause", "일시정지"),
+                              for action, label in (("start", "시작"), ("start-once", "단독 검증 1회"),
+                                                    ("resume-once", "저장 재개 검증 1회"),
+                                                    ("takeover-current", "현재 탐사 인수"), ("pause", "일시정지"),
                                                     ("resume", "재개"), ("stop", "중지")))
             current = events[0] if events else {}
             run = current.get("run")
@@ -1187,7 +1645,8 @@ updateEffort();
             status = html.escape(current.get("state", "대기"))
             completed = self.harness.store.completed_runs()
             first = next((row for row in reversed(events) if row["run"] == run), None)
-            ended = status in {"SUCCESS", "BLOCKED", "STOPPED", "PAUSED"}
+            ended = status in {"SUCCESS", "BLOCKED", "STOPPED", "PAUSED", "VERIFICATION_BLOCKED",
+                               "VERIFICATION_FAILED", "VERIFICATION_VERIFIED"}
             elapsed = 0
             if first:
                 end = datetime.fromisoformat(current["at"]) if ended else datetime.now().astimezone()
@@ -1196,15 +1655,30 @@ updateEffort();
             configured = html.escape(f"{model or 'CLI 기본 모델'} · {effort or 'CLI 기본 추론'}")
             self.respond((f'<!DOCTYPE html><html lang="ko"><meta charset="utf-8"><meta http-equiv="refresh" content="5">'
                           f'<title>{divergent.TITLE}</title><style>body{{font:16px system-ui;max-width:1200px;margin:2rem auto;'
-                          'padding:0 1rem}td,th{padding:.45rem;text-align:left}button{margin-right:.5rem}'
-                          'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}</style>'
-                          f'<h1>{divergent.TITLE}</h1><p>{status} · 누적 완주 {completed}회 · 시도 {current.get("attempt", 0)}회 · '
+                          'padding:0 1rem}td,th{padding:.45rem;text-align:left;vertical-align:top}button{margin-right:.5rem}'
+                          'tr:nth-child(even){background:#eff4f8}td{overflow-wrap:anywhere}'
+                           '.direct-run{border:1px solid #94a3b8;border-radius:.5rem;padding:.4rem 1rem;margin:1rem 0}'
+                          '.table-wrap{overflow-x:auto}table{min-width:44rem;border-collapse:collapse;width:100%}'
+                          'th:nth-child(-n+3),td:nth-child(-n+3){white-space:nowrap}'
+                          'th:first-child,td:first-child{width:5.5rem}th:nth-child(2),td:nth-child(2){width:3.5rem}'
+                          'th:nth-child(3),td:nth-child(3){width:9rem}'
+                          'details summary{cursor:pointer;color:#075985}details a{display:inline-block;margin:.25rem .5rem .25rem 0}'
+                          '@media(max-width:600px){body{margin:.75rem auto;padding:0 .5rem}button{margin:.25rem .25rem .25rem 0}'
+                          '.table-wrap{overflow:visible}table,tbody,tr,td{display:block;width:100%;min-width:0}'
+                          'table{border:0}thead{display:none}tr{border:1px solid #cbd5e1;border-radius:.5rem;'
+                          'margin:.6rem 0;overflow:hidden}td{display:grid;grid-template-columns:3.8rem minmax(0,1fr);'
+                          'gap:.4rem;padding:.5rem;border-bottom:1px solid #e2e8f0;white-space:normal}'
+                          'td:last-child{border-bottom:0}td:before{content:attr(data-label);font-weight:600;color:#475569}'
+                          'td:nth-child(-n+3){white-space:nowrap}details a{overflow-wrap:anywhere}}'
+                          '</style>'
+                          f'<h1>{divergent.TITLE}</h1>{direct_status.render_direct_run(external)}'
+                          f'<p>{status} · 누적 완주 {completed}회 · 시도 {current.get("attempt", 0)}회 · '
                           f'경과 {elapsed // 60}분 · 실패 {counts["FAILED"]} · 수정 {counts["APPLYING"]}</p>'
                           f'<form method="post" action="/control"><input type="hidden" name="csrf" '
                           f'value="{html.escape(self.credentials["csrf"], quote=True)}">'
                           f'{actions}</form><p><a href="/codex-settings">Codex 설정</a> · {configured}</p>'
-                          f'{self.validation_progress(current)}<table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
-                          f'</tr></thead><tbody>{"".join(rows)}</tbody></table></html>').encode(), "text/html; charset=utf-8")
+                          f'{self.validation_progress(current)}<div class="table-wrap"><table><thead><tr><th>시각</th><th>시도</th><th>상태</th><th>내역</th>'
+                          f'</tr></thead><tbody>{"".join(rows)}</tbody></table></div></html>').encode(), "text/html; charset=utf-8")
             return
         self.send_error(404)
 
@@ -1220,7 +1694,7 @@ updateEffort();
             fields = parse_qs(self.rfile.read(size).decode(), keep_blank_values=True)
             if not hmac.compare_digest(fields.get("csrf", [""])[0], self.credentials["csrf"]):
                 raise ValueError()
-            if self.path == "/control" and fields["action"][0] not in {"start", "pause", "resume", "stop"}:
+            if self.path == "/control" and fields["action"][0] not in {"start", "start-once", "resume-once", "takeover-current", "pause", "resume", "stop", "verify-once"}:
                 raise ValueError()
         except (ValueError, KeyError):
             self.send_error(400)
@@ -1234,8 +1708,18 @@ updateEffort();
             except OSError:
                 self.send_error(500, "Could not save Codex settings")
                 return
+        elif fields["action"][0] == "verify-once":
+            try:
+                self.harness.verify_once(fields["run"][0], int(fields["attempt"][0]), fields["sha"][0])
+            except (ValueError, KeyError, Blocked):
+                self.send_error(409, "Invalid verification target or active worker")
+                return
         else:
-            self.harness.request(fields["action"][0])
+            try:
+                self.harness.request(fields["action"][0])
+            except Blocked as error:
+                self.send_error(409, str(error))
+                return
         if self.headers.get("Accept") == "application/json":
             self.respond(b'{"accepted":true}', "application/json; charset=utf-8")
             return
